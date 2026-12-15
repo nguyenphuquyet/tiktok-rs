@@ -1,0 +1,32 @@
+[package]
+name = "tiktok-rs"
+description = "Desktop shell, CLI and capability table. Phase 1 is offline fixtures only."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tiktok-rs"
+path = "src/main.rs"
+
+[features]
+default = ["window"]
+# `window` pulls eframe/glow/png. CI builds and tests with --no-default-features
+# so no display or GPU is required. Release builds keep it on.
+window = ["dep:eframe", "dep:png", "dep:tiktok-platform"]
+
+[dependencies]
+tiktok-core = { workspace = true }
+tiktok-app = { workspace = true }
+tiktok-media = { workspace = true }
+tiktok-parser = { workspace = true }
+tiktok-platform = { workspace = true, optional = true }
+tiktok-telemetry = { workspace = true }
+tiktok-ui = { workspace = true }
+egui = { workspace = true }
+serde_json.workspace = true
+unicode-normalization.workspace = true
+eframe = { workspace = true, optional = true }
+png = { workspace = true, optional = true }

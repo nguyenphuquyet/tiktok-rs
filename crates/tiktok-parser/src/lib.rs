@@ -1,0 +1,721 @@
+//! Pure parsing for TikTok Web HTML and JSON.
+//!
+//! There is no network, no clock, no filesystem access and no global state in
+//! this crate. Every shape here was observed in a saved fixture; the citation
+//! next to a type is the document that explains why the field exists.
+//!
+//! Two rules matter more than the field list:
+//!
+//! 1. **Tolerance is explicit.** TikTok mixes numbers and numeric strings
+//!    (`statsV2`), and nested URL holders use PascalCase (`bitrateInfo[].PlayAddr`).
+//!    A parser that guesses one shape will drop real items.
+//! 2. **A challenge is not HTML.** The caller must classify the response before
+//!    calling [`extract_island`]; this crate deliberately has no WAF logic.
+
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+
+/// The script id that carries the server-rendered state (E08).
+pub const ISLAND_MARKER: &str = "__UNIVERSAL_DATA_FOR_REHYDRATION__";
+
+/// The top-level key inside the island (E08).
+pub const SCOPE_KEY: &str = "__DEFAULT_SCOPE__";
+
+/// The scope key holding the For You items (E02).
+pub const FORYOU_SCOPE: &str = "webapp.foryou.video";
+
+/// Everything that can go wrong while parsing a saved page.
+#[derive(Debug, thiserror::Error)]
+pub enum ParseError {
+    #[error("hydration island not found in HTML")]
+    IslandMissing,
+    #[error("scope `{0}` missing from the hydration island")]
+    ScopeMissing(&'static str),
+    #[error("island is not valid JSON: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+// ---------------------------------------------------------------------------
+// Island extraction
+// ---------------------------------------------------------------------------
+
+/// Return the JSON text between the hydration `<script>` tag and `</script>`.
+///
+/// The marker is searched for first, then the first `>` after it. The slice is
+/// rejected if a `<` appears before that `>`, which would mean the marker was
+/// inside body text rather than the script's opening tag.
+pub fn extract_island(html: &str) -> Result<&str, ParseError> {
+    let marker = html.find(ISLAND_MARKER).ok_or(ParseError::IslandMissing)?;
+    let after_marker = &html[marker..];
+    let open = after_marker.find('>').ok_or(ParseError::IslandMissing)?;
+    if after_marker[..open].contains('<') {
+        return Err(ParseError::IslandMissing);
+    }
+    let start = marker + open + 1;
+    let rest = &html[start..];
+    let end = rest.find("</script>").ok_or(ParseError::IslandMissing)?;
+    Ok(&rest[..end])
+}
+
+/// Parse the island into the `__DEFAULT_SCOPE__` object.
+pub fn parse_scope(island_json: &str) -> Result<Value, ParseError> {
+    let value: Value = serde_json::from_str(island_json)?;
+    value
+        .get(SCOPE_KEY)
+        .cloned()
+        .ok_or(ParseError::ScopeMissing(SCOPE_KEY))
+}
+
+/// Parse a saved `/foryou` page into its items.
+pub fn parse_foryou_html(html: &str) -> Result<FeedPage, ParseError> {
+    let island = extract_island(html)?;
+    let scope = parse_scope(island)?;
+    let raw = scope
+        .get(FORYOU_SCOPE)
+        .ok_or(ParseError::ScopeMissing(FORYOU_SCOPE))?;
+    let feed: RawFeed = serde_json::from_value(raw.clone())?;
+    Ok(FeedPage {
+        items: feed.item_list,
+        status_code: feed.status_code,
+        has_more: feed.has_more,
+        cursor: feed.cursor,
+    })
+}
+
+/// Parse the JSON body of `/api/comment/list/` (E15).
+pub fn parse_comments(json: &str) -> Result<CommentPage, ParseError> {
+    let raw: RawCommentPage = serde_json::from_str(json)?;
+    Ok(CommentPage {
+        comments: raw.comments,
+        total: raw.total,
+        has_more: raw.has_more,
+        cursor: raw.cursor,
+        status_code: raw.status_code,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Feed types
+// ---------------------------------------------------------------------------
+
+/// One page of For You items. The endpoint has no cursor in the SSR sample, so
+/// both pagination fields are optional rather than invented.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FeedPage {
+    pub items: Vec<Item>,
+    pub status_code: i64,
+    pub has_more: Option<bool>,
+    pub cursor: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawFeed {
+    #[serde(default)]
+    item_list: Vec<Item>,
+    #[serde(default)]
+    status_code: i64,
+    #[serde(default)]
+    has_more: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    cursor: Option<u64>,
+}
+
+/// A single video item. Only fields the client renders or stores are typed;
+/// everything else stays in the raw JSON retained by the store.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Item {
+    #[serde(default, deserialize_with = "de_string_default")]
+    pub id: String,
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub create_time: Option<u64>,
+    #[serde(default)]
+    pub video: Video,
+    #[serde(default)]
+    pub author: Author,
+    #[serde(default)]
+    pub music: Option<Music>,
+    #[serde(default)]
+    pub stats: Stats,
+    #[serde(default, rename = "statsV2")]
+    pub stats_v2: StatsV2,
+    #[serde(default)]
+    pub text_extra: Vec<TextExtra>,
+    #[serde(default)]
+    pub challenges: Vec<Challenge>,
+    #[serde(default, rename = "isAd")]
+    pub is_ad: bool,
+}
+
+impl Item {
+    /// The progressive URL the item's `<video>` tag used, if present.
+    pub fn primary_play_url(&self) -> Option<&str> {
+        self.video.play_addr.as_deref()
+    }
+
+    /// The authored text with hashtags left inline (the UI builds the spans).
+    pub fn caption(&self) -> &str {
+        &self.desc
+    }
+}
+
+/// The item's video block (E19/E20).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Video {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_u32_zero")]
+    pub width: u32,
+    #[serde(default, deserialize_with = "de_u32_zero")]
+    pub height: u32,
+    /// Seconds in the SSR sample; the player multiplies by 1000 once.
+    #[serde(default, deserialize_with = "de_u32_zero")]
+    pub duration: u32,
+    #[serde(default)]
+    pub ratio: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_url")]
+    pub cover: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_url")]
+    pub origin_cover: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_url")]
+    pub dynamic_cover: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_url")]
+    pub play_addr: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_url")]
+    pub download_addr: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_url")]
+    pub share_cover: Option<String>,
+    #[serde(default)]
+    pub codec_type: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub definition: Option<String>,
+    #[serde(default, rename = "bitrateInfo")]
+    pub bitrate_info: Vec<BitrateInfo>,
+}
+
+/// One adaptive variant. The keys are PascalCase because this is a different
+/// producer from the camelCase item object (`TIKTOK_DATA_MODELS.md` §5).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct BitrateInfo {
+    #[serde(rename = "Bitrate", default, deserialize_with = "de_u64_zero")]
+    pub bitrate: u64,
+    #[serde(rename = "QualityType", default, deserialize_with = "de_i64_zero")]
+    pub quality_type: i64,
+    #[serde(rename = "BitrateFPS", default, deserialize_with = "de_u32_zero")]
+    pub fps: u32,
+    #[serde(rename = "GearName", default)]
+    pub gear_name: String,
+    #[serde(rename = "PlayAddr", default)]
+    pub play_addr: Option<PlayAddr>,
+    #[serde(rename = "CodecType", default)]
+    pub codec_type: Option<String>,
+    #[serde(rename = "Format", default)]
+    pub format: Option<String>,
+    #[serde(rename = "MVMAF", default, deserialize_with = "de_opt_f64")]
+    pub mvmaf: Option<f64>,
+}
+
+impl BitrateInfo {
+    /// First URL of this variant, if the producer supplied one.
+    pub fn first_url(&self) -> Option<&str> {
+        self.play_addr
+            .as_ref()
+            .and_then(|p| p.url_list.first())
+            .map(String::as_str)
+    }
+}
+
+/// The nested address holder inside `bitrateInfo`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct PlayAddr {
+    #[serde(rename = "DataSize", default, deserialize_with = "de_opt_u64")]
+    pub data_size: Option<u64>,
+    #[serde(rename = "Width", default, deserialize_with = "de_u32_zero")]
+    pub width: u32,
+    #[serde(rename = "Height", default, deserialize_with = "de_u32_zero")]
+    pub height: u32,
+    #[serde(rename = "Uri", default)]
+    pub uri: Option<String>,
+    #[serde(rename = "UrlList", default)]
+    pub url_list: Vec<String>,
+}
+
+/// The item's author block.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Author {
+    #[serde(default, deserialize_with = "de_string_default")]
+    pub id: String,
+    #[serde(default)]
+    pub unique_id: String,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default, deserialize_with = "de_opt_url")]
+    pub avatar_thumb: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_url")]
+    pub avatar_medium: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_url")]
+    pub avatar_larger: Option<String>,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default, deserialize_with = "de_bool_default")]
+    pub verified: bool,
+    #[serde(default)]
+    pub sec_uid: Option<String>,
+    #[serde(default, deserialize_with = "de_bool_default")]
+    pub private_account: bool,
+}
+
+impl Author {
+    pub fn avatar(&self) -> Option<&str> {
+        self.avatar_medium
+            .as_deref()
+            .or(self.avatar_thumb.as_deref())
+            .or(self.avatar_larger.as_deref())
+    }
+}
+
+/// Sound metadata attached to an item.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Music {
+    #[serde(default, deserialize_with = "de_string_default")]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default, deserialize_with = "de_bool_default")]
+    pub original: bool,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub duration: u64,
+    #[serde(default, deserialize_with = "de_opt_url")]
+    pub play_url: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_url")]
+    pub cover_medium: Option<String>,
+}
+
+/// Integer counters. The same values appear as strings in [`StatsV2`].
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Stats {
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub digg_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub share_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub comment_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub play_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub collect_count: u64,
+}
+
+/// The string-encoded counter block. Kept separate so a producer can switch one
+/// without breaking the other (`TIKTOK_DATA_MODELS.md` §5.1).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsV2 {
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub digg_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub share_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub comment_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub play_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub collect_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub repost_count: u64,
+}
+
+/// A hashtag / mention span inside the caption.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TextExtra {
+    #[serde(default)]
+    pub hashtag_name: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub hashtag_id: Option<String>,
+    #[serde(default, deserialize_with = "de_u32_zero")]
+    pub start: u32,
+    #[serde(default, deserialize_with = "de_u32_zero")]
+    pub end: u32,
+    #[serde(default, rename = "type")]
+    pub kind: i64,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub user_unique_id: Option<String>,
+}
+
+/// A hashtag challenge attached to an item.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Challenge {
+    #[serde(default, deserialize_with = "de_string_default")]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub desc: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Comments
+// ---------------------------------------------------------------------------
+
+/// One page of comments from `/api/comment/list/` (E15).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CommentPage {
+    pub comments: Vec<Comment>,
+    pub total: u64,
+    pub has_more: bool,
+    pub cursor: u64,
+    pub status_code: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCommentPage {
+    #[serde(default)]
+    comments: Vec<Comment>,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    total: u64,
+    #[serde(default, deserialize_with = "de_bool_default")]
+    has_more: bool,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    cursor: u64,
+    #[serde(default, deserialize_with = "de_i64_zero")]
+    status_code: i64,
+}
+
+/// A comment. Snake_case keys are the route's own wire shape, not the item's.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct Comment {
+    #[serde(default, deserialize_with = "de_string_default")]
+    pub cid: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, deserialize_with = "de_string_default")]
+    pub aweme_id: String,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub create_time: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub digg_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    pub reply_comment_total: u64,
+    #[serde(default)]
+    pub user: CommentUser,
+    #[serde(default)]
+    pub text_extra: Vec<TextExtra>,
+}
+
+/// The comment author. Avatar holders are objects with a `url_list`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct CommentUser {
+    #[serde(default, deserialize_with = "de_string_default")]
+    pub uid: String,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default)]
+    pub unique_id: String,
+    #[serde(default)]
+    pub sec_uid: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_url")]
+    pub avatar_thumb: Option<String>,
+    #[serde(default, deserialize_with = "de_bool_default")]
+    pub verified: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Tolerant deserializers
+// ---------------------------------------------------------------------------
+
+fn value_to_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number
+            .as_u64()
+            .or_else(|| number.as_i64().and_then(|i| u64::try_from(i).ok()))
+            .or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f as u64)
+            }),
+        Value::String(text) => text.trim().parse::<u64>().ok().or_else(|| {
+            text.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u64)
+        }),
+        Value::Bool(true) => Some(1),
+        Value::Bool(false) => Some(0),
+        _ => None,
+    }
+}
+
+fn value_to_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| number.as_f64().map(|f| f as i64)),
+        Value::String(text) => text
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| text.trim().parse::<f64>().ok().map(|f| f as i64)),
+        Value::Bool(true) => Some(1),
+        Value::Bool(false) => Some(0),
+        _ => None,
+    }
+}
+
+fn value_to_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+fn value_to_bool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(flag) => Some(*flag),
+        Value::Number(number) => number.as_i64().map(|i| i != 0),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" | "" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Extract the first URL from a string, `{"url_list": [...]}` or `{"UrlList": [...]}`.
+fn first_url(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Array(items) => items.iter().find_map(first_url),
+        Value::Object(map) => {
+            for key in ["UrlList", "url_list", "urlList", "url"] {
+                if let Some(found) = map.get(key).and_then(first_url) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn de_u64_zero<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value_to_u64(&value).unwrap_or(0))
+}
+
+fn de_i64_zero<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value_to_i64(&value).unwrap_or(0))
+}
+
+fn de_opt_u64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(value_to_u64))
+}
+
+fn de_opt_f64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Number(number)) => number.as_f64(),
+        Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    })
+}
+
+fn de_u32_zero<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value_to_u64(&value)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0))
+}
+
+fn de_string_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value_to_string(&value).unwrap_or_default())
+}
+
+fn de_opt_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(value_to_string))
+}
+
+fn de_bool_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value_to_bool(&value).unwrap_or(false))
+}
+
+fn de_opt_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(first_url))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/web")
+            .join(name);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    }
+
+    #[test]
+    fn island_is_extracted_without_the_script_tag() {
+        let html = fixture("foryou.body.txt");
+        let island = extract_island(&html).expect("island");
+        assert!(island.starts_with("{\"__DEFAULT_SCOPE__\""));
+        assert!(!island.contains("</script>"));
+        assert!(island.len() > 300_000);
+    }
+
+    #[test]
+    fn a_waf_stub_is_not_an_island() {
+        let html = fixture("root_browser.body.txt");
+        assert!(matches!(
+            extract_island(&html),
+            Err(ParseError::IslandMissing)
+        ));
+    }
+
+    #[test]
+    fn foryou_parses_to_two_items_with_the_observed_fields() {
+        let page = parse_foryou_html(&fixture("foryou.body.txt")).expect("feed");
+        assert_eq!(page.status_code, 0);
+        assert_eq!(page.items.len(), 2);
+        let ids: Vec<&str> = page.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["7697248772358769938", "7693113599358864647"],
+            "the sample must not silently rotate"
+        );
+
+        let first = &page.items[0];
+        assert!(first.desc.contains("#aodaitet"));
+        assert_eq!(first.caption(), first.desc);
+        assert_eq!(first.create_time, Some(1_792_155_392));
+        assert!(!first.author.unique_id.is_empty());
+        assert!(first.author.id.chars().all(|c| c.is_ascii_digit()));
+        assert!(!first.author.verified);
+        assert!(!first.author.private_account);
+
+        assert_eq!(first.video.width, 576);
+        assert_eq!(first.video.height, 1024);
+        assert_eq!(first.video.duration, 6);
+        assert_eq!(first.video.ratio.as_deref(), Some("540p"));
+        assert!(
+            first
+                .video
+                .cover
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("https://")
+        );
+        assert_eq!(first.stats.digg_count, 332_800);
+        assert_eq!(first.stats.play_count, first.stats_v2.play_count);
+        assert_eq!(first.stats_v2.digg_count, 332_800);
+        assert_eq!(first.text_extra.len(), 4);
+        assert!(first.text_extra.iter().any(|t| t.hashtag_name.is_some()));
+
+        assert_eq!(first.video.bitrate_info.len(), 4);
+        let variant = &first.video.bitrate_info[0];
+        assert_eq!(variant.bitrate, 3_149_764);
+        assert_eq!(variant.fps, 30);
+        assert_eq!(variant.gear_name, "normal_540_0");
+        let addr = variant.play_addr.as_ref().expect("PlayAddr");
+        assert_eq!(addr.width, 576);
+        assert_eq!(addr.height, 1024);
+        assert_eq!(addr.data_size, Some(2_388_703));
+        assert_eq!(addr.url_list.len(), 3);
+        assert!(variant.first_url().unwrap().starts_with("https://"));
+    }
+
+    #[test]
+    fn numeric_strings_and_numbers_are_both_accepted() {
+        let raw = r#"{
+            "id": 12345,
+            "desc": "x",
+            "createTime": "99",
+            "author": {"id": 7, "uniqueId": "u", "verified": "true"},
+            "stats": {"diggCount": "42"},
+            "statsV2": {"diggCount": 43},
+            "video": {"duration": "6", "bitrateInfo": [
+                {"Bitrate": "1000", "PlayAddr": {"DataSize": 5, "UrlList": ["https://x/1"]}}
+            ]}
+        }"#;
+        let item: Item = serde_json::from_str(raw).expect("item");
+        assert_eq!(item.id, "12345");
+        assert_eq!(item.create_time, Some(99));
+        assert_eq!(item.author.id, "7");
+        assert!(item.author.verified);
+        assert_eq!(item.stats.digg_count, 42);
+        assert_eq!(item.stats_v2.digg_count, 43);
+        assert_eq!(item.video.duration, 6);
+        assert_eq!(item.video.bitrate_info[0].bitrate, 1000);
+        assert_eq!(item.video.bitrate_info[0].first_url(), Some("https://x/1"));
+    }
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults_instead_of_failing() {
+        let item: Item = serde_json::from_str(r#"{"id":"1"}"#).expect("minimal item");
+        assert_eq!(item.id, "1");
+        assert_eq!(item.author.unique_id, "");
+        assert_eq!(item.video.duration, 0);
+        assert!(item.video.bitrate_info.is_empty());
+    }
+
+    #[test]
+    fn comments_parse_with_counts_and_authors() {
+        let page = parse_comments(&fixture("api/comment_list_1.json")).expect("comments");
+        assert_eq!(page.status_code, 0);
+        assert_eq!(page.comments.len(), 5);
+        assert_eq!(page.total, 2_424);
+        assert!(page.has_more);
+        assert_eq!(page.cursor, 5);
+
+        let first = &page.comments[0];
+        assert_eq!(first.cid, "7697540261115052806");
+        assert_eq!(first.aweme_id, "7697248772358769938");
+        assert_eq!(first.create_time, 1_792_223_263);
+        assert_eq!(first.digg_count, 36_927);
+        assert_eq!(first.reply_comment_total, 39);
+        assert!(!first.text.is_empty());
+        assert!(!first.user.unique_id.is_empty());
+        assert!(!first.user.nickname.is_empty());
+        assert!(
+            first
+                .user
+                .avatar_thumb
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("https://")
+        );
+    }
+}

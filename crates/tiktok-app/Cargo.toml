@@ -1,0 +1,18 @@
+[package]
+name = "tiktok-app"
+description = "Services that turn classified responses into view models."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tiktok-core = { workspace = true }
+tiktok-parser = { workspace = true }
+tiktok-web = { workspace = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock.workspace = true

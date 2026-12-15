@@ -1,0 +1,37 @@
+# Third-party notices
+
+This project is released under a GPL-3.0-compatible licence. It reuses or adapts the following
+third-party works.
+
+## ytm-rs
+
+- Source: https://github.com/grapedjuice/ytm-rs
+- Licence: GPL-3.0-only
+- Use: design reference and adapted UI techniques (token-driven theming, ambient colour
+  extraction, frosted-glass pre-blur with a panel budget, custom title strip, keyboard focus
+  treatment, and the Inter type stack). See `research/decisions/ADR_0002_YTM_RS_UI_REUSE.md`.
+
+## Inter
+
+- Copyright: The Inter Project Authors (https://github.com/rsms/inter)
+- Licence: SIL Open Font License, Version 1.1
+- Files: `crates/tiktok-ui/assets/fonts/Inter-Regular.ttf`, `Inter-Medium.ttf`,
+  `Inter-SemiBold.ttf`, `Inter-ExtraBold.ttf`, `LICENSE-inter.txt`
+
+## Lucide
+
+- Copyright: Lucide Icons and Contributors (https://lucide.dev)
+- Licence: ISC (icon set), with Feather-derived icons under MIT; see
+  `crates/tiktok-ui/assets/fonts/LICENSE-lucide.txt`
+- Files: `crates/tiktok-ui/assets/fonts/lucide.ttf`, a subset of the upstream
+  `lucide-static` icon font carrying only the 31 glyphs the interface uses.
+  Reproducible with `python scripts/subset-lucide.py path/to/lucide.ttf` (fontTools 4.69).
+  The script drops the layout tables and the malformed `post` table, then normalises each
+  glyph's left side bearing to `glyf.xMin`: upstream ships `hmtx.lsb = 0` for every glyph
+  although the outlines start at `xMin > 0`, which would place each icon left of centre in
+  renderers that honour the bearing. No outline geometry is changed.
+
+## egui / eframe / epaint
+
+- Licence: MIT OR Apache-2.0
+- Used under their own terms; see the crate metadata and `Cargo.lock`.

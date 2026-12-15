@@ -1,0 +1,11 @@
+[package]
+name = "spike-island"
+description = "Spike: parse foryou.body.txt into two items with correct fields."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tiktok-parser = { workspace = true }

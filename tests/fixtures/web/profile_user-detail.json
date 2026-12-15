@@ -1,0 +1,83 @@
+{
+ "userInfo": {
+  "user": {
+   "id": "107955",
+   "shortId": "",
+   "uniqueId": "tiktok",
+   "nickname": "TikTok",
+   "avatarLarger": "https://p16-common-sign.tiktokcdn.com/tos-maliva-avt-0068/ba67b11de451691939223e9d978e613a~tplv-tiktokx-cropcenter:1080:1080.jpeg?dr=14579&refresh_token=319b87c9&x-expires=1797418800&x-signature=M1F6D1NEfdSipcpxxVdXtoql%2B3Y%3D&t=4d5b0474&ps=13740610&shp=a5d48078&shcp=81f88b70&idc=my",
+   "avatarMedium": "https://p16-common-sign.tiktokcdn.com/tos-maliva-avt-0068/ba67b11de451691939223e9d978e613a~tplv-tiktokx-cropcenter:720:720.jpeg?dr=14579&refresh_token=763f96d9&x-expires=1797418800&x-signature=zMRomTNGtKoXGjkVOSa56xf4a8Y%3D&t=4d5b0474&ps=13740610&shp=a5d48078&shcp=81f88b70&idc=my",
+   "avatarThumb": "https://p16-common-sign.tiktokcdn.com/tos-maliva-avt-0068/ba67b11de451691939223e9d978e613a~tplv-tiktokx-cropcenter:100:100.jpeg?dr=14579&refresh_token=09ca1a48&x-expires=1797418800&x-signature=CXJWGMRbCqWTIvpWu5y8PsbTBj0%3D&t=4d5b0474&ps=13740610&shp=a5d48078&shcp=81f88b70&idc=my",
+   "signature": "Your next discovery is waiting on TikTok.",
+   "createTime": 1425144149,
+   "verified": true,
+   "secUid": "MS4wLjABAAAAv7iSuuXDJGDvJkmH_vz1qkDZYo1apxgzaxdBSeIuPiM",
+   "ftc": false,
+   "relation": 0,
+   "openFavorite": false,
+   "commentSetting": 0,
+   "commerceUserInfo": {
+    "commerceUser": true,
+    "downLoadLink": {
+     "ios": "",
+     "android": ""
+    },
+    "category": "Others",
+    "categoryButton": false
+   },
+   "duetSetting": 0,
+   "stitchSetting": 0,
+   "privateAccount": false,
+   "secret": false,
+   "isADVirtual": false,
+   "roomId": "",
+   "uniqueIdModifyTime": 0,
+   "ttSeller": false,
+   "downloadSetting": 0,
+   "profileTab": {
+    "showMusicTab": false,
+    "showQuestionTab": true,
+    "showPlayListTab": true
+   },
+   "followingVisibility": 1,
+   "recommendReason": "",
+   "nowInvitationCardUrl": "",
+   "nickNameModifyTime": 1638559600,
+   "isEmbedBanned": false,
+   "canExpPlaylist": true,
+   "profileEmbedPermission": 1,
+   "language": "en",
+   "eventList": [],
+   "suggestAccountBind": false,
+   "isOrganization": 1,
+   "UserStoryStatus": 0,
+   "shortDramaCreator": {}
+  },
+  "stats": {
+   "followerCount": 97900000,
+   "followingCount": 2,
+   "heart": 472400000,
+   "heartCount": 472400000,
+   "videoCount": 1526,
+   "diggCount": 0,
+   "friendCount": 2
+  },
+  "statsV2": {
+   "followerCount": "97886491",
+   "followingCount": "2",
+   "heart": "472410748",
+   "heartCount": "472410748",
+   "videoCount": "1526",
+   "diggCount": "0",
+   "friendCount": "2"
+  },
+  "itemList": []
+ },
+ "shareMeta": {
+  "title": "TikTok on TikTok",
+  "desc": "@tiktok 97.9m Followers, 2 Following, 472.4m Likes - Watch awesome short videos created by TikTok"
+ },
+ "statusCode": 0,
+ "statusMsg": "",
+ "needFix": true
+}

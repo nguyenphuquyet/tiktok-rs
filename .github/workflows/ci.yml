@@ -1,0 +1,73 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt / build / test / clippy / guards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Build (default members; headless, no display or GPU)
+        run: cargo build --all-targets --no-default-features
+
+      - name: Test (default members; fixtures only, no live TikTok)
+        run: cargo test --no-default-features
+
+      - name: Clippy
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+
+      - name: Build throwaway spikes (egui is headless, no display)
+        run: |
+          cargo build -p spike-decode -p spike-island -p spike-pager -p spike-frost
+          cargo build -p spike-egui --no-default-features
+
+      - name: Boundary assertions
+        run: sh scripts/check-boundaries.sh
+
+      - name: cargo tree assertions
+        run: sh scripts/check-deps.sh
+
+      - name: No-bypass greps
+        run: sh scripts/check-no-bypass.sh
+
+  supply-chain:
+    name: deny / audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo-deny
+        run: |
+          cargo install cargo-deny --locked
+          cargo deny check
+
+      - name: cargo-audit
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
