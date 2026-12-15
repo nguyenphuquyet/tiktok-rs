@@ -19,6 +19,7 @@ publish = false
 tiktok-core = { version = "0.0.0", path = "crates/tiktok-core" }
 tiktok-parser = { version = "0.0.0", path = "crates/tiktok-parser" }
 tiktok-web = { version = "0.0.0", path = "crates/tiktok-web" }
+tiktok-store = { version = "0.0.0", path = "crates/tiktok-store" }
 tiktok-media = { version = "0.0.0", path = "crates/tiktok-media" }
 tiktok-ui = { version = "0.0.0", path = "crates/tiktok-ui" }
 tiktok-app = { version = "0.0.0", path = "crates/tiktok-app" }
@@ -43,6 +44,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 wiremock = "0.6"
 sha2 = "0.10"
 unicode-normalization = "0.1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 
 # Spikes

@@ -25,7 +25,9 @@ pub mod tokens;
 pub mod widgets;
 
 pub use i18n::Language;
-pub use shell::{Environment, FeedCard, NavMode, Shell};
+pub use shell::{
+    CommentThread, CommentView, Environment, FeedCard, NavMode, ProfileView, Shell, SuggestionView,
+};
 pub use theme::{Theme, install_fonts};
 pub use tokens::ThemeMode;
 

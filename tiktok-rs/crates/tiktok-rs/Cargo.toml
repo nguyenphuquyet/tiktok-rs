@@ -1,6 +1,6 @@
 [package]
 name = "tiktok-rs"
-description = "Desktop shell, CLI and capability table. Phase 1 is offline fixtures only."
+description = "Desktop shell, CLI and capability table. Phase 2 reads public anonymous data with fixture fallback."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -27,6 +27,7 @@ tiktok-telemetry = { workspace = true }
 tiktok-ui = { workspace = true }
 egui = { workspace = true }
 serde_json.workspace = true
+tokio.workspace = true
 unicode-normalization.workspace = true
 eframe = { workspace = true, optional = true }
 png = { workspace = true, optional = true }

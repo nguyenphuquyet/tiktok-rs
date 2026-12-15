@@ -14,7 +14,9 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// Current schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 1;
+///
+/// v2 adds the content cache (`assets`), keyed by a hash of the URL.
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS authors (
@@ -45,6 +47,21 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+"#;
+
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS assets (
+    url_hash     TEXT PRIMARY KEY,
+    url          TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    content_type TEXT,
+    bytes        BLOB NOT NULL,
+    byte_len     INTEGER NOT NULL,
+    fetched_at   INTEGER NOT NULL,
+    expires_at   INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS assets_kind_idx ON assets(kind);
 "#;
 
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +100,20 @@ pub struct ItemRecord {
     pub raw_json: Option<String>,
 }
 
+/// A row in `assets`: fetched bytes (e.g. a cover thumbnail) keyed by the
+/// SHA-256 hex of the source URL. The bytes are public media, never a
+/// credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetRecord {
+    pub url_hash: String,
+    pub url: String,
+    pub kind: String,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+    pub fetched_at: u64,
+    pub expires_at: Option<u64>,
+}
+
 /// The database handle. One connection per process in Phase 0.
 pub struct Store {
     conn: Connection,
@@ -119,6 +150,11 @@ impl Store {
         }
         if current < 1 {
             self.conn.execute_batch(SCHEMA_V1)?;
+        }
+        if current < 2 {
+            self.conn.execute_batch(SCHEMA_V2)?;
+        }
+        if current < SCHEMA_VERSION {
             self.conn
                 .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         }
@@ -223,6 +259,65 @@ impl Store {
             .optional()?)
     }
 
+    /// Insert or replace one cached asset.
+    pub fn put_asset(&self, asset: &AssetRecord) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO assets(url_hash, url, kind, content_type, bytes, byte_len, fetched_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(url_hash) DO UPDATE SET
+                 url = excluded.url,
+                 kind = excluded.kind,
+                 content_type = excluded.content_type,
+                 bytes = excluded.bytes,
+                 byte_len = excluded.byte_len,
+                 fetched_at = excluded.fetched_at,
+                 expires_at = excluded.expires_at",
+            params![
+                asset.url_hash,
+                asset.url,
+                asset.kind,
+                asset.content_type,
+                asset.bytes,
+                asset.bytes.len() as i64,
+                asset.fetched_at as i64,
+                asset.expires_at.map(|value| value as i64),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_asset(&self, url_hash: &str) -> Result<Option<AssetRecord>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT url_hash, url, kind, content_type, bytes, fetched_at, expires_at
+                 FROM assets WHERE url_hash = ?1",
+                [url_hash],
+                |row| {
+                    Ok(AssetRecord {
+                        url_hash: row.get(0)?,
+                        url: row.get(1)?,
+                        kind: row.get(2)?,
+                        content_type: row.get(3)?,
+                        bytes: row.get(4)?,
+                        fetched_at: row.get::<_, i64>(5)?.max(0) as u64,
+                        expires_at: row
+                            .get::<_, Option<i64>>(6)?
+                            .map(|value| value.max(0) as u64),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn count_assets(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM assets", [], |row| {
+                row.get::<_, i64>(0)
+            })? as u64)
+    }
+
     /// Column names of a table. `table` is a trusted literal (tests only).
     pub fn columns(&self, table: &str) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -318,9 +413,88 @@ mod tests {
     #[test]
     fn migration_is_idempotent_and_versioned() {
         let mut store = Store::open_in_memory().expect("store");
-        assert_eq!(store.schema_version().expect("version"), 1);
+        assert_eq!(store.schema_version().expect("version"), 2);
         store.migrate().expect("second migrate");
-        assert_eq!(store.schema_version().expect("version"), 1);
+        assert_eq!(store.schema_version().expect("version"), 2);
+        store.migrate().expect("third migrate");
+        assert_eq!(store.schema_version().expect("version"), 2);
+    }
+
+    #[test]
+    fn v1_databases_upgrade_to_v2_without_losing_items() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "tiktok-store-upgrade-{}-{unique}.sqlite",
+            std::process::id()
+        ));
+        {
+            let conn = Connection::open(&path).expect("raw open");
+            conn.execute_batch(SCHEMA_V1).expect("v1 schema");
+            conn.execute_batch("PRAGMA user_version = 1;")
+                .expect("v1 ver");
+            conn.execute(
+                "INSERT INTO authors(id, unique_id, nickname, avatar, verified)
+                 VALUES ('a', 'u', 'U', NULL, 0)",
+                [],
+            )
+            .expect("author");
+            conn.execute(
+                "INSERT INTO items(id, description, author_id, fetched_at)
+                 VALUES ('1', 'old item', 'a', 10)",
+                [],
+            )
+            .expect("item");
+        }
+        let mut store = Store::open(&path).expect("reopen");
+        assert_eq!(store.schema_version().expect("version"), 2);
+        assert_eq!(store.count_items().expect("items"), 1);
+        assert!(store.item("1").expect("get").is_some());
+        assert_eq!(store.count_assets().expect("assets"), 0);
+        let asset = asset("hash1", "https://example.invalid/a.jpg");
+        store.put_asset(&asset).expect("put asset");
+        assert_eq!(store.get_asset("hash1").expect("get"), Some(asset));
+        store.migrate().expect("idempotent after upgrade");
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    fn asset(hash: &str, url: &str) -> AssetRecord {
+        AssetRecord {
+            url_hash: hash.to_owned(),
+            url: url.to_owned(),
+            kind: "cover".to_owned(),
+            content_type: Some("image/jpeg".to_owned()),
+            bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            fetched_at: 1_000,
+            expires_at: Some(2_000),
+        }
+    }
+
+    #[test]
+    fn assets_round_trip_and_upsert_in_place() {
+        let store = Store::open_in_memory().expect("store");
+        assert_eq!(store.count_assets().expect("count"), 0);
+        assert_eq!(store.get_asset("missing").expect("get"), None);
+        let first = asset("h1", "https://example.invalid/a.jpg");
+        store.put_asset(&first).expect("put");
+        store.put_asset(&first).expect("idempotent put");
+        assert_eq!(store.count_assets().expect("count"), 1);
+        assert_eq!(store.get_asset("h1").expect("get"), Some(first.clone()));
+
+        let mut changed = first;
+        changed.kind = "avatar".to_owned();
+        changed.content_type = None;
+        changed.bytes = vec![1, 2, 3];
+        changed.fetched_at = 5_000;
+        changed.expires_at = None;
+        store.put_asset(&changed).expect("replace");
+        assert_eq!(store.count_assets().expect("count"), 1);
+        assert_eq!(store.get_asset("h1").expect("get"), Some(changed));
     }
 
     #[test]
@@ -376,7 +550,7 @@ mod tests {
             "password",
             "credential",
         ];
-        for table in ["items", "authors", "meta"] {
+        for table in ["items", "authors", "meta", "assets"] {
             for column in store.columns(table).expect("columns") {
                 let lower = column.to_ascii_lowercase();
                 for needle in forbidden {

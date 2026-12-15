@@ -1,7 +1,9 @@
 //! Transport for `tiktok.com`, WAF classification, and the host allow-list.
 //!
 //! This crate is the only place that opens a socket to TikTok. It deliberately
-//! has no signing, no cookie injection, and no retry-on-challenge behaviour.
+//! has no signing, no CAPTCHA solving, and no retry-on-challenge behaviour. The
+//! only session state it keeps is the anonymous identity cookie the edge itself
+//! issues, and that is attached only to `tiktok.com` pages, never to CDN URLs.
 //!
 //! The classifier is the single most important function here. TikTok returns
 //! the Slardar challenge with **HTTP 200**, so `status == 200` is not evidence
@@ -10,14 +12,20 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 pub use reqwest::Url;
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, LOCATION};
+use reqwest::header::{
+    ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, HeaderMap, LOCATION, RETRY_AFTER, SET_COOKIE,
+};
 
 /// Upper bound on a response we are willing to buffer. The largest observed SSR
 /// page is ~460 KB; 8 MiB leaves room for growth without allowing a memory bomb.
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Upper bound on one cached media asset (a cover thumbnail is tens of KB).
+pub const MAX_ASSET_BYTES: usize = 4 * 1024 * 1024;
 
 /// Exact size of the challenge stub captured on 2026-12-14 (E01).
 pub const WAF_STUB_BYTES: usize = 1_462;
@@ -25,21 +33,37 @@ pub const WAF_STUB_BYTES: usize = 1_462;
 /// Marker that is present in the challenge stub and absent from real pages.
 pub const WAF_MARKER: &str = "SlardarWAF";
 
+/// The anonymous identity cookie TikTok's edge sets on a first page visit.
+///
+/// This constant is only a header name. No value is hard-coded, generated, or
+/// logged; the client echoes back exactly what the edge issued.
+pub const IDENTITY_COOKIE: &str = "ttwid";
+
+/// The public web origin. All route builders take a base so tests can point
+/// them at a loopback `wiremock` server without changing production code.
+pub const WEB_ORIGIN: &str = "https://www.tiktok.com";
+
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// The classified outcome of one GET. There is no "success" boolean: a
-/// challenge, an empty body and a 500 are three different states.
+/// challenge, a rate limit, an empty body and a 500 are different states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fetch {
     /// A full page (or a JSON body) that passed the challenge check.
-    Page { url: Url, status: u16, body: String },
+    Ok { url: Url, status: u16, body: String },
     /// The edge returned the JavaScript challenge. This is terminal for the
     /// caller; the client does not retry, solve, or forge anything.
     Challenge { url: Url, bytes: usize },
+    /// HTTP 429. The caller surfaces the limit; it never retries automatically.
+    RateLimited {
+        url: Url,
+        status: u16,
+        retry_after: Option<u64>,
+    },
     /// HTTP 2xx with a blank body. Observed on some gated routes.
     Empty { url: Url, status: u16 },
-    /// A non-2xx response that is not a redirect and not the challenge stub.
+    /// A non-2xx response that is not a redirect, rate limit, or challenge stub.
     Http { url: Url, status: u16 },
     /// A 3xx. Redirects are never followed by the classifier; the caller decides.
     Redirect {
@@ -53,27 +77,33 @@ pub enum Fetch {
         limit: usize,
         observed: usize,
     },
+    /// The connection failed or the body stream broke. The message is a fixed
+    /// category, never a URL with query or signature material.
+    NetworkError { url: Url, message: &'static str },
 }
 
 impl Fetch {
     pub fn url(&self) -> &Url {
         match self {
-            Fetch::Page { url, .. }
+            Fetch::Ok { url, .. }
             | Fetch::Challenge { url, .. }
+            | Fetch::RateLimited { url, .. }
             | Fetch::Empty { url, .. }
             | Fetch::Http { url, .. }
             | Fetch::Redirect { url, .. }
-            | Fetch::TooLarge { url, .. } => url,
+            | Fetch::TooLarge { url, .. }
+            | Fetch::NetworkError { url, .. } => url,
         }
     }
 
     pub fn status(&self) -> Option<u16> {
         match self {
-            Fetch::Page { status, .. }
+            Fetch::Ok { status, .. }
+            | Fetch::RateLimited { status, .. }
             | Fetch::Empty { status, .. }
             | Fetch::Http { status, .. }
             | Fetch::Redirect { status, .. } => Some(*status),
-            Fetch::Challenge { .. } | Fetch::TooLarge { .. } => None,
+            Fetch::Challenge { .. } | Fetch::TooLarge { .. } | Fetch::NetworkError { .. } => None,
         }
     }
 }
@@ -94,14 +124,22 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
+fn retry_after(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
 /// Classify a response. The order is deliberate:
 ///
 /// 1. oversized bodies are discarded before any string work;
 /// 2. the challenge check runs on **any** status, because HTTP 200 lies;
 /// 3. redirects are surfaced rather than followed;
-/// 4. non-2xx becomes [`Fetch::Http`];
-/// 5. a blank 2xx becomes [`Fetch::Empty`];
-/// 6. everything else is a page.
+/// 4. HTTP 429 becomes [`Fetch::RateLimited`] with its `Retry-After` hint;
+/// 5. other non-2xx becomes [`Fetch::Http`];
+/// 6. a blank 2xx becomes [`Fetch::Empty`];
+/// 7. everything else is a page.
 pub fn classify(url: &Url, status: u16, headers: &HeaderMap, body: &[u8]) -> Fetch {
     if body.len() > MAX_BODY_BYTES {
         return Fetch::TooLarge {
@@ -130,6 +168,14 @@ pub fn classify(url: &Url, status: u16, headers: &HeaderMap, body: &[u8]) -> Fet
         };
     }
 
+    if status == 429 {
+        return Fetch::RateLimited {
+            url: url.clone(),
+            status,
+            retry_after: retry_after(headers),
+        };
+    }
+
     if !(200..300).contains(&status) {
         return Fetch::Http {
             url: url.clone(),
@@ -144,11 +190,39 @@ pub fn classify(url: &Url, status: u16, headers: &HeaderMap, body: &[u8]) -> Fet
         };
     }
 
-    Fetch::Page {
+    Fetch::Ok {
         url: url.clone(),
         status,
         body: String::from_utf8_lossy(body).into_owned(),
     }
+}
+
+/// Parse the anonymous identity value out of `Set-Cookie` headers.
+///
+/// Manual parsing keeps the client clear of any cookie jar API: only the one
+/// observed header name is accepted, the value ends at the first `;`, and
+/// anything outside visible ASCII or longer than 4096 bytes is ignored.
+pub fn capture_identity(headers: &HeaderMap) -> Option<String> {
+    for value in headers.get_all(SET_COOKIE) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        let Some(first) = text.split(';').next() else {
+            continue;
+        };
+        let Some((name, value)) = first.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.trim() == IDENTITY_COOKIE
+            && !value.is_empty()
+            && value.len() <= 4096
+            && value.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Some(value.to_owned());
+        }
+    }
+    None
 }
 
 /// Which hosts this crate is willing to contact.
@@ -179,17 +253,36 @@ impl HostPolicy {
         let host = url
             .host_str()
             .ok_or_else(|| WebError::HostNotAllowed(url.to_string()))?;
-        let is_tiktok =
-            host == "tiktok.com" || host == "www.tiktok.com" || host.ends_with(".tiktok.com");
-        let is_loopback =
-            self.allow_loopback && matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
-
-        if is_tiktok || is_loopback {
+        if is_tiktok_host(host) || is_media_host(host) || self.is_loopback(host) {
             Ok(())
         } else {
             Err(WebError::HostNotAllowed(host.to_owned()))
         }
     }
+
+    fn is_loopback(&self, host: &str) -> bool {
+        self.allow_loopback && matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+    }
+}
+
+fn is_tiktok_host(host: &str) -> bool {
+    host == "tiktok.com" || host.ends_with(".tiktok.com")
+}
+
+/// CDN suffixes observed in the saved fixtures. Cover thumbnails, avatars and
+/// video segments live on these hosts; they never receive the identity cookie.
+fn is_media_host(host: &str) -> bool {
+    const SUFFIXES: [&str; 6] = [
+        "tiktokcdn.com",
+        "tiktokcdn-us.com",
+        "tiktokcdn-eu.com",
+        "tiktokcdn-in.com",
+        "ttwstatic.com",
+        "tiktokv.com",
+    ];
+    SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
 }
 
 /// Transport and policy errors. A challenge is **not** an error: it is a
@@ -200,8 +293,22 @@ pub enum WebError {
     HostNotAllowed(String),
     #[error("scheme not allowed: {0}")]
     SchemeNotAllowed(String),
+    #[error("invalid route input")]
+    InvalidRoute,
     #[error("request failed: {0}")]
     Request(#[from] reqwest::Error),
+}
+
+fn network_message(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "request timed out"
+    } else if error.is_connect() {
+        "connection failed"
+    } else if error.is_body() || error.is_decode() {
+        "body stream failed"
+    } else {
+        "request failed"
+    }
 }
 
 /// A request policy plus a `reqwest` client.
@@ -212,10 +319,11 @@ pub enum WebError {
 pub struct WebClient {
     client: reqwest::Client,
     policy: HostPolicy,
+    identity: Arc<RwLock<Option<String>>>,
 }
 
 impl WebClient {
-    /// The shipped client: TikTok hosts only, HTTPS only.
+    /// The shipped client: TikTok hosts and CDNs only, HTTPS only.
     pub fn new() -> Result<Self, WebError> {
         Self::with_policy(HostPolicy::STRICT)
     }
@@ -226,50 +334,367 @@ impl WebClient {
     }
 
     pub fn with_policy(policy: HostPolicy) -> Result<Self, WebError> {
+        Self::with_identity(policy, None)
+    }
+
+    /// Build a client pre-loaded with a previously saved anonymous identity.
+    pub fn with_identity(policy: HostPolicy, identity: Option<String>) -> Result<Self, WebError> {
         let client = reqwest::Client::builder()
             .user_agent(DEFAULT_USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()?;
-        Ok(Self { client, policy })
+        Ok(Self {
+            client,
+            policy,
+            identity: Arc::new(RwLock::new(identity)),
+        })
     }
 
     pub fn policy(&self) -> HostPolicy {
         self.policy
     }
 
+    /// The current anonymous identity value, if the edge has issued one.
+    pub fn identity(&self) -> Option<String> {
+        self.identity.read().ok().and_then(|slot| slot.clone())
+    }
+
+    fn absorb_identity(&self, headers: &HeaderMap) -> Option<String> {
+        let value = capture_identity(headers)?;
+        if let Ok(mut slot) = self.identity.write() {
+            *slot = Some(value.clone());
+        }
+        Some(value)
+    }
+
+    fn attach_identity(
+        &self,
+        request: reqwest::RequestBuilder,
+        url: &Url,
+    ) -> reqwest::RequestBuilder {
+        let host = url.host_str().unwrap_or_default();
+        let may_send =
+            is_tiktok_host(host) || (self.policy.allow_loopback && self.policy.is_loopback(host));
+        if !may_send {
+            return request;
+        }
+        let Some(value) = self.identity() else {
+            return request;
+        };
+        request.header(COOKIE, format!("{}={value}", IDENTITY_COOKIE))
+    }
+
     /// GET a URL and classify the body. The body is streamed and abandoned once
     /// it would exceed [`MAX_BODY_BYTES`].
     pub async fn get(&self, url: Url) -> Result<Fetch, WebError> {
         self.policy.check(&url)?;
-        let response = self
+        let request = self
             .client
             .get(url.clone())
             .header(
                 ACCEPT,
                 "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
             )
-            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .send()
-            .await?;
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        let request = self.attach_identity(request, &url);
+        let mut response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                return Ok(Fetch::NetworkError {
+                    url,
+                    message: network_message(&error),
+                });
+            }
+        };
 
         let status = response.status().as_u16();
         let headers = response.headers().clone();
-        let mut response = response;
+        let _ = self.absorb_identity(&headers);
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > MAX_BODY_BYTES {
-                return Ok(Fetch::TooLarge {
-                    url,
-                    limit: MAX_BODY_BYTES,
-                    observed: body.len() + chunk.len(),
-                });
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if body.len() + chunk.len() > MAX_BODY_BYTES {
+                        return Ok(Fetch::TooLarge {
+                            url,
+                            limit: MAX_BODY_BYTES,
+                            observed: body.len() + chunk.len(),
+                        });
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return Ok(Fetch::NetworkError {
+                        url,
+                        message: network_message(&error),
+                    });
+                }
             }
-            body.extend_from_slice(&chunk);
         }
 
         Ok(classify(&url, status, &headers, &body))
     }
+
+    /// GET a media asset (cover, avatar) with the same host policy but no
+    /// identity cookie: CDN requests never carry page-session state.
+    pub async fn get_asset(&self, url: Url) -> Result<AssetFetch, WebError> {
+        self.policy.check(&url)?;
+        let request = self
+            .client
+            .get(url.clone())
+            .header(
+                ACCEPT,
+                "image/jpeg,image/png,image/webp,image/*;q=0.8,*/*;q=0.5",
+            )
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        let mut response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                return Ok(AssetFetch::NetworkError {
+                    url,
+                    message: network_message(&error),
+                });
+            }
+        };
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let content_type = headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or(value).trim().to_owned());
+        let mut body = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if body.len() + chunk.len() > MAX_ASSET_BYTES {
+                        return Ok(AssetFetch::TooLarge {
+                            url,
+                            limit: MAX_ASSET_BYTES,
+                            observed: body.len() + chunk.len(),
+                        });
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return Ok(AssetFetch::NetworkError {
+                        url,
+                        message: network_message(&error),
+                    });
+                }
+            }
+        }
+        Ok(classify_asset(&url, status, &headers, content_type, &body))
+    }
+}
+
+/// The classified outcome of one media GET.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetFetch {
+    Ok {
+        url: Url,
+        status: u16,
+        content_type: Option<String>,
+        bytes: Vec<u8>,
+    },
+    Challenge {
+        url: Url,
+        bytes: usize,
+    },
+    RateLimited {
+        url: Url,
+        status: u16,
+        retry_after: Option<u64>,
+    },
+    Http {
+        url: Url,
+        status: u16,
+    },
+    Redirect {
+        url: Url,
+        status: u16,
+        location: Option<String>,
+    },
+    Empty {
+        url: Url,
+        status: u16,
+    },
+    TooLarge {
+        url: Url,
+        limit: usize,
+        observed: usize,
+    },
+    NetworkError {
+        url: Url,
+        message: &'static str,
+    },
+}
+
+impl AssetFetch {
+    pub fn url(&self) -> &Url {
+        match self {
+            AssetFetch::Ok { url, .. }
+            | AssetFetch::Challenge { url, .. }
+            | AssetFetch::RateLimited { url, .. }
+            | AssetFetch::Http { url, .. }
+            | AssetFetch::Redirect { url, .. }
+            | AssetFetch::Empty { url, .. }
+            | AssetFetch::TooLarge { url, .. }
+            | AssetFetch::NetworkError { url, .. } => url,
+        }
+    }
+}
+
+fn classify_asset(
+    url: &Url,
+    status: u16,
+    headers: &HeaderMap,
+    content_type: Option<String>,
+    body: &[u8],
+) -> AssetFetch {
+    if is_waf_challenge(body) {
+        return AssetFetch::Challenge {
+            url: url.clone(),
+            bytes: body.len(),
+        };
+    }
+    if (300..400).contains(&status) {
+        let location = headers
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        return AssetFetch::Redirect {
+            url: url.clone(),
+            status,
+            location,
+        };
+    }
+    if status == 429 {
+        return AssetFetch::RateLimited {
+            url: url.clone(),
+            status,
+            retry_after: retry_after(headers),
+        };
+    }
+    if !(200..300).contains(&status) {
+        return AssetFetch::Http {
+            url: url.clone(),
+            status,
+        };
+    }
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return AssetFetch::Empty {
+            url: url.clone(),
+            status,
+        };
+    }
+    AssetFetch::Ok {
+        url: url.clone(),
+        status,
+        content_type,
+        bytes: body.to_vec(),
+    }
+}
+
+/// Build `/foryou` on `base`.
+pub fn foryou_url(base: &Url) -> Result<Url, WebError> {
+    base.join("/foryou").map_err(|_| WebError::InvalidRoute)
+}
+
+fn valid_handle(handle: &str) -> bool {
+    let handle = handle.trim().trim_start_matches('@');
+    !handle.is_empty()
+        && handle.len() <= 64
+        && handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Build `/@handle` on `base`.
+pub fn profile_url(base: &Url, handle: &str) -> Result<Url, WebError> {
+    if !valid_handle(handle) {
+        return Err(WebError::InvalidRoute);
+    }
+    let handle = handle.trim().trim_start_matches('@');
+    base.join(&format!("/@{handle}"))
+        .map_err(|_| WebError::InvalidRoute)
+}
+
+/// Build `/oembed?url=<target>` on `base`.
+pub fn oembed_url(base: &Url, target: &Url) -> Result<Url, WebError> {
+    if !is_tiktok_host(target.host_str().unwrap_or_default()) {
+        return Err(WebError::InvalidRoute);
+    }
+    let mut url = base.join("/oembed").map_err(|_| WebError::InvalidRoute)?;
+    url.query_pairs_mut().append_pair("url", target.as_str());
+    Ok(url)
+}
+
+/// Build `/api/comment/list/` for one item.
+pub fn comments_url(base: &Url, aweme_id: &str, cursor: Option<u64>) -> Result<Url, WebError> {
+    if !valid_id(aweme_id) {
+        return Err(WebError::InvalidRoute);
+    }
+    let mut url = base
+        .join("/api/comment/list/")
+        .map_err(|_| WebError::InvalidRoute)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("aid", "1988");
+        query.append_pair("aweme_id", aweme_id);
+        query.append_pair("count", "20");
+        query.append_pair("cursor", &cursor.unwrap_or(0).to_string());
+    }
+    Ok(url)
+}
+
+/// Build `/api/comment/list/reply/` for one comment thread.
+pub fn replies_url(
+    base: &Url,
+    aweme_id: &str,
+    comment_id: &str,
+    cursor: Option<u64>,
+) -> Result<Url, WebError> {
+    if !valid_id(aweme_id) || !valid_id(comment_id) {
+        return Err(WebError::InvalidRoute);
+    }
+    let mut url = base
+        .join("/api/comment/list/reply/")
+        .map_err(|_| WebError::InvalidRoute)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("aid", "1988");
+        query.append_pair("item_id", aweme_id);
+        query.append_pair("comment_id", comment_id);
+        query.append_pair("count", "20");
+        query.append_pair("cursor", &cursor.unwrap_or(0).to_string());
+    }
+    Ok(url)
+}
+
+/// Build `/api/search/suggest/guide/` for a keyword. The public route returns
+/// the same trending list for most keywords.
+pub fn suggestions_url(base: &Url, keyword: &str) -> Result<Url, WebError> {
+    let mut url = base
+        .join("/api/search/suggest/guide/")
+        .map_err(|_| WebError::InvalidRoute)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("aid", "1988");
+        query.append_pair("keyword", keyword);
+    }
+    Ok(url)
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The default production origin.
+pub fn web_origin() -> Url {
+    Url::parse(WEB_ORIGIN).expect("static origin URL")
 }
 
 // ---------------------------------------------------------------------------
@@ -279,7 +704,7 @@ impl WebClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{header_regex, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn fixture(name: &str) -> Vec<u8> {
@@ -322,7 +747,7 @@ mod tests {
             &body,
         );
         match outcome {
-            Fetch::Page { body, status, .. } => {
+            Fetch::Ok { body, status, .. } => {
                 assert_eq!(status, 200);
                 assert!(body.contains(ISLAND_MARKER_FOR_TEST));
             }
@@ -343,7 +768,7 @@ mod tests {
                 &HeaderMap::new(),
                 body
             ),
-            Fetch::Page { .. }
+            Fetch::Ok { .. }
         ));
     }
 
@@ -434,7 +859,7 @@ mod tests {
             .await
             .expect("fetch");
         match outcome {
-            Fetch::Page { body, .. } => {
+            Fetch::Ok { body, .. } => {
                 assert!(body.contains(ISLAND_MARKER_FOR_TEST));
                 assert!(body.len() > 400_000);
             }
@@ -509,5 +934,317 @@ mod tests {
             .await
             .expect("fetch");
         assert!(matches!(outcome, Fetch::Http { status: 404, .. }));
+    }
+
+    #[test]
+    fn rate_limit_is_its_own_state_with_retry_after() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, "120".parse().expect("header"));
+        let outcome = classify(
+            &url("https://www.tiktok.com/api/comment/list/"),
+            429,
+            &headers,
+            b"slow down",
+        );
+        assert_eq!(
+            outcome,
+            Fetch::RateLimited {
+                url: url("https://www.tiktok.com/api/comment/list/"),
+                status: 429,
+                retry_after: Some(120),
+            }
+        );
+        assert_eq!(outcome.status(), Some(429));
+    }
+
+    #[test]
+    fn malformed_retry_after_is_dropped_not_guessed() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            RETRY_AFTER,
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().expect("header"),
+        );
+        match classify(&url("https://www.tiktok.com/x"), 429, &headers, b"x") {
+            Fetch::RateLimited { retry_after, .. } => assert_eq!(retry_after, None),
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_policy_allows_tiktok_and_cdn_hosts_only() {
+        let strict = HostPolicy::STRICT;
+        for allowed in [
+            "https://www.tiktok.com/foryou",
+            "https://p16-common-sign.tiktokcdn.com/x.jpeg",
+            "https://v19.tiktokcdn-us.com/x",
+            "https://x.tiktokcdn-eu.com/x",
+            "https://x.tiktokcdn-in.com/x",
+            "https://sf16-website-login.ttwstatic.com/x.js",
+            "https://v16m.tiktokv.com/x.mp4",
+        ] {
+            assert!(strict.check(&url(allowed)).is_ok(), "{allowed}");
+        }
+        for denied in [
+            "https://evil.example.com/",
+            "https://tiktok.com.evil.example/",
+            "https://evil-tiktokcdn.com/",
+            "http://p16-common-sign.tiktokcdn.com/x.jpeg",
+        ] {
+            assert!(strict.check(&url(denied)).is_err(), "{denied}");
+        }
+    }
+
+    #[test]
+    fn route_builders_shape_every_phase_two_route() {
+        let base = url("https://www.tiktok.com");
+        let foryou = foryou_url(&base).expect("foryou");
+        assert_eq!(foryou.as_str(), "https://www.tiktok.com/foryou");
+
+        let profile = profile_url(&base, "@tiktok").expect("profile");
+        assert_eq!(profile.as_str(), "https://www.tiktok.com/@tiktok");
+        assert!(profile_url(&base, "bad/handle").is_err());
+        assert!(profile_url(&base, "").is_err());
+
+        let target = url("https://www.tiktok.com/@tiktok/video/6718335390845095173");
+        let oembed = oembed_url(&base, &target).expect("oembed");
+        assert_eq!(oembed.path(), "/oembed");
+        let query: Vec<(String, String)> = oembed.query_pairs().into_owned().collect();
+        assert_eq!(query, vec![("url".to_owned(), target.to_string())]);
+        assert!(oembed_url(&base, &url("https://evil.example/x")).is_err());
+
+        let comments = comments_url(&base, "7697248772358769938", Some(5)).expect("comments");
+        assert_eq!(comments.path(), "/api/comment/list/");
+        let query: std::collections::HashMap<String, String> =
+            comments.query_pairs().into_owned().collect();
+        assert_eq!(query["aweme_id"], "7697248772358769938");
+        assert_eq!(query["cursor"], "5");
+        assert_eq!(query["aid"], "1988");
+        assert!(comments_url(&base, "not-an-id", None).is_err());
+
+        let replies =
+            replies_url(&base, "7697248772358769938", "7697540261115052806", None).expect("reply");
+        assert_eq!(replies.path(), "/api/comment/list/reply/");
+        let query: std::collections::HashMap<String, String> =
+            replies.query_pairs().into_owned().collect();
+        assert_eq!(query["item_id"], "7697248772358769938");
+        assert_eq!(query["comment_id"], "7697540261115052806");
+
+        let suggest = suggestions_url(&base, "cat").expect("suggest");
+        assert_eq!(suggest.path(), "/api/search/suggest/guide/");
+        assert!(suggest.query().unwrap_or_default().contains("keyword=cat"));
+    }
+
+    #[tokio::test]
+    async fn wiremock_429_is_reported_with_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/comment/list/"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "90")
+                    .set_body_string("too many"),
+            )
+            .mount(&server)
+            .await;
+        let client = WebClient::for_tests().expect("client");
+        let outcome = client
+            .get(url(&format!("{}/api/comment/list/", server.uri())))
+            .await
+            .expect("fetch");
+        assert!(matches!(
+            outcome,
+            Fetch::RateLimited {
+                status: 429,
+                retry_after: Some(90),
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn transport_failure_maps_to_network_error_without_leaking_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        drop(listener);
+        let client = WebClient::for_tests().expect("client");
+        let outcome = client
+            .get(url(&format!(
+                "http://{address}/foryou?x_signature=super-secret"
+            )))
+            .await
+            .expect("classification, not policy error");
+        match outcome {
+            Fetch::NetworkError { message, .. } => {
+                assert!(!message.contains("secret"));
+                assert!(!message.contains("127.0.0.1"));
+            }
+            other => panic!("expected NetworkError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wiremock_assets_fetch_bytes_with_content_type_and_limits() {
+        let server = MockServer::start().await;
+        let jpeg = fixture("foryou.body.txt")[..64].to_vec();
+        Mock::given(method("GET"))
+            .and(path("/cover.jpg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/jpeg; charset=binary")
+                    .set_body_bytes(jpeg.clone()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/challenge.jpg"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(fixture("root_browser.body.txt")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/huge.jpg"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(vec![b'a'; MAX_ASSET_BYTES + 1]),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/limited.jpg"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
+            .mount(&server)
+            .await;
+
+        let client = WebClient::for_tests().expect("client");
+        let ok = client
+            .get_asset(url(&format!("{}/cover.jpg", server.uri())))
+            .await
+            .expect("asset");
+        match ok {
+            AssetFetch::Ok {
+                status,
+                content_type,
+                bytes,
+                ..
+            } => {
+                assert_eq!(status, 200);
+                assert_eq!(content_type.as_deref(), Some("image/jpeg"));
+                assert_eq!(bytes, jpeg);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        let challenge = client
+            .get_asset(url(&format!("{}/challenge.jpg", server.uri())))
+            .await
+            .expect("asset");
+        assert!(matches!(challenge, AssetFetch::Challenge { .. }));
+
+        let huge = client
+            .get_asset(url(&format!("{}/huge.jpg", server.uri())))
+            .await
+            .expect("asset");
+        assert!(matches!(
+            huge,
+            AssetFetch::TooLarge { limit, observed, .. }
+                if limit == MAX_ASSET_BYTES && observed == MAX_ASSET_BYTES + 1
+        ));
+
+        let limited = client
+            .get_asset(url(&format!("{}/limited.jpg", server.uri())))
+            .await
+            .expect("asset");
+        assert!(matches!(
+            limited,
+            AssetFetch::RateLimited {
+                status: 429,
+                retry_after: Some(30),
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn identity_is_captured_reused_and_never_sent_to_assets() {
+        let server = MockServer::start().await;
+        let issued = "issued-identity-abc";
+        Mock::given(method("GET"))
+            .and(path("/start"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header(
+                        "set-cookie",
+                        format!("{IDENTITY_COOKIE}={issued}; Path=/; HttpOnly"),
+                    )
+                    .set_body_string("hello"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/next"))
+            .and(header_regex("cookie", issued))
+            .respond_with(ResponseTemplate::new(200).set_body_string("authorized"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/cover.jpg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/jpeg")
+                    .set_body_bytes(vec![1, 2, 3]),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WebClient::for_tests().expect("client");
+        assert_eq!(client.identity(), None);
+        let first = client
+            .get(url(&format!("{}/start", server.uri())))
+            .await
+            .expect("fetch");
+        assert!(matches!(first, Fetch::Ok { .. }));
+        assert_eq!(client.identity().as_deref(), Some(issued));
+
+        let second = client
+            .get(url(&format!("{}/next", server.uri())))
+            .await
+            .expect("fetch");
+        assert!(matches!(second, Fetch::Ok { .. }), "cookie was not reused");
+
+        let asset = client
+            .get_asset(url(&format!("{}/cover.jpg", server.uri())))
+            .await
+            .expect("asset");
+        assert!(matches!(asset, AssetFetch::Ok { .. }));
+        let requests = server.received_requests().await.expect("requests");
+        let cover = requests
+            .iter()
+            .find(|request| request.url.path() == "/cover.jpg")
+            .expect("cover request");
+        assert!(
+            !cover.headers.contains_key("cookie"),
+            "CDN/media request carried the page identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_identity_is_attached_to_page_requests() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/foryou"))
+            .and(header_regex("cookie", "saved-identity-xyz"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&server)
+            .await;
+        let client = WebClient::with_identity(
+            HostPolicy::permitting_loopback(),
+            Some("saved-identity-xyz".to_owned()),
+        )
+        .expect("client");
+        let outcome = client
+            .get(url(&format!("{}/foryou", server.uri())))
+            .await
+            .expect("fetch");
+        assert!(matches!(outcome, Fetch::Ok { .. }));
     }
 }

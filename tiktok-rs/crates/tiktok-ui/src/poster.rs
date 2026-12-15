@@ -29,6 +29,27 @@ impl Poster {
     pub fn image(&self) -> egui::ColorImage {
         egui::ColorImage::from_rgba_unmultiplied([self.width, self.height], &self.rgba)
     }
+
+    /// Wrap already-decoded RGBA pixels and derive the ambient accent from
+    /// them. The binary decodes real CDN covers and passes the pixels here;
+    /// the UI still owns no network or filesystem access.
+    pub fn from_rgba(width: usize, height: usize, rgba: Vec<u8>) -> Self {
+        let brand = Colours::dark().accent_brand;
+        let accent = if width > 0
+            && height > 0
+            && width.checked_mul(height).and_then(|n| n.checked_mul(4)) == Some(rgba.len())
+        {
+            color::accent_from_rgba(&rgba, width, height, brand)
+        } else {
+            color::clamp_luma(brand, 90, 200)
+        };
+        Self {
+            width,
+            height,
+            rgba,
+            accent,
+        }
+    }
 }
 
 /// A small palette chosen from the id.
@@ -264,5 +285,21 @@ mod tests {
         assert_eq!(initial("@alice"), "A");
         assert_eq!(initial("@_9lives"), "9");
         assert_eq!(initial(""), "?");
+    }
+
+    #[test]
+    fn from_rgba_derives_the_accent_from_decoded_pixels() {
+        let rgba = [255, 80, 40, 255].repeat(4 * 4);
+        let poster = Poster::from_rgba(4, 4, rgba);
+        assert_eq!(poster.width, 4);
+        assert_eq!(poster.height, 4);
+        assert_eq!(poster.rgba.len(), 64);
+        let l = color::luma(poster.accent);
+        assert!((90..=200).contains(&l), "accent luma {l}");
+        assert_eq!(poster.image().resolution(), [4, 4]);
+        // Mismatched buffers do not panic; the accent falls back safely.
+        let odd = Poster::from_rgba(4, 4, vec![0; 5]);
+        let l = color::luma(odd.accent);
+        assert!((90..=200).contains(&l), "fallback accent luma {l}");
     }
 }

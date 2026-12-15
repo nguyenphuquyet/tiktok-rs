@@ -10,7 +10,10 @@ publish.workspace = true
 [dependencies]
 tiktok-core = { workspace = true }
 tiktok-parser = { workspace = true }
+tiktok-store = { workspace = true }
 tiktok-web = { workspace = true }
+image.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
