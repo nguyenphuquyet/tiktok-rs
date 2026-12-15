@@ -26,6 +26,9 @@ pub const SCOPE_KEY: &str = "__DEFAULT_SCOPE__";
 /// The scope key holding the For You items (E02).
 pub const FORYOU_SCOPE: &str = "webapp.foryou.video";
 
+/// The scope key holding the public profile header (R2).
+pub const PROFILE_SCOPE: &str = "webapp.user-detail";
+
 /// Everything that can go wrong while parsing a saved page.
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
@@ -84,6 +87,57 @@ pub fn parse_foryou_html(html: &str) -> Result<FeedPage, ParseError> {
     })
 }
 
+/// Parse a saved `/@handle` page into its public profile header.
+pub fn parse_profile_html(html: &str) -> Result<ProfileHeader, ParseError> {
+    let island = extract_island(html)?;
+    let scope = parse_scope(island)?;
+    let raw = scope
+        .get(PROFILE_SCOPE)
+        .ok_or(ParseError::ScopeMissing(PROFILE_SCOPE))?;
+    profile_from_value(raw)
+}
+
+/// Parse the JSON body of the profile `user-detail` scope.
+///
+/// The same shape appears inside the SSR hydration island and in saved JSON
+/// fixtures, so both entry points share one tolerant deserializer.
+pub fn parse_profile_json(json: &str) -> Result<ProfileHeader, ParseError> {
+    let value: Value = serde_json::from_str(json)?;
+    profile_from_value(&value)
+}
+
+fn profile_from_value(value: &Value) -> Result<ProfileHeader, ParseError> {
+    let raw: RawProfile = serde_json::from_value(value.clone())?;
+    let info = raw.user_info;
+    let v2 = info.stats_v2;
+    let v1 = info.stats;
+    let prefer_v2 = v2.follower_count > 0
+        || v2.following_count > 0
+        || v2.heart_count > 0
+        || v2.heart > 0
+        || v2.video_count > 0;
+    let counts = if prefer_v2 { v2 } else { v1 };
+    let likes_count = if counts.heart_count > 0 {
+        counts.heart_count
+    } else {
+        counts.heart
+    };
+    Ok(ProfileHeader {
+        author: info.user,
+        follower_count: counts.follower_count,
+        following_count: counts.following_count,
+        likes_count,
+        video_count: counts.video_count,
+        status_code: raw.status_code,
+    })
+}
+
+/// Parse the JSON body of `/oembed`.
+pub fn parse_oembed(json: &str) -> Result<OEmbed, ParseError> {
+    let value: Value = serde_json::from_str(json)?;
+    Ok(serde_json::from_value(value)?)
+}
+
 /// Parse the JSON body of `/api/comment/list/` (E15).
 pub fn parse_comments(json: &str) -> Result<CommentPage, ParseError> {
     let raw: RawCommentPage = serde_json::from_str(json)?;
@@ -92,6 +146,15 @@ pub fn parse_comments(json: &str) -> Result<CommentPage, ParseError> {
         total: raw.total,
         has_more: raw.has_more,
         cursor: raw.cursor,
+        status_code: raw.status_code,
+    })
+}
+
+/// Parse the JSON body of the public suggest route (`/api/search/suggest/guide/`).
+pub fn parse_suggestions(json: &str) -> Result<SuggestionPage, ParseError> {
+    let raw: RawSuggestionPage = serde_json::from_str(json)?;
+    Ok(SuggestionPage {
+        suggestions: raw.data,
         status_code: raw.status_code,
     })
 }
@@ -437,6 +500,104 @@ pub struct CommentUser {
 }
 
 // ---------------------------------------------------------------------------
+// Profile, oEmbed and suggestions
+// ---------------------------------------------------------------------------
+
+/// The public profile header from `webapp.user-detail` (R2).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProfileHeader {
+    pub author: Author,
+    pub follower_count: u64,
+    pub following_count: u64,
+    pub likes_count: u64,
+    pub video_count: u64,
+    pub status_code: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawProfile {
+    #[serde(default)]
+    user_info: RawProfileInfo,
+    #[serde(default, deserialize_with = "de_i64_zero")]
+    status_code: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawProfileInfo {
+    #[serde(default)]
+    user: Author,
+    #[serde(default)]
+    stats: RawProfileStats,
+    #[serde(default)]
+    stats_v2: RawProfileStats,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawProfileStats {
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    follower_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    following_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    heart_count: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    heart: u64,
+    #[serde(default, deserialize_with = "de_u64_zero")]
+    video_count: u64,
+}
+
+/// The oEmbed response body. Numeric dimensions arrive as strings in the
+/// observed sample, so they are parsed tolerantly.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct OEmbed {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_opt_u32")]
+    pub width: Option<u32>,
+    #[serde(default, deserialize_with = "de_opt_u32")]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub html: String,
+    #[serde(default)]
+    pub provider_url: String,
+    #[serde(default)]
+    pub provider_name: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub embed_product_id: Option<String>,
+    #[serde(default)]
+    pub embed_type: String,
+}
+
+/// One trending search suggestion. The public route ignores the query.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct Suggestion {
+    #[serde(default)]
+    pub word: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub group_id: Option<String>,
+}
+
+/// One page of suggestions.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SuggestionPage {
+    pub suggestions: Vec<Suggestion>,
+    pub status_code: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSuggestionPage {
+    #[serde(default)]
+    data: Vec<Suggestion>,
+    #[serde(default, deserialize_with = "de_i64_zero")]
+    status_code: i64,
+}
+
+// ---------------------------------------------------------------------------
 // Tolerant deserializers
 // ---------------------------------------------------------------------------
 
@@ -533,6 +694,14 @@ fn de_i64_zero<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Err
 fn de_opt_u64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
     let value = Option::<Value>::deserialize(deserializer)?;
     Ok(value.as_ref().and_then(value_to_u64))
+}
+
+fn de_opt_u32<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(value_to_u64)
+        .and_then(|n| u32::try_from(n).ok()))
 }
 
 fn de_opt_f64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
@@ -717,5 +886,104 @@ mod tests {
                 .unwrap_or_default()
                 .starts_with("https://")
         );
+    }
+
+    #[test]
+    fn profile_html_and_json_parse_the_public_header() {
+        let header = parse_profile_html(&fixture("profile_tiktok.body.txt")).expect("profile html");
+        assert_eq!(header.status_code, 0);
+        assert_eq!(header.author.id, "107955");
+        assert_eq!(header.author.unique_id, "tiktok");
+        assert_eq!(header.author.nickname, "TikTok");
+        assert!(header.author.verified);
+        assert_eq!(
+            header.author.signature,
+            "Your next discovery is waiting on TikTok."
+        );
+        assert!(
+            header
+                .author
+                .avatar_medium
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("https://")
+        );
+        assert_eq!(header.follower_count, 97_886_491);
+        assert_eq!(header.following_count, 2);
+        assert_eq!(header.likes_count, 472_410_748);
+        assert_eq!(header.video_count, 1_526);
+
+        let json = parse_profile_json(&fixture("profile_user-detail.json")).expect("profile json");
+        assert_eq!(json.author.unique_id, header.author.unique_id);
+        assert_eq!(json.follower_count, header.follower_count);
+        assert_eq!(json.likes_count, header.likes_count);
+    }
+
+    #[test]
+    fn profile_tolerates_numbers_strings_and_falls_back_to_v1_stats() {
+        let raw = r#"{
+            "statusCode": "0",
+            "userInfo": {
+                "user": {"id": 7, "uniqueId": "u", "nickname": "U", "verified": "true"},
+                "stats": {"followerCount": "12", "followingCount": 3, "heart": 99, "videoCount": "4"}
+            }
+        }"#;
+        let header = parse_profile_json(raw).expect("profile");
+        assert_eq!(header.author.id, "7");
+        assert!(header.author.verified);
+        assert_eq!(header.follower_count, 12);
+        assert_eq!(header.following_count, 3);
+        assert_eq!(header.likes_count, 99);
+        assert_eq!(header.video_count, 4);
+    }
+
+    #[test]
+    fn oembed_parses_string_dimensions_and_provider_fields() {
+        let embed = parse_oembed(&fixture("oembed.body.txt")).expect("oembed");
+        assert_eq!(embed.version, "1.0");
+        assert_eq!(embed.kind, "video");
+        assert_eq!(embed.width, Some(325));
+        assert_eq!(embed.height, Some(578));
+        assert_eq!(embed.provider_name, "TikTok");
+        assert_eq!(embed.provider_url, "https://www.tiktok.com");
+        assert_eq!(
+            embed.embed_product_id.as_deref(),
+            Some("6718335390845095173")
+        );
+        assert_eq!(embed.embed_type, "video");
+        assert!(embed.html.contains("/player/v1/6718335390845095173"));
+    }
+
+    #[test]
+    fn suggestions_parse_both_fixtures_with_group_ids() {
+        for (name, expected) in [
+            ("api/suggest_cat.json", "đan thy tự chọn ảnh thờ gây sốt"),
+            ("api/suggest_travel.json", "Trend Lặng Nhìn Lá Rơi Remix"),
+        ] {
+            let page = parse_suggestions(&fixture(name)).expect("suggestions");
+            assert_eq!(page.status_code, 0);
+            assert_eq!(page.suggestions.len(), 10);
+            assert_eq!(page.suggestions[0].word, expected);
+            assert!(
+                page.suggestions[0]
+                    .group_id
+                    .as_deref()
+                    .unwrap_or_default()
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+            );
+            assert!(page.suggestions.iter().all(|s| !s.word.is_empty()));
+        }
+    }
+
+    #[test]
+    fn replies_page_parses_with_the_same_shape_as_comments() {
+        let page = parse_comments(&fixture("api/comment_reply.json")).expect("replies");
+        assert_eq!(page.status_code, 0);
+        assert_eq!(page.comments.len(), 5);
+        assert_eq!(page.total, 39);
+        assert!(page.has_more);
+        assert_eq!(page.cursor, 5);
+        assert_eq!(page.comments[0].aweme_id, "7697248772358769938");
     }
 }

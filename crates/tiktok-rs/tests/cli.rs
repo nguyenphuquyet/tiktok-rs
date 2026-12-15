@@ -98,3 +98,32 @@ fn unknown_arguments_exit_two() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown argument"));
 }
+
+#[test]
+fn help_documents_offline_and_live_probe_flags() {
+    let output = run(&["--help"]);
+    assert!(output.status.success());
+    let text = stdout(&output);
+    assert!(text.contains("--offline"));
+    assert!(text.contains("--live-probe"));
+    assert!(text.contains("--open-comments"));
+}
+
+#[test]
+fn live_probe_refuses_the_offline_combination() {
+    let output = run(&["--live-probe", "--offline"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be combined with --offline"));
+}
+
+#[test]
+fn offline_fixture_demo_does_not_need_the_network() {
+    let output = run(&["--offline", "--fixture", &fixture("foryou.body.txt")]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("items=2"));
+}

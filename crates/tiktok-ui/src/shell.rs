@@ -64,6 +64,43 @@ impl FeedCard {
     }
 }
 
+/// One read-only public comment, already mapped by the binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentView {
+    pub author: String,
+    pub text: String,
+    pub likes: u64,
+    pub replies: u64,
+}
+
+/// The read-only comment thread loaded for one feed item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentThread {
+    pub item_id: String,
+    pub total: u64,
+    pub comments: Vec<CommentView>,
+}
+
+/// The public SSR profile header, already mapped by the binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileView {
+    pub handle: String,
+    pub nickname: String,
+    pub verified: bool,
+    pub signature: String,
+    pub followers: u64,
+    pub following: u64,
+    pub likes: u64,
+    pub videos: u64,
+}
+
+/// One trending suggestion from the public suggest route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestionView {
+    pub word: String,
+    pub group_id: Option<String>,
+}
+
 /// How the nav rail is presented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavMode {
@@ -216,6 +253,9 @@ pub struct Environment {
     pub fixture: Option<String>,
     pub instance: Option<String>,
     pub version: String,
+    /// Which data source supplied this session (live reads or fixture
+    /// fallback), plus any redacted fallback reason. Supplied by the binary.
+    pub source: Option<String>,
 }
 
 impl Environment {
@@ -225,6 +265,7 @@ impl Environment {
             fixture: None,
             instance: None,
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            source: None,
         }
     }
 }
@@ -244,6 +285,16 @@ pub struct Shell {
     pub search_query: String,
     pub status_message: Option<String>,
     pub comments_open: bool,
+    /// Real read-only comment thread for the active item, when loaded.
+    pub comment_thread: Option<CommentThread>,
+    /// Honest failure/gated note for the comments request, when it failed.
+    pub comments_error: Option<String>,
+    /// Real profile header, when loaded from the public SSR page.
+    pub profile: Option<ProfileView>,
+    /// Trending suggestions, when loaded from the public suggest route.
+    pub suggestions: Vec<SuggestionView>,
+    /// Honest failure/gated note for the suggestions request, when it failed.
+    pub suggestions_error: Option<String>,
     pub environment: Environment,
     pub maximized: bool,
     /// Show the diagnostic read-outs in the status bar on a release build too.
@@ -264,6 +315,9 @@ pub struct Shell {
     liked: HashSet<String>,
     /// Cards whose caption is expanded past the two-line clamp.
     expanded_captions: HashSet<String>,
+    /// Decoded cover posters supplied by the binary, keyed by feed item id.
+    /// These are real pixels from the cached thumbnail pipeline.
+    posters: HashMap<String, poster::Poster>,
     art: HashMap<String, CardArt>,
     budget: GlassBudget,
     ambient: color::TintTransition,
@@ -349,6 +403,11 @@ impl Shell {
             search_query: String::new(),
             status_message: None,
             comments_open: false,
+            comment_thread: None,
+            comments_error: None,
+            profile: None,
+            suggestions: Vec::new(),
+            suggestions_error: None,
             environment: Environment::phase1(),
             maximized: false,
             show_debug: false,
@@ -360,6 +419,7 @@ impl Shell {
             fullscreen: false,
             liked: HashSet::new(),
             expanded_captions: HashSet::new(),
+            posters: HashMap::new(),
             art: HashMap::new(),
             budget: GlassBudget::new(4),
             ambient,
@@ -377,6 +437,7 @@ impl Shell {
 
     pub fn set_feed(&mut self, feed: Vec<FeedCard>) {
         self.art.clear();
+        self.posters.clear();
         self.liked.clear();
         self.expanded_captions.clear();
         self.pager = Pager::new(feed.len().saturating_sub(1));
@@ -480,6 +541,56 @@ impl Shell {
 
     pub fn set_search_query(&mut self, query: impl Into<String>) {
         self.search_query = query.into();
+    }
+
+    /// Give one feed item its real decoded cover pixels. The next frame
+    /// rebuilds that item's texture and ambient accent from the image; the
+    /// deterministic placeholder stays the fallback when no cover is set.
+    pub fn set_card_poster(
+        &mut self,
+        id: &str,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    ) -> bool {
+        if width == 0 || height == 0 || width.saturating_mul(height).saturating_mul(4) != rgba.len()
+        {
+            return false;
+        }
+        self.posters.insert(
+            id.to_owned(),
+            poster::Poster::from_rgba(width, height, rgba),
+        );
+        self.art.remove(id);
+        true
+    }
+
+    /// Install the read-only comment thread loaded for one item.
+    pub fn set_comment_thread(&mut self, thread: CommentThread) {
+        self.comments_error = None;
+        self.comment_thread = Some(thread);
+    }
+
+    /// Record why the comment thread could not be loaded (gated, challenge,
+    /// rate limit, or offline fallback). The drawer shows this honestly.
+    pub fn set_comments_error(&mut self, message: impl Into<String>) {
+        self.comments_error = Some(message.into());
+    }
+
+    /// Install the public profile header.
+    pub fn set_profile(&mut self, profile: ProfileView) {
+        self.profile = Some(profile);
+    }
+
+    /// Install trending suggestions from the public suggest route.
+    pub fn set_suggestions(&mut self, suggestions: Vec<SuggestionView>) {
+        self.suggestions_error = None;
+        self.suggestions = suggestions;
+    }
+
+    /// Record why suggestions could not be loaded.
+    pub fn set_suggestions_error(&mut self, message: impl Into<String>) {
+        self.suggestions_error = Some(message.into());
     }
 
     fn ambient_stamp(&self) -> f64 {
@@ -636,7 +747,11 @@ impl Shell {
         if let Some(art) = self.art.get(&id) {
             return Some(art.accent);
         }
-        let poster = poster::placeholder(&id, 360, 640);
+        let poster = self
+            .posters
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| poster::placeholder(&id, 360, 640));
         let accent = poster.accent;
         let poster_texture = context.load_texture(
             format!("poster-{id}"),
@@ -1190,7 +1305,7 @@ impl Shell {
                     (
                         widgets::Icon::Person,
                         l.pick("Hồ sơ", "Profile"),
-                        Route::Profile("fixture_demo".to_owned()),
+                        Route::Profile("tiktok".to_owned()),
                         Capability::ProfileMetadata,
                     ),
                     (
@@ -1229,9 +1344,9 @@ impl Shell {
                     if expanded {
                         let version = match l {
                             Language::Vi => {
-                                format!("v{} · giai đoạn 1", self.environment.version)
+                                format!("v{} · giai đoạn 2", self.environment.version)
                             }
-                            Language::En => format!("v{} · phase 1", self.environment.version),
+                            Language::En => format!("v{} · phase 2", self.environment.version),
                         };
                         let session = l.pick("Phiên ẩn danh", "Anonymous session");
                         ui.add(
@@ -1337,9 +1452,9 @@ impl Shell {
                 ui.label(
                     RichText::new(match l {
                         Language::Vi => {
-                            format!("v{} · giai đoạn 1", self.environment.version)
+                            format!("v{} · giai đoạn 2", self.environment.version)
                         }
-                        Language::En => format!("v{} · phase 1", self.environment.version),
+                        Language::En => format!("v{} · phase 2", self.environment.version),
                     })
                     .size(12.0)
                     .color(theme.colours.text_secondary),
@@ -1400,7 +1515,7 @@ impl Shell {
                 (
                     widgets::Icon::Person,
                     l.pick("Hồ sơ", "Profile"),
-                    Route::Profile("fixture_demo".to_owned()),
+                    Route::Profile("tiktok".to_owned()),
                 ),
                 (
                     widgets::Icon::Gear,
@@ -1456,8 +1571,8 @@ impl Shell {
                 self.feed_state,
                 l.pick("Dành cho bạn", "For You"),
                 self.feed_error.as_deref().unwrap_or(l.pick(
-                    "Mẫu ẩn danh là feed duy nhất trong giai đoạn 1.",
-                    "The anonymous sample is the only feed in Phase 1.",
+                    "Chưa nạp được feed trực tuyến hay fixture. Hãy kiểm tra kết nối hoặc dùng --offline.",
+                    "No live or fixture feed was loaded. Check the network or use --offline.",
                 )),
             );
             return;
@@ -1829,8 +1944,8 @@ impl Shell {
                 {
                     self.status_message = Some(
                         l.pick(
-                            "Menu hành động khác chưa khả dụng ở giai đoạn 1",
-                            "More actions are not available in Phase 1",
+                            "Menu hành động khác chưa khả dụng",
+                            "More actions are not available",
                         )
                         .to_owned(),
                     );
@@ -2137,6 +2252,14 @@ impl Shell {
             color::mix(theme.colours.bg_elevated, theme.colours.bg_base, 0.12),
         );
         let inner = rect.shrink(14.0);
+        let thread = self
+            .comment_thread
+            .clone()
+            .filter(|thread| thread.item_id == card.id);
+        let total = thread
+            .as_ref()
+            .map(|thread| thread.total)
+            .unwrap_or(card.comments);
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(inner)
@@ -2150,11 +2273,11 @@ impl Shell {
                         &match l {
                             Language::Vi => format!(
                                 "Bình luận ({})",
-                                widgets::format_count(card.comments)
+                                widgets::format_count(total)
                             ),
                             Language::En => format!(
                                 "Comments ({})",
-                                widgets::format_count(card.comments)
+                                widgets::format_count(total)
                             ),
                         },
                     );
@@ -2172,15 +2295,113 @@ impl Shell {
                     });
                 });
                 ui.add_space(10.0);
-                widgets::empty_state(
-                    ui,
-                    theme,
-                    l.pick("Chưa có bình luận", "No comments yet"),
-                    l.pick(
-                        "Endpoint bình luận khả dụng, nhưng giai đoạn 1 chỉ nạp fixture.",
-                        "The comments endpoint is available, but Phase 1 loads fixtures only.",
-                    ),
-                );
+                if let Some(thread) = thread {
+                    if thread.comments.is_empty() {
+                        widgets::empty_state(
+                            ui,
+                            theme,
+                            l.pick("Chưa có bình luận", "No comments yet"),
+                            l.pick(
+                                "API công khai trả về danh sách rỗng cho mục này.",
+                                "The public API returned an empty list for this item.",
+                            ),
+                        );
+                    } else {
+                        let max_height = (inner.height() * 0.62).max(80.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("comments-scroll")
+                            .auto_shrink([false, true])
+                            .max_height(max_height)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 10.0;
+                                for comment in &thread.comments {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("@{}", comment.author))
+                                                    .font(crate::theme::semibold(12.0))
+                                                    .color(theme.colours.text_primary),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if comment.replies > 0 {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{} {}",
+                                                                l.pick("Trả lời", "Replies"),
+                                                                widgets::format_count(
+                                                                    comment.replies
+                                                                )
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(theme.colours.text_tertiary),
+                                                        );
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} {}",
+                                                            l.pick("Thích", "Likes"),
+                                                            widgets::format_count(comment.likes)
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(theme.colours.text_tertiary),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&comment.text)
+                                                    .size(theme.type_.caption)
+                                                    .color(theme.colours.text_primary),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                    ui.separator();
+                                }
+                            });
+                        if thread.comments.len() as u64 >= 20 && thread.total > 20 {
+                            widgets::hint(
+                                ui,
+                                theme,
+                                &match l {
+                                    Language::Vi => format!(
+                                        "Đang hiển thị {} / {} bình luận công khai (một trang, chỉ đọc).",
+                                        thread.comments.len(),
+                                        widgets::format_count(thread.total)
+                                    ),
+                                    Language::En => format!(
+                                        "Showing {} / {} public comments (one read-only page).",
+                                        thread.comments.len(),
+                                        widgets::format_count(thread.total)
+                                    ),
+                                },
+                            );
+                        }
+                    }
+                } else if let Some(error) = &self.comments_error {
+                    widgets::empty_state(
+                        ui,
+                        theme,
+                        l.pick(
+                            "Không tải được bình luận",
+                            "Comments could not be loaded",
+                        ),
+                        error,
+                    );
+                } else {
+                    widgets::empty_state(
+                        ui,
+                        theme,
+                        l.pick("Chưa có bình luận", "No comments yet"),
+                        l.pick(
+                            "Endpoint bình luận công khai sẵn sàng; mở một mục để nạp luồng chỉ đọc.",
+                            "The public comments endpoint is available; open an item to load its read-only thread.",
+                        ),
+                    );
+                }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     let state = self.state(Capability::CommentPublish);
                     widgets::capability_panel(
@@ -2260,8 +2481,8 @@ impl Shell {
             &theme,
             l.pick("Không có gì để duyệt ngoại tuyến", "Nothing to browse offline"),
             l.pick(
-                "Giai đoạn 1 phát hành shell và feed fixture. Khám phá chờ data plane được cấp phép.",
-                "Phase 1 ships the shell and the fixture feed. Explore waits for the authorized data plane.",
+                "Giai đoạn 2 đọc các endpoint công khai ẩn danh. Khám phá vẫn chờ data plane được cấp phép.",
+                "Phase 2 reads public anonymous endpoints. Explore still waits for the authorized data plane.",
             ),
         );
     }
@@ -2314,42 +2535,124 @@ impl Shell {
     fn profile_view(&mut self, ui: &mut Ui, handle: &str) {
         let theme = self.theme.clone();
         let l = self.language;
+        let profile = self
+            .profile
+            .as_ref()
+            .filter(|profile| profile.handle.eq_ignore_ascii_case(handle))
+            .cloned();
         ui.add_space(theme.space.s6);
         ui.horizontal(|ui| {
             widgets::avatar(ui, &theme, handle, handle, 96.0);
             ui.add_space(theme.space.s4);
             ui.vertical(|ui| {
-                widgets::section_title(ui, &theme, &format!("@{handle}"));
-                widgets::hint(
-                    ui,
-                    &theme,
-                    l.pick(
-                        "Hồ sơ fixture · metadata không được tải ở giai đoạn 1",
-                        "Fixture profile · metadata is not fetched in Phase 1",
-                    ),
-                );
+                let title = match &profile {
+                    Some(profile) if !profile.nickname.trim().is_empty() => {
+                        format!("{} (@{handle})", profile.nickname.trim())
+                    }
+                    _ => format!("@{handle}"),
+                };
                 ui.horizontal(|ui| {
-                    for (label, value) in [
-                        (l.pick("Đang theo dõi", "Following"), "—"),
-                        (l.pick("Người theo dõi", "Followers"), "—"),
-                        (l.pick("Lượt thích", "Likes"), "—"),
-                    ] {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(value)
-                                    .size(theme.type_.author)
-                                    .strong()
-                                    .color(theme.colours.text_primary),
-                            );
-                            ui.label(
-                                RichText::new(label)
-                                    .size(theme.type_.count)
-                                    .color(theme.colours.text_tertiary),
-                            );
-                        });
-                        ui.add_space(theme.space.s4);
+                    widgets::section_title(ui, &theme, &title);
+                    if let Some(profile) = &profile
+                        && profile.verified
+                    {
+                        let verified_bg = color::mix(
+                            theme.colours.bg_elevated,
+                            theme.colours.success,
+                            0.25,
+                        );
+                        let _ = widgets::pill(
+                            ui,
+                            &theme,
+                            l.pick("Đã xác minh", "Verified"),
+                            color::readable_text(verified_bg),
+                            verified_bg,
+                        );
                     }
                 });
+                if let Some(profile) = &profile {
+                    if !profile.signature.trim().is_empty() {
+                        ui.label(
+                            RichText::new(profile.signature.trim())
+                                .size(theme.type_.caption)
+                                .color(theme.colours.text_secondary),
+                        );
+                    }
+                    widgets::hint(
+                        ui,
+                        &theme,
+                        l.pick(
+                            "Tiêu đề công khai từ trang SSR ẩn danh · oEmbed đã phân tích",
+                            "Public header from the anonymous SSR page · oEmbed parsed",
+                        ),
+                    );
+                    ui.horizontal(|ui| {
+                        for (label, value) in [
+                            (
+                                l.pick("Đang theo dõi", "Following"),
+                                widgets::format_count(profile.following),
+                            ),
+                            (
+                                l.pick("Người theo dõi", "Followers"),
+                                widgets::format_count(profile.followers),
+                            ),
+                            (
+                                l.pick("Lượt thích", "Likes"),
+                                widgets::format_count(profile.likes),
+                            ),
+                            (
+                                l.pick("Video", "Videos"),
+                                widgets::format_count(profile.videos),
+                            ),
+                        ] {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(value)
+                                        .size(theme.type_.author)
+                                        .strong()
+                                        .color(theme.colours.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(label)
+                                        .size(theme.type_.count)
+                                        .color(theme.colours.text_tertiary),
+                                );
+                            });
+                            ui.add_space(theme.space.s4);
+                        }
+                    });
+                } else {
+                    widgets::hint(
+                        ui,
+                        &theme,
+                        l.pick(
+                            "Chưa tải hồ sơ công khai cho tài khoản này · chỉ có handle từ mục",
+                            "Public profile not loaded for this account · only the handle from the item",
+                        ),
+                    );
+                    ui.horizontal(|ui| {
+                        for (label, value) in [
+                            (l.pick("Đang theo dõi", "Following"), "—"),
+                            (l.pick("Người theo dõi", "Followers"), "—"),
+                            (l.pick("Lượt thích", "Likes"), "—"),
+                        ] {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(value)
+                                        .size(theme.type_.author)
+                                        .strong()
+                                        .color(theme.colours.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(label)
+                                        .size(theme.type_.count)
+                                        .color(theme.colours.text_tertiary),
+                                );
+                            });
+                            ui.add_space(theme.space.s4);
+                        }
+                    });
+                }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let follow = self.state(Capability::Follow);
@@ -2398,16 +2701,24 @@ impl Shell {
             ),
         );
         ui.add_space(theme.space.s3);
+        let metadata_body = if profile.is_some() {
+            l.pick(
+                "Tiêu đề công khai đã được phân tích từ trang SSR ẩn danh. Metric chi tiết và danh sách video vẫn cần endpoint có chứng thực.",
+                "The public header was parsed from the anonymous SSR page. Detailed metrics and the video list still need the attested endpoint.",
+            )
+        } else {
+            l.pick(
+                "Chưa nạp tiêu đề hồ sơ công khai cho tài khoản này. Route hồ sơ công khai sẵn sàng khi có fixture hoặc lần chạy trực tiếp.",
+                "The public profile header is not loaded for this account. The public profile route is ready when a fixture or live run supplies it.",
+            )
+        };
         widgets::capability_panel(
             ui,
             &theme,
             l,
             self.state(Capability::ProfileMetadata),
             l.pick("Tiêu đề hồ sơ", "Profile header"),
-            l.pick(
-                "Endpoint metadata bị giới hạn tần suất. Giai đoạn 1 chỉ dùng tác giả của mục fixture.",
-                "The metadata endpoint is rate-controlled. Phase 1 uses the fixture item's author only.",
-            ),
+            metadata_body,
         );
     }
 
@@ -2482,8 +2793,8 @@ impl Shell {
                     l,
                     self.state(Capability::Playback),
                     l.pick(
-                        "Phát lại là poster ở giai đoạn 1",
-                        "Playback is a poster in Phase 1",
+                        "Phát lại mới là poster · chưa phát video",
+                        "Playback is still a poster · no video decode",
                     ),
                     l.pick(
                         "Media vẫn được mô phỏng cho tới khi một GOP H.264 được cấp phép mở khoá Spike 1. Đây không phải spinner và không phải lỗi.",
@@ -2570,17 +2881,56 @@ impl Shell {
             ),
         );
         ui.add_space(theme.space.s3);
-        widgets::capability_panel(
-            ui,
-            &theme,
-            l,
-            self.state(Capability::SearchSuggestions),
-            l.pick("Gợi ý", "Suggestions"),
-            l.pick(
-                "Endpoint gợi ý công khai bỏ qua từ khoá. Gợi ý được gắn nhãn 'Trending', không cá nhân hoá.",
-                "The public suggest endpoint ignores the keyword. Suggestions are labelled 'Trending', not personalised.",
-            ),
-        );
+        if !self.suggestions.is_empty() {
+            widgets::section_title(ui, &theme, l.pick("Thịnh hành", "Trending"));
+            widgets::hint(
+                ui,
+                &theme,
+                l.pick(
+                    "Gợi ý công khai từ endpoint suggest, không cá nhân hoá. Chọn một gợi ý để điền truy vấn.",
+                    "Public suggestions from the suggest endpoint, not personalised. Pick one to fill the query.",
+                ),
+            );
+            ui.add_space(theme.space.s2);
+            let mut chosen: Option<String> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("suggestions-scroll")
+                .max_height(240.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for suggestion in &self.suggestions {
+                        if widgets::button(ui, &theme, &suggestion.word).clicked() {
+                            chosen = Some(suggestion.word.clone());
+                        }
+                    }
+                });
+            if let Some(word) = chosen {
+                self.search_query = word.clone();
+                self.navigate(Route::Search(word));
+            }
+        } else if let Some(error) = &self.suggestions_error {
+            widgets::capability_panel(
+                ui,
+                &theme,
+                l,
+                self.state(Capability::SearchSuggestions),
+                l.pick("Gợi ý", "Suggestions"),
+                error,
+            );
+        } else {
+            widgets::capability_panel(
+                ui,
+                &theme,
+                l,
+                self.state(Capability::SearchSuggestions),
+                l.pick("Gợi ý", "Suggestions"),
+                l.pick(
+                    "Endpoint gợi ý công khai bỏ qua từ khoá. Gợi ý được gắn nhãn 'Trending', không cá nhân hoá.",
+                    "The public suggest endpoint ignores the keyword. Suggestions are labelled 'Trending', not personalised.",
+                ),
+            );
+        }
         ui.add_space(theme.space.s4);
         widgets::empty_state(
             ui,
@@ -2590,8 +2940,8 @@ impl Shell {
                 "No result list in this build",
             ),
             l.pick(
-                "Giai đoạn 1 ngoại tuyến. Route tìm kiếm tồn tại để trạng thái có thể được đánh giá.",
-                "Phase 1 is offline. The search route exists so the state is reviewable.",
+                "Trang kết quả cần request có chứng thực. Gợi ý thịnh hành ở trên là dữ liệu công khai.",
+                "Result pages need an attested request. The trending suggestions above are public data.",
             ),
         );
     }
@@ -2608,8 +2958,8 @@ impl Shell {
                     ui,
                     &theme,
                     l.pick(
-                        "Giai đoạn 1 mở các công tắc thiết kế và an toàn. Cài đặt phát lại và quyền riêng tư sẽ đến cùng capability của chúng.",
-                        "Phase 1 exposes the design and safety switches. Playback and privacy settings arrive with their capabilities.",
+                        "Giai đoạn 2 mở các công tắc thiết kế và an toàn. Cài đặt phát lại và quyền riêng tư sẽ đến cùng capability của chúng.",
+                        "Phase 2 exposes the design and safety switches. Playback and privacy settings arrive with their capabilities.",
                     ),
                 );
                 ui.add_space(theme.space.s4);
@@ -2767,6 +3117,16 @@ impl Shell {
                             .color(theme.colours.text_secondary),
                     );
                 }
+                if let Some(source) = &self.environment.source {
+                    ui.label(
+                        RichText::new(match l {
+                            Language::Vi => format!("Nguồn dữ liệu: {source}"),
+                            Language::En => format!("Data source: {source}"),
+                        })
+                        .size(12.0)
+                        .color(theme.colours.text_secondary),
+                    );
+                }
                 if let Some(instance) = &self.environment.instance {
                     ui.label(
                         RichText::new(match l {
@@ -2781,15 +3141,15 @@ impl Shell {
                 let response =
                     widgets::button(ui, &theme, l.pick("Mở trên tiktok.com", "Open on tiktok.com"));
                 response.on_hover_text(l.pick(
-                    "Helper nền tảng tồn tại, nhưng giai đoạn 1 ngoại tuyến và không bao giờ mở request trực tiếp.",
-                    "The platform helper exists, but Phase 1 is offline and never opens a live request.",
+                    "Helper nền tảng tồn tại, nhưng shell không mở trình duyệt hoặc điều hướng trực tiếp từ đây.",
+                    "The platform helper exists, but the shell does not open a browser or navigate live from here.",
                 ));
                 widgets::hint(
                     ui,
                     &theme,
                     l.pick(
-                        "Bị tắt trong bản ngoại tuyến. platform::browser_command() được kiểm thử mà không mở trang.",
-                        "Disabled in the offline build. platform::browser_command() is tested without opening a page.",
+                        "Bị tắt trong shell. platform::browser_command() được kiểm thử mà không mở trang.",
+                        "Disabled in the shell. platform::browser_command() is tested without opening a page.",
                     ),
                 );
                 ui.add_space(theme.space.s4);
@@ -2798,10 +3158,10 @@ impl Shell {
                 for (state, title, body) in [
                     (
                         self.state(Capability::FeedSample),
-                        l.pick("Chỉ fixture", "Fixtures only"),
+                        l.pick("Đọc công khai + fixture", "Public reads + fixtures"),
                         l.pick(
-                            "Binary này không thực hiện request TikTok trực tiếp.",
-                            "No live TikTok request is made by this binary.",
+                            "Mặc định đọc các endpoint công khai ẩn danh và tự lùi về fixture khi edge chặn; không ký và không có phiên.",
+                            "By default the client reads public anonymous endpoints and falls back to fixtures when the edge blocks; no signing, no session.",
                         ),
                     ),
                     (
@@ -2919,6 +3279,37 @@ mod tests {
         // A test has no painter, so acknowledge the texture uploads instead of
         // letting the delta drop (which is a debug assertion in epaint).
         output.textures_delta.clear();
+    }
+
+    fn shape_text(shape: &egui::Shape, out: &mut String) {
+        match shape {
+            egui::Shape::Text(text) => {
+                out.push_str(&text.galley.job.text);
+                out.push('\n');
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    shape_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn frame_text(context: &egui::Context, shell: &mut Shell, time: f64) -> String {
+        let raw = RawInput {
+            screen_rect: Some(screen()),
+            time: Some(time),
+            focused: true,
+            ..Default::default()
+        };
+        let mut output = context.run_ui(raw, |ui| shell.ui(ui));
+        output.textures_delta.clear();
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            shape_text(&clipped.shape, &mut text);
+        }
+        text
     }
 
     fn press(key: Key, modifiers: Modifiers) -> Event {
@@ -3062,5 +3453,89 @@ mod tests {
             }
             assert_eq!(shell.route, route);
         }
+    }
+
+    #[test]
+    fn real_poster_override_derives_accent_and_clears_on_new_feed() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        assert!(!shell.set_card_poster("7697248772358769938", 0, 4, vec![0; 0]));
+        let warm = [255, 80, 40, 255].repeat(16);
+        assert!(shell.set_card_poster("7697248772358769938", 4, 4, warm));
+        frame(&context, &mut shell, 0.0, Vec::new());
+        let art = shell
+            .art
+            .get("7697248772358769938")
+            .expect("real poster texture");
+        let l = color::luma(art.accent);
+        assert!((90..=200).contains(&l), "accent luma {l}");
+        shell.set_feed(feed());
+        assert!(shell.posters.is_empty());
+        assert!(shell.art.is_empty());
+        frame(&context, &mut shell, 0.1, Vec::new());
+        assert!(shell.art.contains_key("7697248772358769938"));
+    }
+
+    #[test]
+    fn comments_drawer_renders_real_thread_and_error_states() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.comments_open = true;
+        shell.set_comment_thread(CommentThread {
+            item_id: "7697248772358769938".to_owned(),
+            total: 2_424,
+            comments: vec![CommentView {
+                author: "fixture_author".to_owned(),
+                text: "real public comment text".to_owned(),
+                likes: 12,
+                replies: 3,
+            }],
+        });
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("@fixture_author"), "{text}");
+        assert!(text.contains("real public comment text"), "{text}");
+
+        shell.comment_thread = None;
+        shell.set_comments_error("Bị chặn bởi kiểm tra WAF (HTTP 403)");
+        let text = frame_text(&context, &mut shell, 0.1);
+        assert!(text.contains("Bị chặn bởi kiểm tra WAF"), "{text}");
+        assert!(text.contains("Không tải được bình luận"), "{text}");
+    }
+
+    #[test]
+    fn profile_and_suggestions_render_real_public_data() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_profile(ProfileView {
+            handle: "tiktok".to_owned(),
+            nickname: "TikTok".to_owned(),
+            verified: true,
+            signature: "Your next discovery is waiting on TikTok.".to_owned(),
+            followers: 97_886_491,
+            following: 2,
+            likes: 472_410_748,
+            videos: 1_526,
+        });
+        shell.navigate(Route::Profile("tiktok".to_owned()));
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(
+            text.contains("Your next discovery is waiting on TikTok."),
+            "{text}"
+        );
+        assert!(text.contains("Đã xác minh"), "{text}");
+
+        shell.set_suggestions(vec![SuggestionView {
+            word: "trending fixture word".to_owned(),
+            group_id: Some("123".to_owned()),
+        }]);
+        shell.navigate(Route::Search(String::new()));
+        let text = frame_text(&context, &mut shell, 0.1);
+        assert!(text.contains("trending fixture word"), "{text}");
+        assert!(text.contains("Thịnh hành"), "{text}");
+
+        shell.set_suggestions(Vec::new());
+        shell.set_suggestions_error("Gợi ý bị chặn bởi WAF");
+        let text = frame_text(&context, &mut shell, 0.2);
+        assert!(text.contains("Gợi ý bị chặn bởi WAF"), "{text}");
     }
 }
