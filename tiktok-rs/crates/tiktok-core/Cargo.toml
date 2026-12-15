@@ -1,0 +1,11 @@
+[package]
+name = "tiktok-core"
+description = "Domain types, capability model and policy errors. No I/O, no async."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true

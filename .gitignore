@@ -1,0 +1,17 @@
+# Build output
+/target/
+**/target/
+
+# Local tooling
+**/node_modules/
+
+# Research captures that must not be redistributed: third-party executable
+# JavaScript bundles and anonymous session material (Set-Cookie headers with
+# ttwid / msToken / tt_csrf_token). They stay on the capture machine only; see
+# research/LEGAL_AND_COMPLIANCE.md and tiktok-rs/tests/fixtures/MANIFEST.md.
+research/fixtures/web/bundles/
+research/fixtures/web/bundle_webapp-desktop.js
+research/fixtures/web/foryou_headers.json
+research/fixtures/web/observations.json
+tiktok-rs/tests/fixtures/web/foryou_headers.json
+tiktok-rs/tests/fixtures/web/observations.json

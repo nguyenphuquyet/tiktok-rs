@@ -1,0 +1,23 @@
+# Research prototypes for TikTok-RS.
+#
+# This workspace exists ONLY to validate technical hypotheses during the
+# research phase. Nothing here is production code: the members are throwaway
+# measurement harnesses and must never be imported by the future application
+# workspace. See research/prototypes/README.md.
+[workspace]
+resolver = "2"
+members = [
+    "p01_oauth_loopback",
+    "p02_cache_bench",
+    "p03_frame_path",
+    "p04_range_prefetch",
+]
+
+[workspace.package]
+edition = "2021"
+publish = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

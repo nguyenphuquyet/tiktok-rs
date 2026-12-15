@@ -1,0 +1,4 @@
+﻿fixture=tests/fixtures/web/foryou.body.txt
+status=0 items=2
+  #1 id=7697248772358769938 author_id=6877164705438450690 576x1024 6s digg=332800 variants=4 best=normal_540_0
+  #2 id=7693113599358864647 author_id=7293461211411547144 576x1024 10s digg=1700000 variants=3 best=normal_540_0

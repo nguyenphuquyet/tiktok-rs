@@ -1,0 +1,14 @@
+[package]
+name = "p01_oauth_loopback"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "p01_oauth_loopback"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
