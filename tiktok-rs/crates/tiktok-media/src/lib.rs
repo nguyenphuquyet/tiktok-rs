@@ -1,10 +1,25 @@
-//! Media types and variant selection. No decoder is linked in Phase 0.
+//! Native media: variant selection, bounded ISO-BMFF demux, OpenH264 decode,
+//! VUI-aware YUV→RGBA conversion and a worker-thread playback engine.
 //!
-//! The trait exists so the player can be tested with a fake backend and so the
-//! `openh264` (or future `libmpv`) dependency stays optional. The real decoder
-//! lands in Phase 3 (`ADR-0013`).
+//! Phase 3 uses in-process H.264 (`openh264`) with software conversion and
+//! `egui` texture upload, as accepted in `ADR-0013` after Spike 1 confirmed a
+//! real 1080×1920 GOP decode. The crate owns no network I/O and constructs no
+//! TikTok URL; callers supply a local file or fetched bytes.
 
 #![forbid(unsafe_code)]
+
+pub mod color;
+pub mod decode;
+pub mod mp4;
+pub mod player;
+
+pub use color::{ColorInfo, Matrix, SpsInfo, parse_sps, yuv420_to_rgba};
+pub use decode::OpenH264Backend;
+pub use mp4::{AudioTrack, AvcConfig, Movie, Sample, VideoTrack, open_movie};
+pub use player::{
+    AudioInfo, DEFAULT_READY_FRAMES, MAX_READY_FRAMES, MIN_READY_FRAMES, PlaybackEngine,
+    PlaybackSnapshot, PlayerOptions,
+};
 
 /// Pixel layout of a decoded frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,11 +133,15 @@ pub fn select_variant(variants: &[Variant], max_height: u32) -> Option<&Variant>
     })
 }
 
-/// A decoder. The real implementation is Phase 3; tests use a fake.
+/// A decoder. Tests use a fake backend; [`OpenH264Backend`] is the real one.
 pub trait VideoBackend: Send {
     fn name(&self) -> &'static str;
     /// Decode one access unit. A `None` result means "no frame yet".
     fn decode(&mut self, sample: &[u8], pts_ms: i64) -> Result<Option<Frame>, MediaError>;
+    /// Drain delayed pictures at end-of-stream (B-frame reordering).
+    fn flush(&mut self) -> Result<Vec<Frame>, MediaError> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -131,6 +150,12 @@ pub enum MediaError {
     UnsupportedCodec(Codec),
     #[error("malformed media: {0}")]
     Malformed(&'static str),
+    #[error("unsupported media: {0}")]
+    Unsupported(&'static str),
+    #[error("decoder error: {0}")]
+    Decoder(String),
+    #[error("media i/o error: {0}")]
+    Io(String),
     #[error("frame geometry overflow")]
     GeometryOverflow,
 }

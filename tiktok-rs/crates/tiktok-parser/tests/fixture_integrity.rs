@@ -77,6 +77,11 @@ fn every_copied_fixture_still_matches_the_research_original() {
         return;
     }
     for (expected, relative) in read_sums() {
+        if relative.starts_with("media/") {
+            // Derived from a locally authorised user clip, not copied from
+            // research/fixtures/; the recorded-hash test above still covers it.
+            continue;
+        }
         let original = research.join(&relative);
         let bytes = std::fs::read(&original)
             .unwrap_or_else(|error| panic!("read {}: {error}", original.display()));
@@ -97,6 +102,9 @@ fn the_load_bearing_fixtures_are_present() {
         "web/foryou_repeat_ids.json",
         "web/root_browser.body.txt",
         "web/api/comment_list_1.json",
+        "media/testh264_3s.mp4",
+        "media/testh264_seek.mp4",
+        "media/testh264_gop.h264",
         "SHA256SUMS",
         "MANIFEST.md",
     ] {

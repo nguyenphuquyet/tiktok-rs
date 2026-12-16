@@ -100,13 +100,53 @@ fn unknown_arguments_exit_two() {
 }
 
 #[test]
-fn help_documents_offline_and_live_probe_flags() {
+fn help_documents_offline_live_probe_and_media_flags() {
     let output = run(&["--help"]);
     assert!(output.status.success());
     let text = stdout(&output);
     assert!(text.contains("--offline"));
     assert!(text.contains("--live-probe"));
     assert!(text.contains("--open-comments"));
+    assert!(text.contains("--media <path>"));
+    assert!(text.contains("--no-media"));
+    assert!(text.contains("--seek <seconds>"));
+    assert!(text.contains("--paused"));
+    assert!(text.contains("--media-bench"));
+}
+
+#[test]
+fn a_missing_explicit_media_file_fails_before_the_bench() {
+    let output = run(&[
+        "--media",
+        "definitely-not-a-clip.mp4",
+        "--media-bench",
+        "--offline",
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("media file not found"), "{stderr}");
+}
+
+#[test]
+fn media_bench_refuses_no_media_and_bad_seek_values() {
+    let output = run(&["--media-bench", "--no-media"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--no-media"));
+
+    let output = run(&["--seek", "not-a-number"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid seek time"));
+
+    let output = run(&["--seek", "-1"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("non-negative"));
+}
+
+#[test]
+fn media_and_no_media_are_mutually_exclusive() {
+    let output = run(&["--media", "clip.mp4", "--no-media"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be combined"));
 }
 
 #[test]

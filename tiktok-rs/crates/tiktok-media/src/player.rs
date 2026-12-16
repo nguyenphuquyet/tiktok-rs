@@ -1,0 +1,796 @@
+//! Worker-thread playback engine: bounded frame queue, wall-clock timeline,
+//! seek-to-keyframe, play/pause/speed/loop and clean teardown.
+//!
+//! The UI thread never decodes. It reads a [`PlaybackSnapshot`], applies user
+//! controls, and takes at most the latest due frame per paint. The worker
+//! decodes access units in container decode order, maps decoded pictures to
+//! display-order PTS values, drops frames before a seek target, and stops
+//! decoding when the bounded queue is full or playback is paused.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::decode::{OpenH264Backend, yuv_to_frame};
+use crate::mp4::{Movie, open_movie};
+use crate::{Frame, MediaError, VideoBackend};
+
+/// Default decoded-frame queue bound (ADR-0013 invariant: ~8–12 frames).
+pub const DEFAULT_READY_FRAMES: usize = 8;
+/// Minimum queue bound accepted by [`PlayerOptions`].
+pub const MIN_READY_FRAMES: usize = 2;
+/// Maximum queue bound accepted by [`PlayerOptions`].
+pub const MAX_READY_FRAMES: usize = 32;
+/// Tolerance in milliseconds when selecting a frame to present.
+const PRESENT_TOLERANCE_MS: i64 = 18;
+
+/// Audio track metadata parsed from the container. No audio device is opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioInfo {
+    pub codec: &'static str,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlayerOptions {
+    pub loop_enabled: bool,
+    pub max_queue: usize,
+}
+
+impl Default for PlayerOptions {
+    fn default() -> Self {
+        Self {
+            loop_enabled: false,
+            max_queue: DEFAULT_READY_FRAMES,
+        }
+    }
+}
+
+/// Read-only state snapshot for the UI/binary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaybackSnapshot {
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub playing: bool,
+    pub ended: bool,
+    pub buffering: bool,
+    pub queue_len: usize,
+    pub max_queue: usize,
+    pub decoded_frames: u64,
+    pub dropped_frames: u64,
+    pub width: u32,
+    pub height: u32,
+    pub audio: Option<AudioInfo>,
+    pub generation: u64,
+    pub error: Option<String>,
+}
+
+struct State {
+    playing: bool,
+    speed: f32,
+    loop_enabled: bool,
+    base_ms: u64,
+    anchor: Option<Instant>,
+    duration_ms: u64,
+    ended: bool,
+    closed: bool,
+    seek_request: Option<u64>,
+    generation: u64,
+    preview_decode: bool,
+    awaiting_preview: bool,
+    queue: VecDeque<Frame>,
+    max_queue: usize,
+    width: u32,
+    height: u32,
+    audio: Option<AudioInfo>,
+    decoded_frames: u64,
+    dropped_frames: u64,
+    error: Option<String>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn current_position(state: &State, now: Instant) -> u64 {
+    let raw = if state.playing {
+        let elapsed_ms = state
+            .anchor
+            .map(|anchor| now.saturating_duration_since(anchor).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        state.base_ms as f64 + elapsed_ms * f64::from(state.speed)
+    } else {
+        state.base_ms as f64
+    };
+    raw.clamp(0.0, state.duration_ms as f64) as u64
+}
+
+fn sync_clock(state: &mut State, now: Instant) {
+    let position = current_position(state, now);
+    if state.playing && state.duration_ms > 0 && position >= state.duration_ms {
+        state.base_ms = state.duration_ms;
+        state.anchor = None;
+        if state.loop_enabled {
+            // Keep `playing` true; the worker restarts the clip from 0 once
+            // the clock reaches duration. Clamped at duration until then.
+        } else {
+            state.playing = false;
+            state.ended = true;
+        }
+    }
+}
+
+fn rebase_clock(state: &mut State, now: Instant) {
+    let position = current_position(state, now);
+    state.base_ms = position;
+    state.anchor = if state.playing && position < state.duration_ms {
+        Some(now)
+    } else {
+        None
+    };
+}
+
+struct Cursor {
+    backend: OpenH264Backend,
+    sample_index: usize,
+    display_pts: Vec<i64>,
+    display_index: usize,
+    pending: VecDeque<Frame>,
+    flushed: bool,
+    eos: bool,
+    target_ms: u64,
+    dropped_before_target: u64,
+}
+
+impl Cursor {
+    fn new(movie: &Movie, target_ms: u64, _bytes: &[u8]) -> Result<Self, MediaError> {
+        let target = target_ms.min(movie.duration_ms);
+        let video = &movie.video;
+        let keyframe_index = video
+            .samples
+            .iter()
+            .enumerate()
+            .filter(|(_, sample)| sample.keyframe && movie.video_pts_ms(sample) <= target as i64)
+            .map(|(index, _)| index)
+            .next_back()
+            .unwrap_or(0);
+        let mut display_pts: Vec<i64> = video.samples[keyframe_index..]
+            .iter()
+            .map(|sample| movie.video_pts_ms(sample))
+            .collect();
+        display_pts.sort_unstable();
+        let backend = OpenH264Backend::new(&video.avc)?;
+        Ok(Self {
+            backend,
+            sample_index: keyframe_index,
+            display_pts,
+            display_index: 0,
+            pending: VecDeque::new(),
+            flushed: false,
+            eos: false,
+            target_ms: target,
+            dropped_before_target: 0,
+        })
+    }
+
+    fn target_ms(&self) -> u64 {
+        self.target_ms
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn is_eos(&self) -> bool {
+        self.eos
+    }
+
+    fn take_dropped_before_target(&mut self) -> u64 {
+        std::mem::take(&mut self.dropped_before_target)
+    }
+
+    fn peek_pts(&self) -> i64 {
+        self.display_pts
+            .get(self.display_index)
+            .copied()
+            .unwrap_or_else(|| {
+                self.display_pts
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(33)
+            })
+    }
+
+    fn next_pts(&mut self) -> i64 {
+        let pts = self.peek_pts();
+        self.display_index += 1;
+        pts
+    }
+
+    fn accept(&mut self, mut frame: Frame) {
+        let pts = self.next_pts();
+        frame.pts_ms = pts;
+        if pts < self.target_ms as i64 {
+            self.dropped_before_target += 1;
+        } else {
+            self.pending.push_back(frame);
+        }
+    }
+
+    fn step(&mut self, movie: &Movie, bytes: &[u8]) -> Result<Option<Frame>, MediaError> {
+        if let Some(frame) = self.pending.pop_front() {
+            if self.flushed && self.pending.is_empty() {
+                self.eos = true;
+            }
+            return Ok(Some(frame));
+        }
+        if self.flushed {
+            self.eos = true;
+            return Ok(None);
+        }
+        if self.sample_index >= movie.video.samples.len() {
+            let frames = self.backend.flush()?;
+            self.flushed = true;
+            for frame in frames {
+                self.accept(frame);
+            }
+            if self.pending.is_empty() {
+                self.eos = true;
+            }
+            return Ok(self.pending.pop_front());
+        }
+        let sample = movie.video_sample(bytes, self.sample_index)?;
+        self.sample_index += 1;
+        let pts = self.peek_pts();
+        if pts < self.target_ms as i64 {
+            // Decode reference frames before a seek target without paying for
+            // RGBA conversion; only the picture presented at the target needs
+            // pixels on the UI thread.
+            if self.backend.decode_discard(sample)? {
+                self.display_index += 1;
+                self.dropped_before_target += 1;
+            }
+            return Ok(None);
+        }
+        let color = self.backend.color();
+        let decoded = self
+            .backend
+            .decode_picture(sample, |yuv| yuv_to_frame(yuv, pts, color))?;
+        if let Some(frame) = decoded {
+            self.display_index += 1;
+            self.pending.push_back(frame);
+            return Ok(self.pending.pop_front());
+        }
+        Ok(None)
+    }
+}
+
+/// Playback engine owning the worker thread and the shared state.
+pub struct PlaybackEngine {
+    shared: Arc<Shared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PlaybackEngine {
+    /// Open a local MP4, parse it synchronously, and start the decode worker.
+    pub fn open(path: &Path, options: PlayerOptions) -> Result<Self, MediaError> {
+        let (movie, bytes) = open_movie(path)?;
+        Self::start(movie, bytes, options)
+    }
+
+    /// Open an in-memory MP4 (e.g. a live variant fetched within the asset cap),
+    /// parse it synchronously, and start the decode worker.
+    pub fn open_bytes(bytes: Vec<u8>, options: PlayerOptions) -> Result<Self, MediaError> {
+        let movie = Movie::parse(&bytes)?;
+        Self::start(movie, bytes, options)
+    }
+
+    fn start(movie: Movie, bytes: Vec<u8>, options: PlayerOptions) -> Result<Self, MediaError> {
+        let duration_ms = movie.duration_ms;
+        let audio = movie.audio.as_ref().map(|track| AudioInfo {
+            codec: track.codec,
+            sample_rate: track.sample_rate,
+            channels: track.channels,
+        });
+        let max_queue = options.max_queue.clamp(MIN_READY_FRAMES, MAX_READY_FRAMES);
+        let state = State {
+            playing: true,
+            speed: 1.0,
+            loop_enabled: options.loop_enabled,
+            base_ms: 0,
+            anchor: Some(Instant::now()),
+            duration_ms,
+            ended: false,
+            closed: false,
+            seek_request: Some(0),
+            generation: 1,
+            preview_decode: false,
+            awaiting_preview: false,
+            queue: VecDeque::with_capacity(max_queue),
+            max_queue,
+            width: movie.video.width,
+            height: movie.video.height,
+            audio,
+            decoded_frames: 0,
+            dropped_frames: 0,
+            error: None,
+        };
+        let shared = Arc::new(Shared {
+            state: Mutex::new(state),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("tiktok-media-decode".to_owned())
+            .spawn(move || worker_loop(movie, bytes, worker_shared))
+            .map_err(|error| MediaError::Io(format!("spawn decode worker: {error}")))?;
+        Ok(Self {
+            shared,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn snapshot(&self) -> PlaybackSnapshot {
+        let now = Instant::now();
+        let mut state = self.shared.lock();
+        sync_clock(&mut state, now);
+        PlaybackSnapshot {
+            position_ms: current_position(&state, now),
+            duration_ms: state.duration_ms,
+            playing: state.playing,
+            ended: state.ended,
+            buffering: state.queue.is_empty() && !state.ended && state.error.is_none(),
+            queue_len: state.queue.len(),
+            max_queue: state.max_queue,
+            decoded_frames: state.decoded_frames,
+            dropped_frames: state.dropped_frames,
+            width: state.width,
+            height: state.height,
+            audio: state.audio.clone(),
+            generation: state.generation,
+            error: state.error.clone(),
+        }
+    }
+
+    pub fn set_playing(&self, playing: bool) {
+        let now = Instant::now();
+        let mut state = self.shared.lock();
+        if playing {
+            sync_clock(&mut state, now);
+            let at_end = state.ended
+                || (state.duration_ms > 0 && current_position(&state, now) >= state.duration_ms);
+            if at_end {
+                state.ended = false;
+                state.playing = true;
+                state.base_ms = 0;
+                state.anchor = Some(now);
+                state.seek_request = Some(0);
+                state.preview_decode = false;
+                state.awaiting_preview = false;
+                state.generation = state.generation.wrapping_add(1);
+                let cleared = state.queue.len() as u64;
+                state.dropped_frames += cleared;
+                state.queue.clear();
+            } else {
+                let position = current_position(&state, now);
+                state.playing = true;
+                state.base_ms = position;
+                state.anchor = if position < state.duration_ms {
+                    Some(now)
+                } else {
+                    None
+                };
+            }
+        } else {
+            let position = current_position(&state, now);
+            state.base_ms = position;
+            state.anchor = None;
+            state.playing = false;
+            state.preview_decode = false;
+        }
+    }
+
+    pub fn toggle_playing(&self) -> bool {
+        let snapshot = self.snapshot();
+        let next = !snapshot.playing;
+        self.set_playing(next);
+        next
+    }
+
+    pub fn seek_ms(&self, target_ms: u64) {
+        let now = Instant::now();
+        let mut state = self.shared.lock();
+        let target = target_ms.min(state.duration_ms);
+        state.base_ms = target;
+        state.ended = false;
+        state.anchor = if state.playing { Some(now) } else { None };
+        state.seek_request = Some(target);
+        state.preview_decode = !state.playing;
+        state.awaiting_preview = false;
+        state.generation = state.generation.wrapping_add(1);
+        let cleared = state.queue.len() as u64;
+        state.dropped_frames += cleared;
+        state.queue.clear();
+    }
+
+    pub fn seek_fraction(&self, fraction: f32) {
+        let duration = self.shared.lock().duration_ms;
+        let target = (f64::from(fraction.clamp(0.0, 1.0)) * duration as f64).round() as u64;
+        self.seek_ms(target);
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        let speed = speed.clamp(0.25, 4.0);
+        let now = Instant::now();
+        let mut state = self.shared.lock();
+        rebase_clock(&mut state, now);
+        state.speed = speed;
+    }
+
+    pub fn set_loop(&self, enabled: bool) {
+        self.shared.lock().loop_enabled = enabled;
+    }
+
+    pub fn position_ms(&self) -> u64 {
+        let now = Instant::now();
+        let mut state = self.shared.lock();
+        sync_clock(&mut state, now);
+        current_position(&state, now)
+    }
+
+    /// Take the latest decoded frame that is due at the current clock position.
+    ///
+    /// If several frames are due (e.g. a slow UI frame), older ones are
+    /// dropped and the newest is returned. While paused, a pending seek
+    /// preview is delivered once.
+    pub fn take_frame(&self) -> Option<Frame> {
+        let now = Instant::now();
+        let mut state = self.shared.lock();
+        sync_clock(&mut state, now);
+        if !state.playing && state.awaiting_preview {
+            if let Some(frame) = state.queue.pop_front() {
+                state.awaiting_preview = false;
+                state.preview_decode = false;
+                return Some(frame);
+            }
+            return None;
+        }
+        let position = current_position(&state, now) as i64;
+        let tolerance = if state.playing {
+            PRESENT_TOLERANCE_MS
+        } else {
+            1
+        };
+        let mut chosen: Option<Frame> = None;
+        while let Some(front) = state.queue.front() {
+            if front.pts_ms > position + tolerance {
+                break;
+            }
+            let frame = state.queue.pop_front().expect("front checked");
+            if chosen.is_some() {
+                state.dropped_frames += 1;
+            }
+            chosen = Some(frame);
+        }
+        chosen
+    }
+
+    /// Stop the worker and join it. Idempotent.
+    pub fn close(&mut self) {
+        {
+            let mut state = self.shared.lock();
+            state.closed = true;
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for PlaybackEngine {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn worker_loop(movie: Movie, bytes: Vec<u8>, shared: Arc<Shared>) {
+    let mut cursor: Option<Cursor> = None;
+    let mut current_generation = 0_u64;
+    loop {
+        let now = Instant::now();
+        enum Action {
+            Stop,
+            Reset(u64),
+            Step,
+            Wait,
+        }
+        let action = {
+            let mut state = shared.lock();
+            if state.closed {
+                Action::Stop
+            } else {
+                sync_clock(&mut state, now);
+                if let Some(target) = state.seek_request.take() {
+                    current_generation = state.generation;
+                    Action::Reset(target)
+                } else if state.loop_enabled
+                    && state.playing
+                    && state.duration_ms > 0
+                    && current_position(&state, now) >= state.duration_ms
+                {
+                    // Loop restart: reset the clock and cursor while keeping
+                    // the playing state. The old decode generation is
+                    // abandoned even if the worker had not reached EOS yet.
+                    state.base_ms = 0;
+                    state.anchor = if state.playing { Some(now) } else { None };
+                    state.ended = false;
+                    state.seek_request = None;
+                    state.preview_decode = false;
+                    state.awaiting_preview = false;
+                    state.generation = state.generation.wrapping_add(1);
+                    current_generation = state.generation;
+                    let cleared = state.queue.len() as u64;
+                    state.dropped_frames += cleared;
+                    state.queue.clear();
+                    Action::Reset(0)
+                } else if state.error.is_some() {
+                    Action::Wait
+                } else if cursor.is_none() {
+                    current_generation = state.generation;
+                    Action::Reset(0)
+                } else {
+                    let wants = state.playing || state.preview_decode;
+                    let has_room = state.queue.len() < state.max_queue;
+                    let pending = cursor.as_ref().is_some_and(Cursor::has_pending);
+                    let can_decode = cursor
+                        .as_ref()
+                        .is_some_and(|cursor| !cursor.is_eos() && !cursor.flushed);
+                    if has_room && (pending || (wants && can_decode)) {
+                        Action::Step
+                    } else {
+                        Action::Wait
+                    }
+                }
+            }
+        };
+        match action {
+            Action::Stop => break,
+            Action::Wait => thread::sleep(Duration::from_millis(4)),
+            Action::Reset(target) => match Cursor::new(&movie, target, &bytes) {
+                Ok(new_cursor) => cursor = Some(new_cursor),
+                Err(error) => {
+                    let mut state = shared.lock();
+                    if current_generation == state.generation {
+                        state.error = Some(error.to_string());
+                    }
+                    cursor = None;
+                }
+            },
+            Action::Step => {
+                let Some(active) = cursor.as_mut() else {
+                    continue;
+                };
+                let result = active.step(&movie, &bytes);
+                let dropped_before_target = active.take_dropped_before_target();
+                let target_ms = active.target_ms();
+                let eos_now = active.is_eos();
+                let mut state = shared.lock();
+                if state.closed || current_generation != state.generation {
+                    continue;
+                }
+                state.dropped_frames += dropped_before_target;
+                match result {
+                    Ok(Some(frame)) => {
+                        if state.seek_request.is_some() {
+                            continue;
+                        }
+                        if !state.playing
+                            && state.preview_decode
+                            && frame.pts_ms >= target_ms as i64
+                        {
+                            state.preview_decode = false;
+                            state.awaiting_preview = true;
+                        }
+                        if state.queue.len() >= state.max_queue {
+                            state.dropped_frames += 1;
+                        } else {
+                            state.queue.push_back(frame);
+                            state.decoded_frames += 1;
+                        }
+                    }
+                    Ok(None) => {
+                        if eos_now && state.preview_decode && !state.playing {
+                            state.preview_decode = false;
+                            state.awaiting_preview = false;
+                        }
+                    }
+                    Err(error) => {
+                        if state.seek_request.is_none() {
+                            state.error = Some(error.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    fn fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/testh264_3s.mp4")
+    }
+
+    fn wait_for_frame(engine: &PlaybackEngine, timeout: Duration) -> Option<Frame> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(frame) = engine.take_frame() {
+                return Some(frame);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        None
+    }
+
+    #[test]
+    fn opens_the_fixture_and_emits_decoded_frames() {
+        let engine = PlaybackEngine::open(&fixture(), PlayerOptions::default()).expect("engine");
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.width, 1080);
+        assert_eq!(snapshot.height, 1920);
+        assert_eq!(snapshot.duration_ms, 3066);
+        assert_eq!(snapshot.max_queue, DEFAULT_READY_FRAMES);
+        assert_eq!(
+            snapshot.audio,
+            Some(AudioInfo {
+                codec: "AAC-LC",
+                sample_rate: 44100,
+                channels: 2
+            })
+        );
+        let frame = wait_for_frame(&engine, Duration::from_secs(2)).expect("first frame");
+        assert_eq!((frame.width, frame.height), (1080, 1920));
+        assert_eq!(frame.format, crate::PixelFormat::Rgba);
+        assert_eq!(frame.data.len(), 1080 * 1920 * 4);
+        assert!(frame.pts_ms >= 0);
+        assert!(engine.snapshot().decoded_frames >= 1);
+    }
+
+    #[test]
+    fn opens_from_in_memory_bytes_and_rejects_garbage() {
+        let bytes = std::fs::read(fixture()).expect("fixture bytes");
+        let engine = PlaybackEngine::open_bytes(bytes, PlayerOptions::default()).expect("engine");
+        assert_eq!(engine.snapshot().duration_ms, 3066);
+        assert!(wait_for_frame(&engine, Duration::from_secs(2)).is_some());
+        let error = PlaybackEngine::open_bytes(vec![0; 16], PlayerOptions::default())
+            .err()
+            .expect("malformed bytes must fail");
+        assert!(matches!(error, MediaError::Malformed(_)), "{error:?}");
+    }
+
+    #[test]
+    fn queue_is_bounded_and_drops_are_counted() {
+        let engine = PlaybackEngine::open(
+            &fixture(),
+            PlayerOptions {
+                loop_enabled: false,
+                max_queue: 2,
+            },
+        )
+        .expect("engine");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && engine.snapshot().decoded_frames == 0 {
+            let _ = engine.take_frame();
+            thread::sleep(Duration::from_millis(4));
+        }
+        let snapshot = engine.snapshot();
+        assert!(snapshot.decoded_frames >= 1, "{snapshot:?}");
+        assert!(snapshot.queue_len <= 2, "queue_len {}", snapshot.queue_len);
+        assert_eq!(snapshot.max_queue, 2);
+    }
+
+    #[test]
+    fn pause_seek_speed_and_preview_work() {
+        let engine = PlaybackEngine::open(&fixture(), PlayerOptions::default()).expect("engine");
+        let first = wait_for_frame(&engine, Duration::from_secs(2)).expect("first frame");
+        assert!(
+            first.pts_ms >= 0 && first.pts_ms <= 200,
+            "pts {}",
+            first.pts_ms
+        );
+        engine.set_playing(false);
+        assert!(!engine.snapshot().playing);
+        let started = Instant::now();
+        engine.seek_ms(1500);
+        let mut preview = None;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if let Some(frame) = engine.take_frame() {
+                preview = Some(frame);
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let preview = preview.expect("paused seek preview");
+        let seek_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            (1450..=1583).contains(&preview.pts_ms),
+            "pts {}",
+            preview.pts_ms
+        );
+        // Debug-profile decode is much slower than release; the release
+        // benchmark records the real warm-seek latency.
+        assert!(seek_ms < 5000.0, "warm seek took {seek_ms}ms");
+        assert_eq!(engine.snapshot().position_ms, 1500);
+        engine.set_speed(2.0);
+        assert!((engine.snapshot().position_ms as i64 - 1500).abs() <= 5);
+        engine.set_playing(true);
+        thread::sleep(Duration::from_millis(80));
+        assert!(engine.snapshot().position_ms > 1500);
+    }
+
+    #[test]
+    fn reaches_end_and_restarts_when_played_again() {
+        let engine = PlaybackEngine::open(&fixture(), PlayerOptions::default()).expect("engine");
+        assert!(wait_for_frame(&engine, Duration::from_secs(2)).is_some());
+        engine.seek_ms(2950);
+        engine.set_speed(4.0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !engine.snapshot().ended {
+            let _ = engine.take_frame();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let snapshot = engine.snapshot();
+        assert!(snapshot.ended, "{snapshot:?}");
+        assert_eq!(snapshot.position_ms, snapshot.duration_ms);
+        engine.set_playing(true);
+        assert!(!engine.snapshot().ended);
+        thread::sleep(Duration::from_millis(20));
+        assert!(engine.snapshot().position_ms < 500);
+    }
+
+    #[test]
+    fn loop_restarts_without_ending() {
+        let engine = PlaybackEngine::open(
+            &fixture(),
+            PlayerOptions {
+                loop_enabled: true,
+                max_queue: 4,
+            },
+        )
+        .expect("engine");
+        assert!(wait_for_frame(&engine, Duration::from_secs(2)).is_some());
+        engine.seek_ms(3000);
+        engine.set_speed(4.0);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut wrapped = false;
+        let mut previous = 3000_u64;
+        while Instant::now() < deadline {
+            let position = engine.snapshot().position_ms;
+            if position + 500 < previous {
+                wrapped = true;
+                break;
+            }
+            previous = position;
+            let _ = engine.take_frame();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(wrapped, "loop did not restart");
+        assert!(!engine.snapshot().ended);
+    }
+}

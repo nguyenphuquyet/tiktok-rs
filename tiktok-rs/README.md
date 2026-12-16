@@ -1,9 +1,10 @@
 # TikTok-RS workspace
 
 A native Rust client for TikTok Web, built from the V2 research package in
-`../research/`. This workspace is **Phase 0**: foundations, the capability model,
-fixture-driven parsers, the WAF classifier, and throwaway spikes. No production
-UI or media pipeline is implemented yet.
+`../research/`. Phases 0–3 are implemented: foundations and fixtures (Phase 0),
+the native egui shell and theater stage (Phase 1), the anonymous public read
+data plane with fixture fallback (Phase 2), and native MP4/H.264 playback with
+real transport controls (Phase 3). Later roadmap phases are not implemented.
 
 ## Layout
 
@@ -14,11 +15,11 @@ UI or media pipeline is implemented yet.
 | `crates/tiktok-web` | Transport, WAF classification, host allow-list. |
 | `crates/tiktok-app` | Services (skeleton). |
 | `crates/tiktok-store` | SQLite persistence (skeleton). |
-| `crates/tiktok-media` | `VideoBackend` trait + frame types (skeleton). |
-| `crates/tiktok-ui` | UI shell (skeleton; egui in Phase 1). |
+| `crates/tiktok-media` | ISO-BMFF demux, OpenH264 decode, VUI colour conversion, playback engine. |
+| `crates/tiktok-ui` | Native egui shell: theater stage, feed, drawers, controls. |
 | `crates/tiktok-platform` | OS glue (skeleton). |
 | `crates/tiktok-telemetry` | Tracing/redaction (skeleton). |
-| `crates/tiktok-rs` | Binary: version + capability table. |
+| `crates/tiktok-rs` | Binary: desktop shell, CLI, headless benches. |
 | `spikes/` | Throwaway Phase 0 measurements. Never shipped. |
 | `tests/fixtures/` | Read-only copies of research fixtures. |
 
@@ -34,6 +35,14 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo run -p tiktok-rs -- --caps
 cargo run -p tiktok-rs -- --fixture tests/fixtures/web/foryou.body.txt
+
+# Playback (window feature; --offline keeps the run socket-free).
+cargo run -p tiktok-rs --features window -- --offline --media tests/fixtures/media/testh264_3s.mp4
+cargo run -p tiktok-rs --features window -- --offline --media tests/fixtures/media/testh264_3s.mp4 --paused --seek 1.5
+
+# Headless media bench: open/decode/playback/seek/switch (PASS/FAIL).
+cargo run -p tiktok-rs --no-default-features -- --media-bench
+cargo build --release -p tiktok-rs --no-default-features && target/release/tiktok-rs --media-bench
 
 # Spikes (built explicitly; they are not part of the default members).
 # Reports cite release numbers, so run them with --release.
@@ -54,12 +63,14 @@ sh scripts/check-deps.sh
 sh scripts/check-no-bypass.sh
 ```
 
-## Phase 0 reports
+## Phase reports
 
 - `../implementation/PHASE0_ARCHITECTURE_RECONCILIATION.md` — authoritative crate/auth decision.
 - `../implementation/PHASE0_IMPLEMENTATION_REPORT.md` — status table and go/no-go.
 - `../implementation/PHASE0_TEST_RESULTS.md` — commands, exit codes, counts.
-- `../implementation/spikes/` — five spike reports with measurements.
+- `../implementation/PHASE2_REPORT.md` — anonymous public read data plane.
+- `../implementation/PHASE3_REPORT.md` — native playback, benchmarks and screenshots.
+- `../implementation/spikes/` — spike reports with measurements.
 
 ## Non-negotiable rules
 

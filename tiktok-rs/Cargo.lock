@@ -2826,7 +2826,9 @@ dependencies = [
 name = "tiktok-media"
 version = "0.0.0"
 dependencies = [
+ "openh264",
  "thiserror 2.0.21",
+ "wide",
 ]
 
 [[package]]

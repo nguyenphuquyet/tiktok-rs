@@ -1,6 +1,6 @@
 # ADR-0013 — Media Backend Strategy
 
-**Status:** Proposed (for human approval)
+**Status:** Accepted / Confirmed (Spike 1 PASS, 2026-12-15)
 **Date:** 2026-12-14
 **Deciders:** architecture research
 **Supersedes:** `ADR-0005-media-engine.md` (libmpv-first)
@@ -113,6 +113,19 @@ an optional later backend behind the `VideoBackend` trait, for HEVC and hardware
 7. URLs are bearer-like: never logged, never shared across items, never persisted past expiry.
 
 ---
+
+## Spike 1 confirmation (2026-12-15)
+
+`spikes/spike-decode --probe tests/fixtures/media/testh264_gop.h264 --expect 1080x1920
+--expect-frames 250` decoded the real 250-frame 1080×1920 first GOP of the authorised local H.264
+High@L4.0 clip with 0 errors, PASS/exit 0, and deterministic first-frame RGB checksum
+`15303437868000268409` across three runs. Release measurements: decoder init 0.863–1.315 ms
+(fresh/warm process), decode 10.301–10.385 ms/frame mean, RGB conversion 6.322–6.446 ms/frame mean.
+The clip has B-frames (`has_b_frames=2`, 429 `ctts` entries); OpenH264 must be created with
+`DecoderConfig::new().flush_after_decode(Flush::NoFlush)` plus `flush_remaining()` at EOS, otherwise
+the default flush-per-call path errors on this stream. AAC-LC metadata/timing is parsed in Phase 3;
+audio device output via `symphonia`/`cpal`/`rodio` is deferred because those crates are not in the
+approved/offline lock set for this environment.
 
 ## Evidence
 

@@ -1,17 +1,11 @@
-//! Spike A: OpenH264 decoder initialisation and (when supplied) a real GOP.
-//!
-//! The Phase 0 research package contains **no recorded H.264 GOP**. This spike
-//! therefore cannot claim a real-sample PASS. It does three honest things:
+//! Spike A: OpenH264 decoder initialisation and a real recorded H.264 GOP.
 //!
 //! 1. initialises the decoder and measures how long that takes;
-//! 2. runs a **clearly labelled synthetic** encode→decode round trip (generated
-//!    by the same library, not captured from TikTok) to prove the decode path,
-//!    dimensions, RGB conversion and deterministic output;
-//! 3. probes a caller-supplied Annex-B file with `--probe <path>`, so the same
-//!    binary produces a real PASS as soon as an approved GOP is added.
-//!
-//! Without a recorded GOP the verdict is `BLOCKED`, even when the synthetic
-//! round trip succeeds. That distinction is the point of the spike.
+//! 2. probes an Annex-B file with `--probe <path>` (or auto-discovers a `.h264`
+//!    under the approved fixture trees), checking the decode path, dimensions,
+//!    RGB conversion, deterministic output and that no packet errors;
+//! 3. with no recorded GOP, runs a clearly labelled synthetic encode→decode
+//!    round trip and reports BLOCKED rather than claiming a real PASS.
 //!
 //! Exit codes: 0 = PASS, 1 = FAIL, 2 = BLOCKED.
 
@@ -19,10 +13,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use openh264::decoder::Decoder;
+use openh264::decoder::{Decoder, DecoderConfig, Flush};
 use openh264::encoder::Encoder;
 use openh264::formats::{YUVBuffer, YUVSource};
-use openh264::nal_units;
+use openh264::{OpenH264API, nal_units};
+
+fn new_decoder() -> Result<Decoder, openh264::Error> {
+    let config = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+    Decoder::with_api_config(OpenH264API::from_source(), config)
+}
 
 const SYNTH_W: usize = 320;
 const SYNTH_H: usize = 240;
@@ -42,7 +41,12 @@ fn main() -> ExitCode {
             .position(|argument| argument == "--expect")
             .and_then(|position| args.get(position + 1))
             .and_then(|value| parse_dimensions(value));
-        return probe(&path, expect);
+        let expect_frames = args
+            .iter()
+            .position(|argument| argument == "--expect-frames")
+            .and_then(|position| args.get(position + 1))
+            .and_then(|value| value.parse::<usize>().ok());
+        return probe(&path, expect, expect_frames);
     }
 
     if args
@@ -50,8 +54,8 @@ fn main() -> ExitCode {
         .any(|argument| argument == "--help" || argument == "-h")
     {
         println!(
-            "usage: spike-decode [--probe <annex-b.h264> [--expect WxH]]\n\
-             With no --probe, runs the synthetic self-test and reports BLOCKED."
+            "usage: spike-decode [--probe <annex-b.h264> [--expect WxH] [--expect-frames N]]\n\
+             With no --probe, runs the synthetic self-test and reports BLOCKED if no GOP is found."
         );
         return ExitCode::SUCCESS;
     }
@@ -59,13 +63,13 @@ fn main() -> ExitCode {
     // --- automatic search for an approved recorded GOP --------------------
     if let Some(path) = find_recorded_gop() {
         println!("approved_gop={}", path.display());
-        return probe(&path, None);
+        return probe(&path, None, None);
     }
 
     // --- synthetic self-test ---------------------------------------------
     println!("spike=decode openh264=0.9.10 feature=source(bundled)");
     let init_started = Instant::now();
-    let mut decoder = match Decoder::new() {
+    let mut decoder = match new_decoder() {
         Ok(decoder) => decoder,
         Err(error) => {
             eprintln!("spike=decode verdict=FAIL reason=decoder init: {error}");
@@ -114,7 +118,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let second = match Decoder::new() {
+    let second = match new_decoder() {
         Ok(mut decoder) => match decode_stream(&mut decoder, &bitstream) {
             Ok(report) => report,
             Err(error) => {
@@ -197,6 +201,23 @@ struct DecodeReport {
     luma_means: Vec<f64>,
     decode_mean_ms: f64,
     rgb_mean_ms: f64,
+    errors: usize,
+}
+
+fn summarize_dimensions(dimensions: &[(usize, usize)]) -> String {
+    let mut counts: Vec<((usize, usize), usize)> = Vec::new();
+    for dimension in dimensions {
+        if let Some((_, count)) = counts.iter_mut().find(|(seen, _)| seen == dimension) {
+            *count += 1;
+        } else {
+            counts.push((*dimension, 1));
+        }
+    }
+    counts
+        .iter()
+        .map(|((width, height), count)| format!("{width}x{height}x{count}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn decode_stream(decoder: &mut Decoder, stream: &[u8]) -> Result<DecodeReport, String> {
@@ -206,7 +227,7 @@ fn decode_stream(decoder: &mut Decoder, stream: &[u8]) -> Result<DecodeReport, S
     let mut luma_means = Vec::new();
     let mut decode_ms = Vec::new();
     let mut rgb_ms = Vec::new();
-    let mut last_error: Option<String> = None;
+    let mut error_count = 0_usize;
 
     for packet in nal_units(stream) {
         let started = Instant::now();
@@ -224,7 +245,9 @@ fn decode_stream(decoder: &mut Decoder, stream: &[u8]) -> Result<DecodeReport, S
                 frames += 1;
             }
             Ok(None) => {}
-            Err(error) => last_error = Some(error.to_string()),
+            Err(_) => {
+                error_count += 1;
+            }
         }
     }
 
@@ -241,11 +264,11 @@ fn decode_stream(decoder: &mut Decoder, stream: &[u8]) -> Result<DecodeReport, S
                 frames += 1;
             }
         }
-        Err(error) => last_error = Some(error.to_string()),
+        Err(_) => error_count += 1,
     }
 
     if frames == 0 {
-        return Err(last_error.unwrap_or_else(|| "no frames decoded".to_owned()));
+        return Err(format!("no frames decoded (errors={error_count})"));
     }
 
     Ok(DecodeReport {
@@ -255,6 +278,7 @@ fn decode_stream(decoder: &mut Decoder, stream: &[u8]) -> Result<DecodeReport, S
         luma_means,
         decode_mean_ms: mean(&decode_ms),
         rgb_mean_ms: mean(&rgb_ms),
+        errors: error_count,
     })
 }
 
@@ -275,7 +299,7 @@ fn record_frame(
     luma_means.push(mean_y(&yuv));
 }
 
-fn probe(path: &Path, expect: Option<(usize, usize)>) -> ExitCode {
+fn probe(path: &Path, expect: Option<(usize, usize)>, expect_frames: Option<usize>) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -288,7 +312,7 @@ fn probe(path: &Path, expect: Option<(usize, usize)>) -> ExitCode {
     };
 
     let init_started = Instant::now();
-    let mut decoder = match Decoder::new() {
+    let mut decoder = match new_decoder() {
         Ok(decoder) => decoder,
         Err(error) => {
             eprintln!("spike=decode verdict=FAIL reason=decoder init: {error}");
@@ -310,24 +334,32 @@ fn probe(path: &Path, expect: Option<(usize, usize)>) -> ExitCode {
 
     let dimensions_match =
         expect.is_none_or(|expected| report.dimensions.iter().all(|d| *d == expected));
+    let frames_match = expect_frames.is_none_or(|expected| report.frames == expected);
+    let errors_clear = report.errors == 0;
+    let first = report.checksums.first().copied();
     println!(
-        "spike=decode probe={} bytes={} frames={} dimensions={:?} first_checksum={:?}",
+        "spike=decode probe={} bytes={} frames={} dimensions={} first_checksum={:?}",
         path.display(),
         bytes.len(),
         report.frames,
-        report.dimensions,
-        report.checksums.first()
+        summarize_dimensions(&report.dimensions),
+        first
     );
     println!(
-        "  decoder_init_ms={init_ms:.3} decode_mean_ms={:.3} rgb_mean_ms={:.3} expect={:?} matches={dimensions_match}",
-        report.decode_mean_ms, report.rgb_mean_ms, expect
+        "  decoder_init_ms={init_ms:.3} decode_mean_ms={:.3} rgb_mean_ms={:.3} errors={} expect={:?} expect_frames={:?} matches={}",
+        report.decode_mean_ms,
+        report.rgb_mean_ms,
+        report.errors,
+        expect,
+        expect_frames,
+        dimensions_match && frames_match && errors_clear
     );
 
-    if dimensions_match {
+    if dimensions_match && frames_match && errors_clear {
         println!("spike=decode verdict=PASS source=recorded-gop");
         ExitCode::SUCCESS
     } else {
-        println!("spike=decode verdict=FAIL reason=dimension-mismatch");
+        println!("spike=decode verdict=FAIL reason=probe-check-failed");
         ExitCode::FAILURE
     }
 }
