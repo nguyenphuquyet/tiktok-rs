@@ -245,6 +245,59 @@ struct CardArt {
     accent: Color32,
 }
 
+/// Audio track metadata reported by the media container. No device output is
+/// implied: Phase 3 decodes video and exposes mute as UI state only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybackAudioUi {
+    pub codec: String,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+}
+
+/// Read-only playback state pushed by the binary's real media engine. When
+/// installed for the active item the shell renders the engine's clock instead
+/// of its fixture clock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaybackUiSnapshot {
+    pub item_id: String,
+    pub position_s: f64,
+    pub duration_s: f64,
+    pub playing: bool,
+    pub ended: bool,
+    pub buffering: bool,
+    pub width: u32,
+    pub height: u32,
+    pub decoded_frames: u64,
+    pub dropped_frames: u64,
+    pub queue_len: usize,
+    pub max_queue: usize,
+    pub audio: Option<PlaybackAudioUi>,
+    pub error: Option<String>,
+}
+
+/// One decoded RGBA frame delivered by the binary. The shell uploads it to an
+/// egui texture; no GPU or decoder type crosses the boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFrameData {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    pub pts_ms: i64,
+}
+
+/// Latest decoded frame for one feed item, resident as an egui texture.
+struct VideoFrameArt {
+    texture: egui::TextureHandle,
+    width: usize,
+    height: usize,
+    pts_ms: i64,
+    accent: Color32,
+    accent_pts_ms: i64,
+}
+
+/// Ambient accent is re-sampled from decoded frames at most twice a second.
+const VIDEO_ACCENT_INTERVAL_MS: i64 = 500;
+
 /// Environment strings supplied by the binary. The UI does not reach into the
 /// OS itself.
 #[derive(Debug, Clone, Default)]
@@ -299,15 +352,16 @@ pub struct Shell {
     pub maximized: bool,
     /// Show the diagnostic read-outs in the status bar on a release build too.
     pub show_debug: bool,
-    /// Mocked playback state for the theater control bar.
+    /// Play/pause intent for the theater control bar. The binary maps this to
+    /// the real media engine; without an engine snapshot the fixture clock runs.
     pub playing: bool,
-    /// Advance to the next fixture item when the mocked clip ends.
+    /// Advance to the next item when the clip ends; off loops the current clip.
     pub auto_advance: bool,
     /// Hide the caption/search overlay (the "Xóa chữ" switch).
     pub hide_captions: bool,
     /// Playback speed multiplier.
     pub speed: f32,
-    /// Mute the (mocked) audio.
+    /// Mute intent (audio device output is deferred; state only in Phase 3).
     pub muted: bool,
     /// Whether the viewport is in fullscreen.
     pub fullscreen: bool,
@@ -319,6 +373,16 @@ pub struct Shell {
     /// These are real pixels from the cached thumbnail pipeline.
     posters: HashMap<String, poster::Poster>,
     art: HashMap<String, CardArt>,
+    /// Decoded video frames waiting to be uploaded, keyed by feed item id.
+    video_pending: HashMap<String, VideoFrameData>,
+    /// Uploaded video frame textures, keyed by feed item id.
+    video_frames: HashMap<String, VideoFrameArt>,
+    /// Real playback state supplied by the binary's media engine, if any.
+    playback_ui: Option<PlaybackUiSnapshot>,
+    /// Pending seek request (seconds) raised by the progress scrub bar.
+    pending_seek_s: Option<f64>,
+    /// Progress-bar scrub fraction while the pointer is down, if any.
+    scrub: Option<f32>,
     budget: GlassBudget,
     ambient: color::TintTransition,
     map: Box<dyn CapabilityMap>,
@@ -421,6 +485,11 @@ impl Shell {
             expanded_captions: HashSet::new(),
             posters: HashMap::new(),
             art: HashMap::new(),
+            video_pending: HashMap::new(),
+            video_frames: HashMap::new(),
+            playback_ui: None,
+            pending_seek_s: None,
+            scrub: None,
             budget: GlassBudget::new(4),
             ambient,
             map,
@@ -438,6 +507,13 @@ impl Shell {
     pub fn set_feed(&mut self, feed: Vec<FeedCard>) {
         self.art.clear();
         self.posters.clear();
+        self.video_pending.clear();
+        self.video_frames.clear();
+        self.playback_ui = None;
+        self.pending_seek_s = None;
+        self.scrub = None;
+        self.play_position_s = 0.0;
+        self.play_index = 0;
         self.liked.clear();
         self.expanded_captions.clear();
         self.pager = Pager::new(feed.len().saturating_sub(1));
@@ -562,6 +638,129 @@ impl Shell {
             poster::Poster::from_rgba(width, height, rgba),
         );
         self.art.remove(id);
+        true
+    }
+
+    /// Install (or clear) the real playback state pushed by the binary's media
+    /// engine. With no snapshot the shell keeps its Phase 1 fixture clock.
+    pub fn set_playback_ui(&mut self, snapshot: Option<PlaybackUiSnapshot>) {
+        if snapshot.is_none() {
+            self.scrub = None;
+        }
+        self.playback_ui = snapshot;
+    }
+
+    pub fn playback_ui(&self) -> Option<&PlaybackUiSnapshot> {
+        self.playback_ui.as_ref()
+    }
+
+    /// Queue one decoded RGBA frame for a feed item. The next paint uploads it
+    /// into that item's video texture (reusing the existing texture).
+    pub fn set_card_video_frame(
+        &mut self,
+        id: &str,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+        pts_ms: i64,
+    ) -> bool {
+        if width == 0
+            || height == 0
+            || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(rgba.len())
+        {
+            return false;
+        }
+        self.video_pending.insert(
+            id.to_owned(),
+            VideoFrameData {
+                width,
+                height,
+                rgba,
+                pts_ms,
+            },
+        );
+        true
+    }
+
+    /// Drop an item's decoded video frame and texture (called when the binary
+    /// tears down that item's decoder).
+    pub fn clear_video_frame(&mut self, id: &str) {
+        self.video_pending.remove(id);
+        self.video_frames.remove(id);
+    }
+
+    /// Presentation timestamp (milliseconds) of the frame currently resident
+    /// for one item, if any.
+    pub fn video_frame_pts_ms(&self, id: &str) -> Option<i64> {
+        self.video_frames.get(id).map(|frame| frame.pts_ms)
+    }
+
+    /// Consume the latest seek request raised by the scrub bar, in seconds.
+    pub fn take_seek_request(&mut self) -> Option<f64> {
+        self.pending_seek_s.take()
+    }
+
+    /// Request a seek to `seconds` (clamped at zero). The binary consumes this
+    /// through [`Self::take_seek_request`]; without an external snapshot the
+    /// fixture clock also jumps immediately.
+    pub fn seek_to(&mut self, seconds: f64) -> bool {
+        if !seconds.is_finite() {
+            return false;
+        }
+        let seconds = seconds.max(0.0);
+        self.pending_seek_s = Some(seconds);
+        if self.playback_ui.is_none() {
+            self.play_position_s = seconds;
+        }
+        true
+    }
+
+    fn ensure_video_frame(&mut self, context: &egui::Context, id: &str) -> bool {
+        let Some(frame) = self.video_pending.remove(id) else {
+            return false;
+        };
+        if frame.width == 0
+            || frame.height == 0
+            || frame
+                .width
+                .checked_mul(frame.height)
+                .and_then(|n| n.checked_mul(4))
+                != Some(frame.rgba.len())
+        {
+            return false;
+        }
+        let brand = self.theme.colours.accent_brand;
+        if let Some(art) = self.video_frames.get_mut(id) {
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+            art.texture.set(image, egui::TextureOptions::LINEAR);
+            art.width = frame.width;
+            art.height = frame.height;
+            art.pts_ms = frame.pts_ms;
+            let reseed = frame.pts_ms < art.accent_pts_ms
+                || frame.pts_ms.saturating_sub(art.accent_pts_ms) >= VIDEO_ACCENT_INTERVAL_MS;
+            if reseed {
+                art.accent = color::accent_from_rgba(&frame.rgba, frame.width, frame.height, brand);
+                art.accent_pts_ms = frame.pts_ms;
+            }
+        } else {
+            let accent = color::accent_from_rgba(&frame.rgba, frame.width, frame.height, brand);
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+            let texture =
+                context.load_texture(format!("video-{id}"), image, egui::TextureOptions::LINEAR);
+            self.video_frames.insert(
+                id.to_owned(),
+                VideoFrameArt {
+                    texture,
+                    width: frame.width,
+                    height: frame.height,
+                    pts_ms: frame.pts_ms,
+                    accent,
+                    accent_pts_ms: frame.pts_ms,
+                },
+            );
+        }
         true
     }
 
@@ -1344,9 +1543,9 @@ impl Shell {
                     if expanded {
                         let version = match l {
                             Language::Vi => {
-                                format!("v{} · giai đoạn 2", self.environment.version)
+                                format!("v{} · giai đoạn 3", self.environment.version)
                             }
-                            Language::En => format!("v{} · phase 2", self.environment.version),
+                            Language::En => format!("v{} · phase 3", self.environment.version),
                         };
                         let session = l.pick("Phiên ẩn danh", "Anonymous session");
                         ui.add(
@@ -1452,9 +1651,9 @@ impl Shell {
                 ui.label(
                     RichText::new(match l {
                         Language::Vi => {
-                            format!("v{} · giai đoạn 2", self.environment.version)
+                            format!("v{} · giai đoạn 3", self.environment.version)
                         }
-                        Language::En => format!("v{} · phase 2", self.environment.version),
+                        Language::En => format!("v{} · phase 3", self.environment.version),
                     })
                     .size(12.0)
                     .color(theme.colours.text_secondary),
@@ -1579,6 +1778,7 @@ impl Shell {
         }
 
         let index = self.pager.nearest_index();
+        let active_id = self.feed[index].id.clone();
         let mut accent = None;
         for neighbour in [
             index.saturating_sub(1),
@@ -1586,6 +1786,16 @@ impl Shell {
             (index + 1).min(self.feed.len() - 1),
         ] {
             accent = self.ensure_art(ui.ctx(), neighbour).or(accent);
+            if let Some(id) = self.feed.get(neighbour).map(|card| card.id.clone())
+                && self.video_pending.contains_key(&id)
+            {
+                self.ensure_video_frame(ui.ctx(), &id);
+            }
+        }
+        // A decoded frame's accent takes precedence over the poster accent
+        // once video is flowing for the active item.
+        if let Some(frame) = self.video_frames.get(&active_id) {
+            accent = Some(frame.accent);
         }
         if let Some(accent) = accent {
             if theme.reduced_motion {
@@ -1600,21 +1810,54 @@ impl Shell {
             self.play_index = index;
             self.play_position_s = 0.0;
         }
-        let duration_s = card.duration_s.max(1);
-        let duration = f64::from(duration_s);
-        if self.playing {
-            self.play_position_s += f64::from(ui.input(|i| i.stable_dt)) * f64::from(self.speed);
-            if self.play_position_s >= duration {
-                if self.auto_advance && self.pager.advance(1, now) {
-                    self.snap_started_ms = Some(now);
-                    self.play_position_s = 0.0;
-                } else {
-                    self.play_position_s %= duration;
+        let card_duration = f64::from(card.duration_s.max(1));
+        let external = self
+            .playback_ui
+            .clone()
+            .filter(|snapshot| snapshot.item_id == card.id);
+        let (duration, position, playing, ended) = if let Some(snapshot) = &external {
+            let duration = if snapshot.duration_s > 0.0 {
+                snapshot.duration_s
+            } else {
+                card_duration
+            };
+            let position = snapshot.position_s.clamp(0.0, duration);
+            // The engine is authoritative when installed. Keep the control
+            // bar's intent aligned so play/pause clicks round-trip cleanly.
+            self.playing = snapshot.playing;
+            (duration, position, snapshot.playing, snapshot.ended)
+        } else {
+            if self.playing {
+                self.play_position_s +=
+                    f64::from(ui.input(|i| i.stable_dt)) * f64::from(self.speed);
+                if self.play_position_s >= card_duration {
+                    if self.auto_advance && self.pager.advance(1, now) {
+                        self.snap_started_ms = Some(now);
+                        self.play_position_s = 0.0;
+                    } else {
+                        self.play_position_s %= card_duration;
+                    }
                 }
+                ui.ctx().request_repaint();
             }
+            (
+                card_duration,
+                self.play_position_s.clamp(0.0, card_duration),
+                self.playing,
+                false,
+            )
+        };
+        if external.is_some() {
             ui.ctx().request_repaint();
+            if ended && self.auto_advance && self.pager.advance(1, now) {
+                self.snap_started_ms = Some(now);
+                // The next item auto-plays; the binary rebuilds the engine for
+                // it on the following frame.
+                self.playing = true;
+            }
         }
-        let position = self.play_position_s.clamp(0.0, duration);
+        let waiting_for_frame = external.as_ref().is_some_and(|snapshot| snapshot.buffering)
+            && !self.video_frames.contains_key(&card.id);
 
         // Page background, then the stage inset by 10 px.
         ui.painter().rect_filled(rect, 0, theme.colours.bg_base);
@@ -1662,11 +1905,18 @@ impl Shell {
         let step = stage.height() + 16.0;
         for (item_index, item) in self.feed.iter().enumerate() {
             let delta = item_index as f32 - self.pager.position();
-            let target = contain(item.width, item.height).translate(Vec2::new(0.0, delta * step));
+            let video = self.video_frames.get(&item.id);
+            let (plate_width, plate_height) = match video {
+                Some(frame) => (frame.width.max(1) as u32, frame.height.max(1) as u32),
+                None => (item.width, item.height),
+            };
+            let target = contain(plate_width, plate_height).translate(Vec2::new(0.0, delta * step));
             if !target.intersects(stage) {
                 continue;
             }
-            let texture = self.art.get(&item.id).map(|art| art.poster.clone());
+            let texture = video
+                .map(|frame| frame.texture.clone())
+                .or_else(|| self.art.get(&item.id).map(|art| art.poster.clone()));
             if let Some(texture) = texture {
                 // The plate is square-cornered: it is the frame itself, and a
                 // 12 px rounding here would notch the top edge wherever the
@@ -1762,6 +2012,33 @@ impl Shell {
             crate::theme::semibold(12.0),
             Color32::from_white_alpha(230),
         );
+
+        // Honest media status, top left: a redacted engine error or a buffering
+        // hint while the poster stands in for the first decoded frame.
+        if let Some(snapshot) = &external {
+            let badge = if let Some(error) = &snapshot.error {
+                let mut message = error.clone();
+                if message.chars().count() > 64 {
+                    message = message.chars().take(63).collect::<String>() + "…";
+                }
+                Some(format!("{}: {message}", l.pick("Lỗi media", "Media error")))
+            } else if waiting_for_frame {
+                Some(l.pick("Đang tải video", "Loading video").to_owned())
+            } else {
+                None
+            };
+            if let Some(label) = badge {
+                let galley =
+                    stage_painter.layout_no_wrap(label, crate::theme::medium(11.0), Color32::WHITE);
+                let chip = Rect::from_min_size(
+                    egui::pos2(stage.left() + 18.0, stage.top() + 10.0),
+                    galley.size() + Vec2::new(18.0, 10.0),
+                );
+                stage_painter.rect_filled(chip, theme.radii.full, Color32::from_black_alpha(160));
+                let text_pos = chip.min + Vec2::new(9.0, 5.0);
+                stage_painter.galley(text_pos, galley, Color32::WHITE);
+            }
+        }
 
         // Caption block, bottom-left, 56 px above the stage bottom (12 px above
         // the control bar). Bottom-up: search pill, "xem thêm", caption, author.
@@ -2065,6 +2342,61 @@ impl Shell {
             },
         );
 
+        // Progress scrub interaction: a 15 px hit strip above the control bar.
+        let progress_bar = Rect::from_min_max(
+            egui::pos2(stage.left(), bar_top - 3.0),
+            egui::pos2(stage.right(), bar_top),
+        );
+        let progress_hit = Rect::from_min_max(
+            egui::pos2(stage.left(), bar_top - 12.0),
+            egui::pos2(stage.right(), bar_top + 3.0),
+        );
+        let scrub_response = ui.interact(
+            progress_hit,
+            ui.scope_id().with("player-progress-scrub"),
+            Sense::click_and_drag(),
+        );
+        let pointer_fraction = scrub_response.interact_pointer_pos().map(|point| {
+            ((point.x - progress_bar.left()) / progress_bar.width().max(1.0)).clamp(0.0, 1.0)
+        });
+        let mut display_scrub = self.scrub;
+        if (scrub_response.is_pointer_button_down_on() || scrub_response.dragged())
+            && let Some(fraction) = pointer_fraction
+        {
+            display_scrub = Some(fraction);
+            self.scrub = Some(fraction);
+        }
+        if scrub_response.clicked()
+            && let Some(fraction) = pointer_fraction
+        {
+            display_scrub = Some(fraction);
+        }
+        let mut committed_target = None;
+        if scrub_response.drag_stopped() || scrub_response.clicked() {
+            if let Some(fraction) = display_scrub {
+                let target = f64::from(fraction) * duration;
+                self.pending_seek_s = Some(target);
+                if external.is_none() {
+                    self.play_position_s = target;
+                }
+                committed_target = Some(target);
+            }
+            self.scrub = None;
+        }
+        let shown_fraction = display_scrub
+            .map(|fraction| fraction.clamp(0.0, 1.0))
+            .unwrap_or_else(|| (position / duration.max(0.001)).clamp(0.0, 1.0) as f32);
+        let shown_position = if let Some(fraction) = display_scrub {
+            f64::from(fraction) * duration
+        } else if let Some(target) = committed_target {
+            target
+        } else {
+            position
+        };
+        if scrub_response.hovered() || scrub_response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
         // Bottom control bar: a 44 px strip with the progress bar across the
         // full width just above it.
         stage_painter.rect_filled(
@@ -2096,7 +2428,7 @@ impl Shell {
                 widgets::paint_icon(
                     ui.painter(),
                     play_rect.shrink(7.0),
-                    if self.playing {
+                    if playing {
                         widgets::Icon::Pause
                     } else {
                         widgets::Icon::Play
@@ -2107,7 +2439,7 @@ impl Shell {
                 if play.clicked() {
                     self.playing = !self.playing;
                 }
-                play.on_hover_text(if self.playing {
+                play.on_hover_text(if playing {
                     l.pick("Tạm dừng", "Pause")
                 } else {
                     l.pick("Phát", "Play")
@@ -2115,8 +2447,8 @@ impl Shell {
                 ui.label(
                     RichText::new(format!(
                         "{} / {}",
-                        clock(position.floor() as u32),
-                        clock(duration_s)
+                        clock(shown_position.floor().max(0.0) as u32),
+                        clock(duration.round().max(1.0) as u32)
                     ))
                     .font(crate::theme::medium(12.0))
                     .color(theme.player.text_secondary),
@@ -2158,9 +2490,32 @@ impl Shell {
                     } else {
                         l.pick("Âm lượng", "Volume").to_owned()
                     };
-                    if chip(ui, volume, self.muted).clicked() {
+                    let volume_response = chip(ui, volume, self.muted);
+                    if volume_response.clicked() {
                         self.muted = !self.muted;
                     }
+                    let audio_note = match &external {
+                        Some(snapshot) => match &snapshot.audio {
+                            Some(audio) => format!(
+                                "{}: {} {} Hz · {} ch · {}",
+                                l.pick("Track âm thanh", "Audio track"),
+                                audio.codec,
+                                audio.sample_rate_hz,
+                                audio.channels,
+                                l.pick(
+                                    "chưa có thiết bị xuất; đây chỉ là trạng thái tắt tiếng",
+                                    "no device output yet; this is mute state only",
+                                )
+                            ),
+                            None => l
+                                .pick("Không có track âm thanh", "No audio track")
+                                .to_owned(),
+                        },
+                        None => l
+                            .pick("Chưa nối engine media", "No media engine attached")
+                            .to_owned(),
+                    };
+                    volume_response.on_hover_text(audio_note);
                     let speed = match self.speed {
                         value if (value - 1.25).abs() < f32::EPSILON => "1.25×",
                         value if (value - 1.5).abs() < f32::EPSILON => "1.5×",
@@ -2193,34 +2548,64 @@ impl Shell {
                     {
                         self.hide_captions = !self.hide_captions;
                     }
-                    if chip(
+                    let auto_response = chip(
                         ui,
                         l.pick("Tự động chuyển", "Auto-play").to_owned(),
                         self.auto_advance,
-                    )
-                    .clicked()
-                    {
+                    );
+                    if auto_response.clicked() {
                         self.auto_advance = !self.auto_advance;
                     }
+                    auto_response.on_hover_text(l.pick(
+                        "Tự động chuyển mục khi hết video; tắt để lặp lại video hiện tại",
+                        "Advance to the next item when the clip ends; off loops the current clip",
+                    ));
                 });
             },
         );
 
-        // Progress: 3 px across the full stage width, above the control bar.
+        // Progress: 3 px (5 px while active) across the full stage width, with
+        // a draggable knob and a time preview while scrubbing.
+        let active_progress = display_scrub.is_some() || scrub_response.hovered();
+        let progress_height = if active_progress { 5.0 } else { 3.0 };
         let progress_bar = Rect::from_min_max(
-            egui::pos2(stage.left(), bar_top - 3.0),
+            egui::pos2(stage.left(), bar_top - progress_height),
             egui::pos2(stage.right(), bar_top),
         );
-        let fraction = (position / duration).clamp(0.0, 1.0) as f32;
         stage_painter.rect_filled(progress_bar, 0, Color32::from_black_alpha(110));
         stage_painter.rect_filled(
             Rect::from_min_size(
                 progress_bar.min,
-                Vec2::new(progress_bar.width() * fraction, progress_bar.height()),
+                Vec2::new(progress_bar.width() * shown_fraction, progress_bar.height()),
             ),
             0,
             theme.player.accent,
         );
+        if active_progress {
+            let knob = egui::pos2(
+                progress_bar.left() + progress_bar.width() * shown_fraction,
+                progress_bar.center().y,
+            );
+            stage_painter.circle_filled(knob, 5.0, Color32::WHITE);
+            stage_painter.circle_filled(knob, 3.0, theme.player.accent);
+            if let Some(fraction) = display_scrub {
+                let label = clock((f64::from(fraction) * duration).floor().max(0.0) as u32);
+                let galley = stage_painter.layout_no_wrap(
+                    label,
+                    crate::theme::semibold(11.0),
+                    Color32::WHITE,
+                );
+                let label_center = egui::pos2(
+                    knob.x.clamp(stage.left() + 40.0, stage.right() - 40.0),
+                    bar_top - 22.0,
+                );
+                let chip =
+                    Rect::from_center_size(label_center, galley.size() + Vec2::new(12.0, 6.0));
+                stage_painter.rect_filled(chip, theme.radii.full, Color32::from_black_alpha(190));
+                let text_pos = chip.center() - galley.size() * 0.5;
+                stage_painter.galley(text_pos, galley, Color32::WHITE);
+            }
+        }
 
         // egui clips to rectangles, not to rounded rects, so the square-cornered
         // video plate would paint into the stage's corner notches wherever it
@@ -2793,12 +3178,12 @@ impl Shell {
                     l,
                     self.state(Capability::Playback),
                     l.pick(
-                        "Phát lại mới là poster · chưa phát video",
-                        "Playback is still a poster · no video decode",
+                        "Phát video gốc (MP4 H.264)",
+                        "Native video playback (H.264 MP4)",
                     ),
                     l.pick(
-                        "Media vẫn được mô phỏng cho tới khi một GOP H.264 được cấp phép mở khoá Spike 1. Đây không phải spinner và không phải lỗi.",
-                        "Media stays mocked until an authorized H.264 GOP unblocks Spike 1. This is not a spinner and not an error.",
+                        "MP4 cục bộ hoặc biến thể H.264 được chọn sẽ được giải mã bằng OpenH264; khung hình hiển thị trên sân khấu. Track âm thanh chỉ có metadata, chưa có thiết bị xuất.",
+                        "A local MP4 or the selected H.264 variant decodes with OpenH264 and paints onto the stage. The audio track is metadata only; no device output yet.",
                     ),
                 );
                 ui.add_space(theme.space.s2);
@@ -3166,10 +3551,10 @@ impl Shell {
                     ),
                     (
                         self.state(Capability::Playback),
-                        l.pick("Khung poster", "Poster frames"),
+                        l.pick("Khung video gốc", "Native video frames"),
                         l.pick(
-                            "Phát lại media vẫn được mô phỏng cho tới khi có GOP H.264 được cấp phép.",
-                            "Media playback stays mocked until an authorized H.264 GOP exists.",
+                            "OpenH264 giải mã H.264 trong tiến trình; khung hình thật thay poster khi có luồng. Âm thanh là metadata, chưa phát ra thiết bị.",
+                            "OpenH264 decodes H.264 in-process and real frames replace the poster when a stream is available. Audio is metadata only, not device output.",
                         ),
                     ),
                     (
@@ -3500,6 +3885,214 @@ mod tests {
         let text = frame_text(&context, &mut shell, 0.1);
         assert!(text.contains("Bị chặn bởi kiểm tra WAF"), "{text}");
         assert!(text.contains("Không tải được bình luận"), "{text}");
+    }
+
+    fn playback_snapshot(
+        id: &str,
+        position_s: f64,
+        duration_s: f64,
+        playing: bool,
+    ) -> PlaybackUiSnapshot {
+        PlaybackUiSnapshot {
+            item_id: id.to_owned(),
+            position_s,
+            duration_s,
+            playing,
+            ended: false,
+            buffering: false,
+            width: 1080,
+            height: 1920,
+            decoded_frames: 1,
+            dropped_frames: 0,
+            queue_len: 0,
+            max_queue: 8,
+            audio: Some(PlaybackAudioUi {
+                codec: "AAC-LC".to_owned(),
+                sample_rate_hz: 44_100,
+                channels: 2,
+            }),
+            error: None,
+        }
+    }
+
+    fn frame_with_text(
+        context: &egui::Context,
+        shell: &mut Shell,
+        time: f64,
+        events: Vec<Event>,
+    ) -> String {
+        let raw = RawInput {
+            screen_rect: Some(screen()),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut output = context.run_ui(raw, |ui| shell.ui(ui));
+        output.textures_delta.clear();
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            shape_text(&clipped.shape, &mut text);
+        }
+        text
+    }
+
+    fn pointer(pos: egui::Pos2, pressed: bool) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn decoded_video_frame_uploads_paints_and_drives_the_external_clock() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        let id = "7697248772358769938";
+        shell.set_playback_ui(Some(playback_snapshot(id, 1.5, 3.066, true)));
+        assert!(!shell.set_card_video_frame(id, 0, 4, vec![0; 0], 0));
+        let first = [10, 20, 30, 255].repeat(16);
+        assert!(shell.set_card_video_frame(id, 4, 4, first, 1500));
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("00:01 / 00:03"), "{text}");
+        assert!(shell.video_pending.is_empty());
+        assert_eq!(shell.video_frame_pts_ms(id), Some(1500));
+        assert!(shell.art.contains_key(id));
+
+        // A second frame updates the same texture handle in place.
+        let texture_id = shell
+            .video_frames
+            .get(id)
+            .expect("uploaded frame")
+            .texture
+            .id();
+        let second = [200, 100, 50, 255].repeat(16);
+        assert!(shell.set_card_video_frame(id, 4, 4, second, 1533));
+        let text = frame_text(&context, &mut shell, 0.01);
+        assert!(text.contains("00:01 / 00:03"), "{text}");
+        assert_eq!(shell.video_frame_pts_ms(id), Some(1533));
+        assert_eq!(
+            shell.video_frames.get(id).expect("frame").texture.id(),
+            texture_id
+        );
+
+        shell.clear_video_frame(id);
+        assert!(!shell.video_frames.contains_key(id));
+        assert_eq!(shell.video_frame_pts_ms(id), None);
+    }
+
+    #[test]
+    fn progress_scrub_previews_time_and_emits_a_seek_request() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        let id = "7697248772358769938";
+        shell.set_playback_ui(Some(playback_snapshot(id, 0.0, 4.0, false)));
+        frame(&context, &mut shell, 0.0, Vec::new());
+
+        // With the expanded rail the stage is 10px inside the central panel:
+        // x 250..1270, y 62..762; the scrub strip sits 12px above the 44px bar.
+        let pos = egui::pos2(250.0 + (1270.0 - 250.0) * 0.5, 762.0 - 44.0 - 4.0);
+        let held = frame_with_text(&context, &mut shell, 0.05, pointer(pos, true));
+        assert!(held.contains("00:02 / 00:04"), "{held}");
+        assert!(shell.take_seek_request().is_none());
+
+        let released = frame_with_text(&context, &mut shell, 0.06, pointer(pos, false));
+        assert!(released.contains("00:02 / 00:04"), "{released}");
+        let seek = shell.take_seek_request().expect("seek request");
+        assert!((seek - 2.0).abs() < 0.05, "seek target {seek}");
+        assert!(shell.take_seek_request().is_none());
+
+        // Without an engine snapshot, seek_to moves the mocked clock too.
+        let mut mock = Shell::new(feed());
+        assert!(mock.seek_to(2.0));
+        assert_eq!(mock.play_position_s, 2.0);
+        assert_eq!(mock.take_seek_request(), Some(2.0));
+        assert!(!mock.seek_to(f64::NAN));
+    }
+
+    #[test]
+    fn poster_fallback_buffering_audio_and_error_states_are_honest() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        let id = "7697248772358769938";
+        let mut snapshot = playback_snapshot(id, 0.0, 3.066, true);
+        snapshot.buffering = true;
+        shell.set_playback_ui(Some(snapshot));
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("Loading video"), "{text}");
+        assert!(text.contains("00:00 / 00:03"), "{text}");
+        assert!(shell.video_frames.is_empty());
+        assert!(
+            shell.art.contains_key(id),
+            "the poster fallback stays resident until a frame arrives"
+        );
+
+        shell.muted = true;
+        let text = frame_text(&context, &mut shell, 0.01);
+        assert!(text.contains("Volume: off"), "{text}");
+        assert_eq!(
+            shell
+                .playback_ui()
+                .and_then(|snapshot| snapshot.audio.as_ref())
+                .map(|audio| audio.codec.as_str()),
+            Some("AAC-LC")
+        );
+
+        let mut errored = playback_snapshot(id, 0.0, 3.066, false);
+        errored.error = Some("decoder error: bad NAL".to_owned());
+        shell.set_playback_ui(Some(errored));
+        let text = frame_text(&context, &mut shell, 0.02);
+        assert!(
+            text.contains("Media error: decoder error: bad NAL"),
+            "{text}"
+        );
+        assert!(!text.contains("Loading video"), "{text}");
+    }
+
+    #[test]
+    fn ended_external_playback_advances_only_when_auto_advance_is_on() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        let id = "7697248772358769938";
+        let mut snapshot = playback_snapshot(id, 3.066, 3.066, false);
+        snapshot.ended = true;
+        shell.set_playback_ui(Some(snapshot));
+        shell.auto_advance = false;
+        frame(&context, &mut shell, 0.0, Vec::new());
+        assert_eq!(shell.pager.target(), 0);
+        assert!(!shell.playing);
+
+        shell.auto_advance = true;
+        frame(&context, &mut shell, 0.1, Vec::new());
+        assert_eq!(shell.pager.target(), 1);
+    }
+
+    #[test]
+    fn set_feed_clears_video_textures_playback_state_and_pending_seek() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        let id = "7697248772358769938";
+        shell.set_playback_ui(Some(playback_snapshot(id, 1.0, 3.0, true)));
+        assert!(shell.set_card_video_frame(id, 4, 4, vec![1; 64], 1000));
+        shell.seek_to(0.5);
+        frame(&context, &mut shell, 0.0, Vec::new());
+        assert!(shell.video_frames.contains_key(id));
+
+        shell.set_feed(feed());
+        assert!(shell.video_frames.is_empty());
+        assert!(shell.video_pending.is_empty());
+        assert!(shell.playback_ui().is_none());
+        assert_eq!(shell.take_seek_request(), None);
+        assert!(shell.scrub.is_none());
+        assert_eq!(shell.play_position_s, 0.0);
     }
 
     #[test]

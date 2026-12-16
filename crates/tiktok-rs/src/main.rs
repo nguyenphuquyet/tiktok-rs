@@ -1,19 +1,24 @@
-//! Phase 2 binary: the desktop shell plus the anonymous read data plane.
+//! Phase 3 binary: the desktop shell, the anonymous read data plane and the
+//! native H.264 playback pipeline.
 //!
 //! The default run tries the public anonymous reads (For You, cover
 //! thumbnails, comments, the `@tiktok` profile header, suggestions and
 //! oEmbed) and falls back to the saved fixtures on a WAF challenge, rate limit
-//! or network failure. `--offline` never opens a socket. There is still no
-//! signing, no CAPTCHA solving, no retry on a challenge and no video decode.
+//! or network failure. `--offline` never opens a socket. The selected live
+//! variant (within the CDN allow-list and 4 MiB asset cap) or a local MP4 is
+//! demuxed and decoded by `tiktok-media` and painted in the theater stage.
+//! There is still no signing, no CAPTCHA solving, no retry on a challenge and
+//! no audio device output.
 //!
 //! The `window` feature is on by default. CI builds with `--no-default-features`
-//! so no display or GPU is required; `--bench` is headless either way.
+//! so no display or GPU is required; `--bench` and `--media-bench` are headless
+//! either way.
 
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "window")]
 use std::sync::Arc;
@@ -26,7 +31,10 @@ use tiktok_app::{
     decode_cover, open_memory_store,
 };
 use tiktok_core::{AuthCapabilityMap, Capability, CapabilityMap, DefaultCapabilityMap};
-use tiktok_media::{Codec, Variant, select_variant};
+use tiktok_media::{
+    Codec, DEFAULT_READY_FRAMES, Movie, OpenH264Backend, PlaybackEngine, PlayerOptions, Variant,
+    VideoBackend, select_variant,
+};
 use tiktok_parser::{
     CommentPage, FeedPage, Item, ProfileHeader, parse_comments, parse_foryou_html,
     parse_profile_html, parse_suggestions,
@@ -38,15 +46,19 @@ use tiktok_ui::{
 
 #[cfg(feature = "window")]
 use tiktok_platform::{AppPaths, InstanceLock, PlatformError};
+#[cfg(feature = "window")]
+use tiktok_ui::{PlaybackAudioUi, PlaybackUiSnapshot};
 
 const HELP: &str = "\
-tiktok-rs — Phase 2 desktop shell (anonymous public reads + fixture fallback)
+tiktok-rs — Phase 3 desktop shell (native H.264 playback + anonymous public reads)
 
 USAGE:
-    tiktok-rs [--offline] [--fixture <path>] [--window]
-    tiktok-rs --screenshot <out.png> [options]
+    tiktok-rs [--offline] [--fixture <path>] [--media <path> | --no-media]
+              [--seek <seconds>] [--paused] [--window]
+    tiktok-rs --screenshot <out.png> [media/options]
     tiktok-rs --live-probe [--json]
     tiktok-rs --bench [--offline] [--fixture <path>]
+    tiktok-rs --media-bench [--media <path>]
     tiktok-rs --caps [--auth-map] [--json]
     tiktok-rs [--version] [--help]
 
@@ -61,7 +73,13 @@ OPTIONS:
         --live-probe     Bounded anonymous public read probe; prints redacted states
         --open-comments  Start with the read-only comment drawer open
         --window         Run the real desktop window (default when no action is given)
+        --media <path>   Local MP4 to decode (overrides the live variant fetch)
+        --no-media       Never decode video; keep the poster fallback
+        --seek <seconds> Initial playback position (clamped to the clip duration)
+        --paused         Start paused (with --seek, shows the seek preview frame)
         --bench          Headless egui frame-time bench at 1280x800; CI safe
+        --media-bench    Headless open/decode/seek/switch bench; CI safe
+                         (default clip: committed 0.5 s-GOP fixture; --media overrides)
         --screenshot <p> Capture one frame to <p> (requires the window feature)
         --route <path>   Initial route, e.g. /foryou, /profile/tiktok, /search/tiktok
         --theme <mode>   light (default) or dark
@@ -75,7 +93,10 @@ OPTIONS:
 
 The default run reads the public anonymous endpoints and falls back to the saved
 fixtures when the edge answers with a WAF challenge, a rate limit or a network
-failure. The client never signs, solves a CAPTCHA or retries a challenge.
+failure. The selected H.264 variant is fetched through the allow-listed CDN
+client within the 4 MiB asset cap; on expiry or challenge the local clip/poster
+stands in. Audio track metadata is parsed, but no audio device is opened yet.
+The client never signs, solves a CAPTCHA or retries a challenge.
 ";
 
 fn main() -> ExitCode {
@@ -116,6 +137,10 @@ struct Options {
     item: Option<usize>,
     frames: u64,
     size: (u32, u32),
+    media: Option<PathBuf>,
+    no_media: bool,
+    seek_s: Option<f64>,
+    paused: bool,
 }
 
 impl Default for Options {
@@ -133,6 +158,10 @@ impl Default for Options {
             item: None,
             frames: 16,
             size: (1280, 800),
+            media: None,
+            no_media: false,
+            seek_s: None,
+            paused: false,
         }
     }
 }
@@ -144,6 +173,7 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
     let mut auth = false;
     let mut window = false;
     let mut bench = false;
+    let mut media_bench = false;
     let mut live_probe = false;
     let mut screenshot: Option<PathBuf> = None;
 
@@ -163,6 +193,31 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
             "--live-probe" => live_probe = true,
             "--window" => window = true,
             "--bench" => bench = true,
+            "--media-bench" => media_bench = true,
+            "--no-media" => options.no_media = true,
+            "--paused" => options.paused = true,
+            "--media" => {
+                index += 1;
+                let path = args
+                    .get(index)
+                    .ok_or_else(|| CliError::Usage("--media requires a path".to_owned()))?;
+                options.media = Some(PathBuf::from(path));
+            }
+            "--seek" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| CliError::Usage("--seek requires seconds".to_owned()))?;
+                let seconds: f64 = value
+                    .parse()
+                    .map_err(|_| CliError::Usage(format!("invalid seek time `{value}`")))?;
+                if !seconds.is_finite() || seconds < 0.0 {
+                    return Err(CliError::Usage(format!(
+                        "--seek expects a non-negative number, got `{value}`"
+                    )));
+                }
+                options.seek_s = Some(seconds);
+            }
             "--fixture" => {
                 index += 1;
                 let path = args
@@ -281,6 +336,12 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
         index += 1;
     }
 
+    if options.media.is_some() && options.no_media {
+        return Err(CliError::Usage(
+            "--media cannot be combined with --no-media".to_owned(),
+        ));
+    }
+
     if caps {
         if auth {
             print_caps(
@@ -305,6 +366,15 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
             ));
         }
         return live_probe_mode(options.language, json);
+    }
+
+    if media_bench {
+        if options.no_media {
+            return Err(CliError::Usage(
+                "--media-bench requires a media file; drop --no-media".to_owned(),
+            ));
+        }
+        return media_bench_mode(&options);
     }
 
     if let Some(path) = screenshot {
@@ -336,6 +406,57 @@ fn default_fixture() -> PathBuf {
 
 fn fixture_path(options: &Options) -> PathBuf {
     options.fixture.clone().unwrap_or_else(default_fixture)
+}
+
+/// Resolve the local MP4 used when no live variant is available (or when the
+/// user asked for a local file). An explicit `--media` path must exist; the
+/// default candidates are the authorized source clip and then the committed
+/// 3-second derived fixture. `--no-media` disables video entirely.
+fn local_media_candidate(options: &Options) -> Result<Option<PathBuf>, CliError> {
+    if options.no_media {
+        return Ok(None);
+    }
+    if let Some(path) = &options.media {
+        if !path.is_file() {
+            return Err(CliError::Failed(format!(
+                "media file not found: {}",
+                path.display()
+            )));
+        }
+        return Ok(Some(path.clone()));
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for candidate in [
+        manifest.join("../../../../testh264.mp4"),
+        manifest.join("../../tests/fixtures/media/testh264_3s.mp4"),
+    ] {
+        if candidate.is_file() {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+/// The bench needs a deterministic clip whose GOP is short enough to measure
+/// seek latency rather than a single long GOP. An explicit `--media` path
+/// still wins, so the authorised source clip can be measured deliberately.
+fn bench_media_candidate(options: &Options) -> Result<PathBuf, CliError> {
+    if options.media.is_some() {
+        return local_media_candidate(options)?
+            .ok_or_else(|| CliError::Failed("no media file found for --media-bench".to_owned()));
+    }
+    if options.no_media {
+        return Err(CliError::Failed(
+            "--media-bench cannot run with --no-media".to_owned(),
+        ));
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bench_fixture = manifest.join("../../tests/fixtures/media/testh264_seek.mp4");
+    if bench_fixture.is_file() {
+        return Ok(bench_fixture);
+    }
+    local_media_candidate(options)?
+        .ok_or_else(|| CliError::Failed("no media file found for --media-bench".to_owned()))
 }
 
 /// Inter (bundled in `tiktok-ui`) covers Latin, Greek, Cyrillic and Vietnamese.
@@ -529,6 +650,13 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// A live variant fetched during the read phase for the first feed item.
+#[cfg_attr(not(feature = "window"), allow(dead_code))]
+struct LiveMedia {
+    item_id: String,
+    bytes: Vec<u8>,
+}
+
 #[derive(Default)]
 struct Loaded {
     cards: Vec<FeedCard>,
@@ -539,6 +667,8 @@ struct Loaded {
     profile: Option<ProfileView>,
     suggestions: Vec<SuggestionView>,
     suggestions_error: Option<String>,
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    live_media: Option<LiveMedia>,
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
     source_note: Option<String>,
 }
@@ -706,6 +836,42 @@ fn cover_url(item: &Item) -> Option<&str> {
         .or(item.video.share_cover.as_deref())
 }
 
+/// Selected progressive media URL for one item: highest H.264 variant within
+/// the 1080 cap from `bitrateInfo`, else the item's `play_addr`. Returns none
+/// when the item carries no URL; never synthesizes or signs one.
+#[cfg(feature = "window")]
+fn selected_media_url(item: &Item) -> Option<String> {
+    let variants: Vec<Variant> = item
+        .video
+        .bitrate_info
+        .iter()
+        .filter_map(|info| {
+            let url = info.first_url()?;
+            let address = info.play_addr.as_ref();
+            Some(Variant::new(
+                url,
+                address.map_or(item.video.width, |addr| addr.width),
+                address.map_or(item.video.height, |addr| addr.height),
+                info.bitrate,
+                info.codec_type
+                    .as_deref()
+                    .map(Codec::from_wire)
+                    .unwrap_or(Codec::Unknown),
+                info.gear_name.clone(),
+            ))
+        })
+        .collect();
+    if let Some(best) = select_variant(&variants, 1080) {
+        return Some(best.url.clone());
+    }
+    item.video
+        .play_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+}
+
 /// Load the deterministic fixture session. This never opens a socket and
 /// never touches the on-disk store.
 fn load_offline_data(options: &Options) -> Loaded {
@@ -857,6 +1023,41 @@ async fn load_live_data(options: &Options) -> Loaded {
             }
         }
         notes.push(format!("covers={ok}/{attempted}"));
+        if let Some(first) = page.items.first() {
+            if options.no_media {
+                notes.push("media=fallback(disabled)".to_owned());
+            } else if options.media.is_some() {
+                notes.push("media=fallback(explicit-local)".to_owned());
+            } else {
+                match selected_media_url(first) {
+                    None => notes.push("media=fallback(no-variant)".to_owned()),
+                    Some(url) => match Url::parse(&url) {
+                        Err(_) => notes.push("media=fallback(bad-url)".to_owned()),
+                        Ok(url) => match client.get_asset(url).await {
+                            Ok(fetch) => match tiktok_app::asset_body(fetch) {
+                                Ok((_content_type, bytes)) => match Movie::parse(&bytes) {
+                                    Ok(_) => {
+                                        loaded.live_media = Some(LiveMedia {
+                                            item_id: first.id.clone(),
+                                            bytes,
+                                        });
+                                        notes.push("media=live".to_owned());
+                                    }
+                                    Err(_) => {
+                                        notes.push("media=fallback(malformed)".to_owned());
+                                    }
+                                },
+                                Err(error) => notes
+                                    .push(format!("media=fallback({})", error_category(&error))),
+                            },
+                            Err(error) => {
+                                notes.push(format!("media=fallback({})", error_category(&error)))
+                            }
+                        },
+                    },
+                }
+            }
+        }
     } else if let Some(first) = page.items.first() {
         if let Some(poster) = load_offline_poster() {
             loaded.posters.push((first.id.clone(), poster));
@@ -1293,8 +1494,14 @@ fn screenshot_mode(_options: &Options, _path: &Path) -> Result<ExitCode, CliErro
 
 #[cfg(feature = "window")]
 fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode, CliError> {
+    let local_media = local_media_candidate(options)?;
     let path = fixture_path(options);
     let loaded = load_data(options)?;
+    let live_media = if options.no_media {
+        None
+    } else {
+        loaded.live_media
+    };
     let mut shell = Shell::new(loaded.cards);
     shell.feed_error = loaded.feed_error;
     for (id, poster) in &loaded.posters {
@@ -1343,12 +1550,19 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     if options.open_comments {
         shell.comments_open = true;
     }
+    if options.paused {
+        shell.playing = false;
+    }
 
     let screenshot_job = screenshot.map(|path| ScreenshotJob {
         path,
         warmup: options.frames.max(2),
         frames: 0,
         requested: false,
+        started: Instant::now(),
+        wait_pts_ms: options
+            .seek_s
+            .map(|seconds| (seconds.max(0.0) * 1000.0).round() as i64),
         done: Arc::new(AtomicBool::new(false)),
         failed: Arc::new(AtomicBool::new(false)),
     });
@@ -1357,10 +1571,11 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     let app = WindowApp {
         shell,
         screenshot: screenshot_job,
+        media: MediaRuntime::new(local_media, live_media, options.seek_s),
     };
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("tiktok-rs — Phase 2")
+            .with_title("tiktok-rs — Phase 3")
             .with_inner_size([options.size.0 as f32, options.size.1 as f32])
             .with_min_inner_size([960.0, 640.0])
             .with_decorations(false),
@@ -1397,24 +1612,251 @@ struct ScreenshotJob {
     warmup: u64,
     frames: u64,
     requested: bool,
+    started: Instant,
+    wait_pts_ms: Option<i64>,
     done: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+}
+
+/// Owns the media engine for the active feed item and bridges it to the UI
+/// shell: shell controls drive the engine, the engine snapshot drives the
+/// progress/timestamps, and decoded RGBA frames are handed to the shell for
+/// texture upload. Torn down and rebuilt when the active item changes.
+#[cfg(feature = "window")]
+struct MediaRuntime {
+    engine: Option<PlaybackEngine>,
+    item_id: Option<String>,
+    local_media: Option<PathBuf>,
+    live_media: Option<LiveMedia>,
+    error: Option<String>,
+    last_playing: Option<bool>,
+    last_speed: Option<f32>,
+    last_auto_advance: Option<bool>,
+    initial_seek_s: Option<f64>,
+    seek_applied: bool,
+}
+
+#[cfg(feature = "window")]
+impl MediaRuntime {
+    fn new(
+        local_media: Option<PathBuf>,
+        live_media: Option<LiveMedia>,
+        initial_seek_s: Option<f64>,
+    ) -> Self {
+        Self {
+            engine: None,
+            item_id: None,
+            local_media,
+            live_media,
+            error: None,
+            last_playing: None,
+            last_speed: None,
+            last_auto_advance: None,
+            initial_seek_s,
+            seek_applied: false,
+        }
+    }
+
+    fn expects_video(&self) -> bool {
+        self.engine.is_some()
+            || (self.error.is_none() && (self.local_media.is_some() || self.live_media.is_some()))
+    }
+
+    fn teardown(&mut self, shell: &mut Shell) {
+        if let Some(mut engine) = self.engine.take() {
+            engine.close();
+        }
+        if let Some(old) = self.item_id.take() {
+            shell.clear_video_frame(&old);
+        }
+        shell.set_playback_ui(None);
+        self.error = None;
+        self.last_playing = None;
+        self.last_speed = None;
+        self.last_auto_advance = None;
+    }
+
+    fn update(&mut self, shell: &mut Shell) {
+        let active = shell
+            .feed
+            .get(shell.pager.nearest_index())
+            .map(|card| (card.id.clone(), card.duration_s, card.width, card.height));
+        let active_id = active.as_ref().map(|(id, ..)| id.clone());
+
+        if active_id != self.item_id {
+            self.teardown(shell);
+            self.item_id = active_id.clone();
+            if let Some(id) = &active_id {
+                let player_options = PlayerOptions {
+                    loop_enabled: !shell.auto_advance,
+                    max_queue: DEFAULT_READY_FRAMES,
+                };
+                let opened = if let Some(media) = self
+                    .live_media
+                    .as_ref()
+                    .filter(|media| &media.item_id == id)
+                {
+                    Some(PlaybackEngine::open_bytes(
+                        media.bytes.clone(),
+                        player_options,
+                    ))
+                } else if let Some(path) = &self.local_media {
+                    Some(PlaybackEngine::open(path, player_options))
+                } else {
+                    None
+                };
+                match opened {
+                    Some(Ok(engine)) => {
+                        engine.set_playing(shell.playing);
+                        let mut seek_target = None;
+                        if !self.seek_applied {
+                            seek_target = self
+                                .initial_seek_s
+                                .map(|seconds| (seconds.max(0.0) * 1000.0).round() as u64);
+                            self.seek_applied = true;
+                        }
+                        if let Some(target) = seek_target {
+                            engine.seek_ms(target);
+                        } else if !shell.playing {
+                            // A paused engine decodes no frames on its own;
+                            // request the position-0 preview so the stage shows
+                            // a real frame instead of waiting on the poster.
+                            engine.seek_ms(0);
+                        }
+                        engine.set_speed(shell.speed);
+                        self.last_playing = Some(shell.playing);
+                        self.last_speed = Some(shell.speed);
+                        self.last_auto_advance = Some(shell.auto_advance);
+                        self.engine = Some(engine);
+                    }
+                    Some(Err(error)) => {
+                        self.error = Some(error.to_string());
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        if let Some(engine) = &self.engine {
+            if self.last_auto_advance != Some(shell.auto_advance) {
+                engine.set_loop(!shell.auto_advance);
+                self.last_auto_advance = Some(shell.auto_advance);
+            }
+            if self.last_playing != Some(shell.playing) {
+                engine.set_playing(shell.playing);
+                self.last_playing = Some(shell.playing);
+            }
+            if self.last_speed != Some(shell.speed) {
+                engine.set_speed(shell.speed);
+                self.last_speed = Some(shell.speed);
+            }
+            if let Some(seconds) = shell.take_seek_request()
+                && seconds.is_finite()
+            {
+                engine.seek_ms((seconds.max(0.0) * 1000.0).round() as u64);
+            }
+            if let Some(frame) = engine.take_frame()
+                && frame.format == tiktok_media::PixelFormat::Rgba
+                && frame.width > 0
+                && frame.height > 0
+                && (frame.width as usize)
+                    .checked_mul(frame.height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    == Some(frame.data.len())
+                && let Some(id) = &self.item_id
+            {
+                shell.set_card_video_frame(
+                    id,
+                    frame.width as usize,
+                    frame.height as usize,
+                    frame.data,
+                    frame.pts_ms,
+                );
+            }
+            let snapshot = engine.snapshot();
+            if let Some(id) = &self.item_id {
+                shell.set_playback_ui(Some(PlaybackUiSnapshot {
+                    item_id: id.clone(),
+                    position_s: snapshot.position_ms as f64 / 1000.0,
+                    duration_s: snapshot.duration_ms as f64 / 1000.0,
+                    playing: snapshot.playing,
+                    ended: snapshot.ended,
+                    buffering: snapshot.buffering,
+                    width: snapshot.width,
+                    height: snapshot.height,
+                    decoded_frames: snapshot.decoded_frames,
+                    dropped_frames: snapshot.dropped_frames,
+                    queue_len: snapshot.queue_len,
+                    max_queue: snapshot.max_queue,
+                    audio: snapshot.audio.as_ref().map(|audio| PlaybackAudioUi {
+                        codec: audio.codec.to_owned(),
+                        sample_rate_hz: audio.sample_rate,
+                        channels: audio.channels,
+                    }),
+                    error: snapshot.error.clone(),
+                }));
+            }
+        } else {
+            let _ = shell.take_seek_request();
+            if let Some((id, duration_s, width, height)) = active {
+                shell.set_playback_ui(Some(PlaybackUiSnapshot {
+                    item_id: id,
+                    position_s: 0.0,
+                    duration_s: f64::from(duration_s.max(1)),
+                    playing: false,
+                    ended: false,
+                    buffering: false,
+                    width,
+                    height,
+                    decoded_frames: 0,
+                    dropped_frames: 0,
+                    queue_len: 0,
+                    max_queue: DEFAULT_READY_FRAMES,
+                    audio: None,
+                    error: self.error.clone(),
+                }));
+            } else {
+                shell.set_playback_ui(None);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "window")]
 struct WindowApp {
     shell: Shell,
     screenshot: Option<ScreenshotJob>,
+    media: MediaRuntime,
 }
 
 #[cfg(feature = "window")]
 impl eframe::App for WindowApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.media.update(&mut self.shell);
         self.shell.ui(ui);
 
         if let Some(job) = &mut self.screenshot {
             job.frames += 1;
-            if !job.requested && job.frames >= job.warmup {
+            let active_id = self
+                .shell
+                .feed
+                .get(self.shell.pager.nearest_index())
+                .map(|card| card.id.clone());
+            let error_shown = self
+                .shell
+                .playback_ui()
+                .and_then(|snapshot| snapshot.error.as_ref())
+                .is_some();
+            let video_ready = match &active_id {
+                Some(id) if self.media.expects_video() && !error_shown => {
+                    match self.shell.video_frame_pts_ms(id) {
+                        Some(pts) => job.wait_pts_ms.map_or(true, |target| pts >= target - 100),
+                        None => false,
+                    }
+                }
+                _ => true,
+            };
+            if !job.requested && job.frames >= job.warmup && video_ready {
                 job.requested = true;
                 let path = job.path.clone();
                 let done = Arc::clone(&job.done);
@@ -1441,7 +1883,7 @@ impl eframe::App for WindowApp {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
             // A headless/invisible window must not hang forever.
-            if job.frames > job.warmup + 240 {
+            if job.started.elapsed() > Duration::from_secs(10) {
                 eprintln!("screenshot timed out");
                 job.failed.store(true, Ordering::SeqCst);
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1478,7 +1920,265 @@ fn save_png(path: &Path, image: &egui::ColorImage) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Headless bench
+// Headless media bench
+// ---------------------------------------------------------------------------
+
+fn elapsed_ms(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
+fn wait_for_frame(engine: &PlaybackEngine, timeout: Duration) -> Option<tiktok_media::Frame> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(frame) = engine.take_frame() {
+            return Some(frame);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    None
+}
+
+/// Decode every video sample synchronously (no wall-clock pacing) to report the
+/// real H.264 decode + RGBA conversion throughput of this build.
+fn decode_all_frames(movie: &Movie, bytes: &[u8]) -> Result<(usize, f64, f64), CliError> {
+    let mut backend = OpenH264Backend::new(&movie.video.avc)
+        .map_err(|error| CliError::Failed(format!("decoder init: {error}")))?;
+    let started = Instant::now();
+    let mut frames = 0usize;
+    for index in 0..movie.video.samples.len() {
+        let sample = movie
+            .video_sample(bytes, index)
+            .map_err(|error| CliError::Failed(format!("sample {index}: {error}")))?;
+        let pts = movie.video_pts_ms(&movie.video.samples[index]);
+        if backend
+            .decode(sample, pts)
+            .map_err(|error| CliError::Failed(format!("decode sample {index}: {error}")))?
+            .is_some()
+        {
+            frames += 1;
+        }
+    }
+    for _ in backend
+        .flush()
+        .map_err(|error| CliError::Failed(format!("decoder flush: {error}")))?
+    {
+        frames += 1;
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let fps = frames as f64 / elapsed.max(f64::EPSILON);
+    Ok((frames, elapsed, fps))
+}
+
+fn media_bench_mode(options: &Options) -> Result<ExitCode, CliError> {
+    let path = bench_media_candidate(options)?;
+    let read_started = Instant::now();
+    let bytes = std::fs::read(&path)
+        .map_err(|error| CliError::Failed(format!("read {}: {error}", path.display())))?;
+    let read_ms = elapsed_ms(read_started);
+    let parse_started = Instant::now();
+    let movie = Movie::parse(&bytes)
+        .map_err(|error| CliError::Failed(format!("parse {}: {error}", path.display())))?;
+    let parse_ms = elapsed_ms(parse_started);
+    let audio = movie
+        .audio
+        .as_ref()
+        .map(|track| {
+            format!(
+                "{} {}Hz {}ch",
+                track.codec, track.sample_rate, track.channels
+            )
+        })
+        .unwrap_or_else(|| "none".to_owned());
+    println!(
+        "media-bench file={} bytes={} clip={}x{} duration_ms={} video_samples={} keyframes={} audio={} read_ms={read_ms:.2} parse_ms={parse_ms:.2}",
+        path.display(),
+        bytes.len(),
+        movie.video.width,
+        movie.video.height,
+        movie.duration_ms,
+        movie.video.samples.len(),
+        movie
+            .video
+            .samples
+            .iter()
+            .filter(|sample| sample.keyframe)
+            .count(),
+        audio
+    );
+
+    let (decoded, decode_s, decode_fps) = decode_all_frames(&movie, &bytes)?;
+    println!(
+        "media-bench decode_frames={decoded} decode_s={decode_s:.3} decode_fps={decode_fps:.2} note=H.264 decode+RGBA conversion, no pacing"
+    );
+
+    let open_started = Instant::now();
+    let mut engine = PlaybackEngine::open(
+        &path,
+        PlayerOptions {
+            loop_enabled: true,
+            max_queue: DEFAULT_READY_FRAMES,
+        },
+    )
+    .map_err(|error| CliError::Failed(format!("open {}: {error}", path.display())))?;
+    let open_ms = elapsed_ms(open_started);
+    let first_started = Instant::now();
+    let first = wait_for_frame(&engine, Duration::from_secs(10))
+        .ok_or_else(|| CliError::Failed("no decoded frame within 10 s".to_owned()))?;
+    let first_frame_ms = elapsed_ms(first_started);
+    println!(
+        "media-bench open_ms={open_ms:.2} first_frame_ms={first_frame_ms:.2} first_frame_pts_ms={}",
+        first.pts_ms
+    );
+
+    let duration_ms = engine.snapshot().duration_ms.max(1);
+    let play_started = Instant::now();
+    let mut presented = 0_u64;
+    let mut first_present: Option<Instant> = None;
+    let mut last_present: Option<Instant> = None;
+    let mut max_gap_ms = 0.0_f64;
+    let mut loops = 0_u64;
+    let mut previous_position = engine.snapshot().position_ms;
+    while play_started.elapsed() < Duration::from_secs(6) {
+        if let Some(_frame) = engine.take_frame() {
+            let now = Instant::now();
+            if first_present.is_none() {
+                first_present = Some(now);
+            }
+            if let Some(last) = last_present {
+                let gap = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
+                max_gap_ms = max_gap_ms.max(gap);
+            }
+            last_present = Some(now);
+            presented += 1;
+        }
+        let position = engine.snapshot().position_ms;
+        if position + duration_ms / 2 < previous_position {
+            loops += 1;
+        }
+        previous_position = position;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let play_elapsed = play_started.elapsed().as_secs_f64();
+    let interval_s = first_present
+        .zip(last_present)
+        .map(|(first, last)| last.saturating_duration_since(first).as_secs_f64())
+        .unwrap_or(play_elapsed)
+        .max(f64::EPSILON);
+    let presented_fps = (presented.saturating_sub(1)) as f64 / interval_s;
+    let played = engine.snapshot();
+    println!(
+        "media-bench playback_s={play_elapsed:.3} presented_frames={presented} presented_fps={presented_fps:.2} loops={loops} max_present_gap_ms={max_gap_ms:.2} decoded={} dropped={} queue={}/{}",
+        played.decoded_frames, played.dropped_frames, played.queue_len, played.max_queue
+    );
+
+    // Warm 50% seek is the roadmap gate; 25% and 75% are reported for range.
+    engine.set_playing(false);
+    engine.set_loop(false);
+    let warm_target = (duration_ms as f64 * 0.1).round() as u64;
+    let warm_started = Instant::now();
+    engine.seek_ms(warm_target);
+    let _ = wait_for_seek_frame(&engine, warm_target, Duration::from_secs(10))
+        .ok_or_else(|| CliError::Failed("warm-up seek produced no frame".to_owned()))?;
+    let warmup_seek_ms = elapsed_ms(warm_started);
+    let mut seeks = Vec::new();
+    for (label, fraction) in [("50", 0.5_f64), ("25", 0.25), ("75", 0.75)] {
+        let target = (duration_ms as f64 * fraction).round() as u64;
+        engine.seek_ms(target);
+        let (pts, latency_ms) = wait_for_seek_frame(&engine, target, Duration::from_secs(10))
+            .ok_or_else(|| CliError::Failed(format!("{label}% seek produced no frame")))?;
+        println!("media-bench seek_{label}pct_ms={latency_ms:.2} target_ms={target} pts_ms={pts}");
+        seeks.push((label, latency_ms));
+    }
+    println!("media-bench warmup_seek_ms={warmup_seek_ms:.2}");
+
+    let switch_started = Instant::now();
+    engine.close();
+    drop(engine);
+    let mut switched = PlaybackEngine::open(
+        &path,
+        PlayerOptions {
+            loop_enabled: true,
+            max_queue: DEFAULT_READY_FRAMES,
+        },
+    )
+    .map_err(|error| CliError::Failed(format!("switch open: {error}")))?;
+    let switch_open_ms = elapsed_ms(switch_started);
+    let switch_first_started = Instant::now();
+    let switched_first = wait_for_frame(&switched, Duration::from_secs(10))
+        .ok_or_else(|| CliError::Failed("switched engine produced no frame".to_owned()))?;
+    let switch_first_frame_ms = elapsed_ms(switch_first_started);
+    switched.close();
+    println!(
+        "media-bench switch_open_ms={switch_open_ms:.2} switch_first_frame_ms={switch_first_frame_ms:.2} switch_first_frame_pts_ms={}",
+        switched_first.pts_ms
+    );
+
+    let frame_bytes = u64::from(movie.video.width)
+        .saturating_mul(u64::from(movie.video.height))
+        .saturating_mul(4);
+    let queue_bytes = frame_bytes.saturating_mul(DEFAULT_READY_FRAMES as u64);
+    println!(
+        "media-bench queue_frames={} frame_bytes={} queue_bytes={} queue_mib={:.1} note=bounded decoded-frame queue + one live texture per visible item; no per-item decoded video cache; process RSS is measured externally",
+        DEFAULT_READY_FRAMES,
+        frame_bytes,
+        queue_bytes,
+        queue_bytes as f64 / (1024.0 * 1024.0)
+    );
+
+    let mut failures = Vec::new();
+    let seek_50 = seeks
+        .iter()
+        .find(|(label, _)| *label == "50")
+        .map(|(_, latency)| *latency)
+        .unwrap_or(f64::INFINITY);
+    if seek_50 >= 300.0 {
+        failures.push(format!(
+            "warm 50% seek {seek_50:.1} ms exceeds the 300 ms gate"
+        ));
+    }
+    if presented_fps < 30.0 {
+        failures.push(format!(
+            "6 s playback presented {presented_fps:.2} fps, below 30 fps"
+        ));
+    }
+    if switch_open_ms >= 150.0 {
+        failures.push(format!(
+            "engine switch blocked {switch_open_ms:.1} ms, above the 150 ms gate"
+        ));
+    }
+    if failures.is_empty() {
+        println!("media-bench verdict=PASS");
+        Ok(ExitCode::SUCCESS)
+    } else {
+        for failure in &failures {
+            eprintln!("media-bench FAIL: {failure}");
+        }
+        println!("media-bench verdict=FAIL");
+        Ok(ExitCode::FAILURE)
+    }
+}
+
+/// Seek while paused and wait for the preview frame at (or just before) the
+/// target. Returns the frame PTS and the measured latency.
+fn wait_for_seek_frame(
+    engine: &PlaybackEngine,
+    target_ms: u64,
+    timeout: Duration,
+) -> Option<(i64, f64)> {
+    let started = Instant::now();
+    while started.elapsed() < timeout {
+        if let Some(frame) = engine.take_frame()
+            && frame.pts_ms >= target_ms as i64 - 80
+        {
+            return Some((frame.pts_ms, elapsed_ms(started)));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Headless egui bench
 // ---------------------------------------------------------------------------
 
 fn bench_mode(options: &Options) -> Result<ExitCode, CliError> {
@@ -1667,6 +2367,53 @@ mod tests {
         assert_eq!(profile.handle, "tiktok");
         assert!(profile.verified);
         assert!(!loaded.suggestions.is_empty());
+    }
+
+    fn media_fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/testh264_3s.mp4")
+    }
+
+    #[test]
+    fn explicit_media_must_exist_and_no_media_disables_the_fallback() {
+        let explicit = local_media_candidate(&Options {
+            media: Some(media_fixture()),
+            ..Default::default()
+        })
+        .expect("existing explicit media");
+        assert_eq!(explicit, Some(media_fixture()));
+
+        let missing = local_media_candidate(&Options {
+            media: Some(PathBuf::from("definitely-not-a-clip.mp4")),
+            ..Default::default()
+        });
+        assert!(matches!(missing, Err(CliError::Failed(_))));
+
+        let disabled = local_media_candidate(&Options {
+            no_media: true,
+            ..Default::default()
+        })
+        .expect("no media is not an error");
+        assert!(disabled.is_none());
+
+        let fallback = local_media_candidate(&Options::default()).expect("default candidate");
+        let name = fallback
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or("");
+        assert!(
+            matches!(name, "testh264.mp4" | "testh264_3s.mp4"),
+            "{fallback:?}"
+        );
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn the_selected_variant_is_a_real_fixture_url() {
+        let page = load_fixture_page(&default_fixture()).expect("fixture page");
+        let item = page.items.first().expect("first item");
+        let url = selected_media_url(item).expect("media url");
+        assert!(url.starts_with("https://"), "{url}");
     }
 
     #[test]
