@@ -1,0 +1,4 @@
+# Fixtures are byte-exact copies: SHA-256 integrity tests and media parsing
+# depend on their bytes. Disable Git's end-of-line conversion for them on every
+# platform so Windows and Linux produce identical hashes.
+tests/fixtures/** -text
