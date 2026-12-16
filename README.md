@@ -1,151 +1,149 @@
 <div align="center">
-  <img src="assets/icon/icon.png" alt="tiktok-rs app icon" width="112">
+  <img src="assets/icon/icon.png" alt="Biểu tượng ứng dụng tiktok-rs" width="112">
   <h1>tiktok-rs</h1>
-  <p><strong>TikTok Web in a fast, native desktop app.</strong></p>
-  <p>Built in Rust with egui, OpenH264 and a hand-written ISO-BMFF pipeline. No WebView, no Electron, no request signing, and no browser player underneath.</p>
+  <p><strong>TikTok Web trong một ứng dụng desktop native, nhanh và nhẹ.</strong></p>
+  <p>Viết bằng Rust với egui, OpenH264 và pipeline ISO-BMFF tự viết. Không WebView, không Electron, không ký request, và không có trình phát trình duyệt bên dưới.</p>
 
   <p>
-    <a href="https://github.com/nguyenphuquyet/tiktok-rs/releases/latest"><img src="https://img.shields.io/github/v/release/nguyenphuquyet/tiktok-rs?style=flat-square&color=fe2c55" alt="Latest release"></a>
-    <a href="https://github.com/nguyenphuquyet/tiktok-rs/releases"><img src="https://img.shields.io/github/downloads/nguyenphuquyet/tiktok-rs/total?style=flat-square&color=fe2c55" alt="Downloads"></a>
-    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-333?style=flat-square" alt="Platforms">
-    <img src="https://img.shields.io/badge/phase-5-fe2c55?style=flat-square" alt="Phase 5">
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-UNLICENSED-333?style=flat-square" alt="License: UNLICENSED"></a>
+    <a href="https://github.com/nguyenphuquyet/tiktok-rs/releases/latest"><img src="https://img.shields.io/github/v/release/nguyenphuquyet/tiktok-rs?style=flat-square&color=fe2c55" alt="Bản phát hành mới nhất"></a>
+    <a href="https://github.com/nguyenphuquyet/tiktok-rs/releases"><img src="https://img.shields.io/github/downloads/nguyenphuquyet/tiktok-rs/total?style=flat-square&color=fe2c55" alt="Lượt tải"></a>
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-333?style=flat-square" alt="Nền tảng">
+    <img src="https://img.shields.io/badge/phase-5-fe2c55?style=flat-square" alt="Giai đoạn 5">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-UNLICENSED-333?style=flat-square" alt="Giấy phép: UNLICENSED"></a>
   </p>
 
   <p>
-    <a href="#features">Features</a> ·
-    <a href="#screenshots">Screenshots</a> ·
-    <a href="#usage">Usage</a> ·
-    <a href="#building-from-source">Build from source</a> ·
-    <a href="#architecture">Architecture</a> ·
-    <a href="#safety-boundary">Safety boundary</a>
+    <a href="#tính-năng">Tính năng</a> ·
+    <a href="#ảnh-chụp">Ảnh chụp</a> ·
+    <a href="#cách-dùng">Cách dùng</a> ·
+    <a href="#tự-build-từ-mã-nguồn">Tự build</a> ·
+    <a href="#kiến-trúc">Kiến trúc</a> ·
+    <a href="#ranh-giới-an-toàn">Ranh giới an toàn</a>
   </p>
 </div>
 
 <p align="center">
-  <img src="docs/readme/hero.png" alt="tiktok-rs playing a For You clip in the theater stage, with the feed, transport controls and playback-source badge" width="100%">
+  <img src="docs/readme/hero.png" alt="tiktok-rs đang phát một clip For You trong sân khấu, kèm feed, thanh điều khiển và nhãn nguồn phát" width="100%">
 </p>
 
-## Why tiktok-rs
+## Vì sao chọn tiktok-rs
 
-Most TikTok desktop apps are the website inside a hidden browser, with all of the page weight, the session material and the request signing that come with it. tiktok-rs draws its own interface and decodes its own media, so the app is a native Rust program from the first frame to the last audio sample.
+Phần lớn ứng dụng TikTok trên desktop thực chất là trang web chạy trong một trình duyệt ẩn, kéo theo toàn bộ trọng lượng trang, cookie phiên và phần ký request đi kèm. tiktok-rs tự vẽ giao diện và tự giải mã media, nên từ khung hình đầu tiên đến mẫu âm thanh cuối cùng đều là một chương trình Rust native.
 
-| | tiktok-rs | TikTok in a browser | WebView wrappers |
+| | tiktok-rs | TikTok trên trình duyệt | Ứng dụng bọc WebView |
 | --- | --- | --- | --- |
-| Interface | native egui widgets | website | website in a WebView |
-| Runs a browser or Electron | **no** | yes | yes |
-| Request signing / `msToken` | **not implemented** | in-page JavaScript | in-page JavaScript |
-| Video and audio | native H.264 + AAC-LC | browser codecs | browser codecs |
-| Media cache | bounded LRU on disk | browser cache | browser cache |
-| Sign-in | **not supported** | yes | yes |
+| Giao diện | widget egui native | trang web | trang web trong WebView |
+| Chạy trình duyệt hay Electron | **không** | có | có |
+| Ký request / `msToken` | **không có** | JavaScript trong trang | JavaScript trong trang |
+| Video và âm thanh | H.264 + AAC-LC native | codec của trình duyệt | codec của trình duyệt |
+| Bộ nhớ đệm media | LRU có giới hạn trên đĩa | cache của trình duyệt | cache của trình duyệt |
+| Đăng nhập | **không hỗ trợ** | có | có |
 
-The trade-off is deliberate: tiktok-rs only reads what the public, anonymous web endpoints return. When the edge answers with a WAF challenge, a rate limit or an expired URL, it falls back to the saved fixture, the local clip or the poster instead of trying to get around the barrier.
+Sự đánh đổi này là có chủ đích: tiktok-rs chỉ đọc những gì các endpoint công khai, ẩn danh trả về. Khi edge trả về thử thách WAF, giới hạn tần suất hoặc URL hết hạn, ứng dụng quay về fixture đã lưu, clip cục bộ hoặc ảnh bìa thay vì tìm cách vượt rào.
 
-## Table of contents
+## Mục lục
 
-- [Why tiktok-rs](#why-tiktok-rs)
-- [Features](#features)
-- [Screenshots](#screenshots)
-- [Installation](#installation)
-- [Usage](#usage)
-- [Building from source](#building-from-source)
-- [Architecture](#architecture)
-- [Safety boundary](#safety-boundary)
-- [Testing](#testing)
-- [Notes](#notes)
-- [Contributing](#contributing)
-- [License](#license)
-- [Acknowledgements](#acknowledgements)
+- [Vì sao chọn tiktok-rs](#vì-sao-chọn-tiktok-rs)
+- [Tính năng](#tính-năng)
+- [Ảnh chụp](#ảnh-chụp)
+- [Cài đặt](#cài-đặt)
+- [Cách dùng](#cách-dùng)
+- [Tự build từ mã nguồn](#tự-build-từ-mã-nguồn)
+- [Kiến trúc](#kiến-trúc)
+- [Ranh giới an toàn](#ranh-giới-an-toàn)
+- [Kiểm thử](#kiểm-thử)
+- [Ghi chú](#ghi-chú)
+- [Đóng góp](#đóng-góp)
+- [Giấy phép](#giấy-phép)
+- [Ghi nhận](#ghi-nhận)
 
-## Features
+## Tính năng
 
-**Feed and reads**
-- **For You:** the anonymous For You feed, rendered as a vertical pager of cards with covers, authors, captions, sounds and metrics. Keyboard and wheel navigation, with list and grid fallbacks.
-- **Comments, profile and search:** a comment drawer, the `@tiktok` profile header and suggestion lists, all read through the same identity-free client.
-- **Fixture fallback:** every read surface degrades to the saved fixtures when the live answer is a challenge, a rate limit or a network failure, and Settings shows the redacted reason.
-- **Covers:** JPEG/PNG/WebP covers are decoded in-process and cached, so scrolling does not re-download what is already on screen.
+**Feed và dữ liệu đọc**
+- **For You:** feed For You ẩn danh, hiển thị dưới dạng pager dọc với ảnh bìa, tác giả, chú thích, âm thanh và các chỉ số. Điều hướng bằng bàn phím và con lăn, có chế độ danh sách và lưới.
+- **Bình luận, hồ sơ và tìm kiếm:** ngăn bình luận, header hồ sơ `@tiktok` và danh sách gợi ý, tất cả đọc qua cùng một client không danh tính.
+- **Dự phòng bằng fixture:** mọi bề mặt đọc đều quay về fixture đã lưu khi câu trả lời live là thử thách, giới hạn tần suất hoặc lỗi mạng, và Settings hiển thị lý do đã được lược bỏ thông tin.
+- **Ảnh bìa:** ảnh JPEG/PNG/WebP được giải mã trong tiến trình và lưu đệm, nên cuộn feed không tải lại thứ đã có trên màn hình.
 
-**Playback**
-- **Native video:** a range-capped GET feeds a hand-written ISO-BMFF demuxer; H.264 is decoded with OpenH264 and converted to RGBA with the stream's own VUI colour metadata.
-- **Native audio:** AAC-LC is decoded in-process and routed to the default output device, with a real-time null sink when no device exists. The audio clock is the master clock for video presentation.
-- **Transport:** play/pause, seek, speed, volume, mute, loop and auto-advance, with a progress bar, timestamps and a frame queue that drops instead of growing.
+**Phát lại**
+- **Video native:** một GET có giới hạn byte đưa vào demuxer ISO-BMFF tự viết; H.264 được giải mã bằng OpenH264 và chuyển sang RGBA bằng đúng metadata màu VUI của luồng.
+- **Âm thanh native:** AAC-LC được giải mã trong tiến trình và đưa ra thiết bị xuất mặc định, với null sink thời gian thực khi không có thiết bị. Đồng hồ âm thanh là đồng hồ chủ cho phần trình bày video.
+- **Điều khiển:** play/pause, tua, tốc độ, âm lượng, tắt tiếng, lặp và tự chuyển bài, kèm thanh tiến trình, mốc thời gian và hàng đợi frame biết bỏ frame thay vì phình to.
 
-**Streaming and the media cache**
-- **Bounded streaming:** the active clip streams through the allow-listed CDN client with a `Range`-resumable GET capped at 64 MiB. A `200` during a resume replaces the buffer; a `206` is trusted only when its `Content-Range` start matches.
-- **Least-recently-used disk cache:** clips are written atomically (`.part` + rename) to a 384 MiB cache, keyed by a SHA-256 of item id, host and path, and evicted by `last_used_at`. The budget is configurable from 16 to 4096 MiB.
-- **One item ahead:** the next item's cover and media are prefetched once (N+1 only). Scrolling or skipping cancels the in-flight job cooperatively, so a fast swipe never builds a queue of fetches.
-- **Honest fallback:** an expired URL (`403`), a challenge or a malformed container falls back to the cached clip, then the local clip, then the poster. A badge on the stage says **streaming**, **cached** or **local**, so the UI never pretends a clip is live when it is not.
-- **Offline replay:** `--offline` opens no socket, but a clip cached during an earlier session still plays.
-- **Cache management:** Settings › Data and platform shows entries, bytes and the budget, and clears the cache in one click.
+**Streaming và bộ nhớ đệm media**
+- **Streaming có giới hạn:** clip đang phát đi qua client CDN nằm trong allow-list với GET có thể nối tiếp bằng `Range`, trần 64 MiB. `200` khi đang nối tiếp sẽ thay toàn bộ buffer; `206` chỉ được tin khi `Content-Range` bắt đầu đúng vị trí yêu cầu.
+- **Bộ nhớ đệm LRU trên đĩa:** clip được ghi nguyên tử (`.part` + rename) vào cache 384 MiB, khóa bằng SHA-256 của item id, host và path, và bị loại theo `last_used_at`. Hạn mức chỉnh được từ 16 đến 4096 MiB.
+- **Chỉ trước một item:** ảnh bìa và media của item kế tiếp được prefetch đúng một lần (N+1). Cuộn hoặc bỏ qua sẽ hủy job đang chạy một cách hợp tác, nên vuốt nhanh không tạo ra hàng đợi fetch.
+- **Dự phòng trung thực:** URL hết hạn (`403`), thử thách hoặc container hỏng sẽ lần lượt quay về clip đã đệm, clip cục bộ, rồi ảnh bìa. Nhãn trên sân khấu ghi rõ **streaming**, **cached** hay **local**, nên UI không giả vờ clip đang live khi không phải.
+- **Phát lại offline:** `--offline` không mở socket, nhưng clip đã đệm từ phiên trước vẫn phát được.
+- **Quản lý cache:** Settings › Dữ liệu và nền tảng hiển thị số mục, số byte và hạn mức, kèm nút xóa cache.
 
-**Desktop and reach**
-- **Themes and language:** light and dark, glass panels with a solid fallback, reduced motion, and a Vietnamese/English interface.
-- **Headless benches:** `--media-bench`, `--memory-bench`, `--bench` and `--live-probe` run without a display or GPU, so the numbers in the reports are reproducible.
-- **Release packaging:** optimized Windows, Linux and macOS builds from one workflow, shipping only the binary, `README.md` and `LICENSE`.
+**Desktop và phạm vi**
+- **Giao diện và ngôn ngữ:** sáng và tối, panel kính với phương án đặc khi tắt, giảm chuyển động, và giao diện tiếng Việt/tiếng Anh.
+- **Bench headless:** `--media-bench`, `--memory-bench`, `--bench` và `--live-probe` chạy không cần màn hình hay GPU, nên các số trong báo cáo tái lập được.
+- **Đóng gói phát hành:** một workflow build tối ưu cho Windows, Linux và macOS, chỉ đóng gói binary, `README.md` và `LICENSE`.
 
-## Screenshots
+## Ảnh chụp
 
 <p align="center">
-  <img src="docs/readme/playing-light.png" alt="tiktok-rs in light mode with a clip playing in the theater stage" width="100%">
+  <img src="docs/readme/playing-light.png" alt="tiktok-rs ở chế độ sáng với một clip đang phát trong sân khấu" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/readme/settings.png" alt="tiktok-rs Settings showing the anonymous session boundary and the data and platform section" width="49%">
-  <img src="docs/readme/foryou-dark.png" alt="tiktok-rs For You feed list in dark mode" width="49%">
+  <img src="docs/readme/settings.png" alt="Settings của tiktok-rs hiển thị ranh giới phiên ẩn danh và mục dữ liệu, nền tảng" width="49%">
+  <img src="docs/readme/foryou-dark.png" alt="Feed For You dạng danh sách ở chế độ tối" width="49%">
 </p>
 
-## Installation
+## Cài đặt
 
-There is no packaged installer yet. Release builds are produced by
-[`.github/workflows/release.yml`](.github/workflows/release.yml) on a `v*` tag
-(or a manual dispatch) for Windows x86_64 (MSVC), Linux x86_64 and macOS
-aarch64, and are attached to the [latest release](https://github.com/nguyenphuquyet/tiktok-rs/releases/latest)
-as a tarball containing the binary, `README.md` and `LICENSE`.
+Chưa có bộ cài đóng gói sẵn. Bản phát hành được tạo bởi
+[`.github/workflows/release.yml`](.github/workflows/release.yml) khi có tag `v*`
+(hoặc chạy thủ công) cho Windows x86_64 (MSVC), Linux x86_64 và macOS aarch64,
+rồi đính kèm vào [bản phát hành mới nhất](https://github.com/nguyenphuquyet/tiktok-rs/releases/latest)
+dưới dạng tarball gồm binary, `README.md` và `LICENSE`.
 
-Until a release is published, [build from source](#building-from-source).
+Trong lúc chưa có bản phát hành, hãy [tự build từ mã nguồn](#tự-build-từ-mã-nguồn).
 
-## Usage
+## Cách dùng
 
-Running the binary with no arguments opens the desktop window and tries the
-public anonymous reads first.
+Chạy binary không kèm tham số sẽ mở cửa sổ desktop và thử đọc dữ liệu công khai ẩn danh trước.
 
 ```sh
-# Desktop app (default). Live reads with fixture fallback, streaming media.
+# Ứng dụng desktop (mặc định). Đọc live với dự phòng fixture, media streaming.
 cargo run -p tiktok-rs --features window
 
-# Never open a socket. A clip cached earlier can still replay.
+# Không mở socket. Clip đã đệm từ trước vẫn phát được.
 cargo run -p tiktok-rs --features window -- --offline
 
-# Force a local clip, with a paused first frame at 1.5 s.
+# Ép dùng clip cục bộ, dừng ở khung hình 1,5 giây.
 cargo run -p tiktok-rs --features window -- \
   --offline --media tests/fixtures/media/testh264_3s.mp4 --paused --seek 1.5
 
-# A smaller media cache: 16..=4096 MiB, default 384.
+# Cache media nhỏ hơn: 16..=4096 MiB, mặc định 384.
 cargo run -p tiktok-rs --features window -- --cache-budget-mib 256
 ```
 
-| Flag | Meaning |
+| Tham số | Ý nghĩa |
 | --- | --- |
-| `--offline` | Read the saved fixtures and open no socket. |
-| `--fixture <path>` | Read the For You page from a fixture file. |
-| `--media <path>` / `--no-media` | Force a local MP4, or disable video entirely. |
-| `--seek <s>`, `--paused` | Start position and paused preview. |
-| `--audio <auto\|silent\|off>` | Output device, real-time null sink, or wall clock. |
-| `--cache-budget-mib <n>` | On-disk media-cache budget in MiB. |
-| `--screenshot <out.png>` | Render the shell and write a PNG, then exit. |
-| `--live-probe [--json]` | Bounded live check of every read surface and media. |
-| `--media-bench`, `--memory-bench`, `--bench` | Headless playback, feed-memory and render measurements. |
-| `--caps` | Print the compiled capability table. |
+| `--offline` | Đọc fixture đã lưu và không mở socket. |
+| `--fixture <path>` | Đọc trang For You từ file fixture. |
+| `--media <path>` / `--no-media` | Ép dùng MP4 cục bộ, hoặc tắt video. |
+| `--seek <s>`, `--paused` | Vị trí bắt đầu và khung hình xem trước khi dừng. |
+| `--audio <auto\|silent\|off>` | Thiết bị xuất, null sink thời gian thực, hoặc đồng hồ tường. |
+| `--cache-budget-mib <n>` | Hạn mức bộ nhớ đệm media trên đĩa, tính bằng MiB. |
+| `--screenshot <out.png>` | Vẽ shell ra PNG rồi thoát. |
+| `--live-probe [--json]` | Kiểm tra live có giới hạn cho từng bề mặt đọc và media. |
+| `--media-bench`, `--memory-bench`, `--bench` | Đo phát lại, bộ nhớ feed và render, không cần màn hình. |
+| `--caps` | In bảng capability đã biên dịch. |
 
-`--live-probe` reports only a state, an origin, a byte count and a latency per
-surface. It never prints a URL, a host or a query.
+`--live-probe` chỉ báo trạng thái, nguồn gốc, số byte và độ trễ cho mỗi bề mặt.
+Nó không bao giờ in URL, host hay query.
 
-## Building from source
+## Tự build từ mã nguồn
 
-You need Rust 1.89 or newer (edition 2024) and a C toolchain for the bundled
-OpenH264 sources.
+Bạn cần Rust 1.89 trở lên (edition 2024) và một toolchain C cho mã nguồn OpenH264 đi kèm.
 
-**Linux** also needs the window and audio development packages:
+**Linux** cần thêm gói phát triển cho cửa sổ và âm thanh:
 
 ```sh
 sudo apt-get install -y libasound2-dev libgl1-mesa-dev libwayland-dev \
@@ -154,23 +152,21 @@ sudo apt-get install -y libasound2-dev libgl1-mesa-dev libwayland-dev \
   pkg-config
 ```
 
-**Windows** builds with the MSVC toolchain; **macOS** needs Xcode command line
-tools. Then:
+**Windows** build bằng toolchain MSVC; **macOS** cần Xcode command line tools. Sau đó:
 
 ```sh
 git clone https://github.com/nguyenphuquyet/tiktok-rs.git
 cd tiktok-rs
 
-# Debug window build.
+# Bản debug có cửa sổ.
 cargo run -p tiktok-rs --features window
 
-# Release build. Set these two to skip the multi-minute LTO/link step locally.
+# Bản release. Đặt hai biến này để bỏ bước LTO/link lâu khi build local.
 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
   cargo build --release --features window -p tiktok-rs
 ```
 
-CI builds and tests with `--no-default-features`, so no display or GPU is
-required to verify the workspace:
+CI build và test với `--no-default-features`, nên không cần màn hình hay GPU để kiểm chứng workspace:
 
 ```sh
 cargo fmt --all -- --check
@@ -183,95 +179,94 @@ sh scripts/check-deps.sh
 sh scripts/check-no-bypass.sh
 ```
 
-## Architecture
+## Kiến trúc
 
-The workspace is split so that each boundary is a compile-time dependency.
+Workspace được chia sao cho mỗi ranh giới là một phụ thuộc lúc biên dịch.
 
-| Crate | Responsibility |
+| Crate | Trách nhiệm |
 | --- | --- |
-| `tiktok-core` | Capability model, barriers and policy errors. No I/O. |
-| `tiktok-parser` | Pure HTML/island parsing. No network, no clock. |
-| `tiktok-web` | Transport, WAF classification, host allow-list, media GET. |
-| `tiktok-store` | SQLite persistence: assets, identities, bounded media-cache index. |
-| `tiktok-media` | ISO-BMFF demux, OpenH264 decode, VUI colour conversion, playback engine. |
-| `tiktok-ui` | Native egui shell: theater stage, feed, drawers, controls. |
-| `tiktok-app` | Services: anonymous client, feed, covers, comments, profile, media + cache. |
-| `tiktok-platform` | OS glue: app paths, instance lock. |
-| `tiktok-telemetry` | Tracing and redaction. |
-| `tiktok-rs` | Binary: desktop shell, CLI, headless benches. |
+| `tiktok-core` | Mô hình capability, barrier và lỗi chính sách. Không I/O. |
+| `tiktok-parser` | Phân tích HTML/island thuần. Không mạng, không đồng hồ. |
+| `tiktok-web` | Transport, phân loại WAF, allow-list host, GET media. |
+| `tiktok-store` | Lưu trữ SQLite: asset, danh tính, chỉ mục cache media có giới hạn. |
+| `tiktok-media` | Demux ISO-BMFF, giải mã OpenH264, chuyển màu VUI, engine phát lại. |
+| `tiktok-ui` | Shell egui native: sân khấu, feed, ngăn kéo, điều khiển. |
+| `tiktok-app` | Dịch vụ: client ẩn danh, feed, ảnh bìa, bình luận, hồ sơ, media + cache. |
+| `tiktok-platform` | Lớp OS: đường dẫn ứng dụng, khóa instance. |
+| `tiktok-telemetry` | Tracing và lược bỏ thông tin nhạy cảm. |
+| `tiktok-rs` | Binary: shell desktop, CLI, bench headless. |
 
-The design relies on a few hard rules: `tiktok-core` has no I/O and no async;
-`tiktok-ui` never depends on `tiktok-web`, `tiktok-store` or `tiktok-media`;
-`tiktok-media` never opens a socket; `tiktok-parser` never reads a clock.
+Thiết kế dựa trên vài quy tắc cứng: `tiktok-core` không I/O và không async;
+`tiktok-ui` không bao giờ phụ thuộc `tiktok-web`, `tiktok-store` hay
+`tiktok-media`; `tiktok-media` không mở socket; `tiktok-parser` không đọc đồng hồ.
 
-## Safety boundary
+## Ranh giới an toàn
 
-This project is a research-grade client for the public, anonymous side of
-TikTok Web. It deliberately does **not** implement:
+Đây là client cấp nghiên cứu cho phần công khai, ẩn danh của TikTok Web. Dự án
+cố ý **không** triển khai:
 
-- request signing (`X-Bogus`, `msToken`, `X-Gnarly`) or signature replay,
-- CAPTCHA interaction or WAF solving,
-- a WebView, `wry`, or any embedded browser session,
-- credential collection, cookie capture or a sign-in session crate,
-- retries against a challenge, a rate limit or an expired URL.
+- ký request (`X-Bogus`, `msToken`, `X-Gnarly`) hay phát lại chữ ký,
+- tương tác CAPTCHA hay vượt WAF,
+- WebView, `wry`, hay bất kỳ phiên trình duyệt nhúng nào,
+- thu thập thông tin đăng nhập, bắt cookie hay crate phiên đăng nhập,
+- thử lại khi gặp thử thách, giới hạn tần suất hay URL hết hạn.
 
-The only identity material stored is the anonymous `ttwid` cookie the public
-endpoints already return, kept in the local SQLite database. Media, covers and
-comments are cached locally; nothing is sent anywhere except the requests the
-UI itself makes. There is no telemetry.
+Thông tin danh tính duy nhất được lưu là cookie `ttwid` ẩn danh mà các endpoint
+công khai vốn đã trả về, nằm trong SQLite cục bộ. Media, ảnh bìa và bình luận
+được đệm cục bộ; không có gì được gửi đi ngoài những request mà chính UI tạo ra.
+Không có telemetry.
 
-TikTok and ByteDance are trademarks of their respective owners. tiktok-rs is
-not affiliated with, endorsed by or supported by them.
+TikTok và ByteDance là thương hiệu của chủ sở hữu tương ứng. tiktok-rs không
+liên kết, không được chứng thực và không được hỗ trợ bởi họ.
 
-## Testing
+## Kiểm thử
 
-The workspace ships fixtures and deterministic tests, so the default test run
-never touches the network:
+Workspace có fixture và test tất định, nên lần chạy test mặc định không chạm mạng:
 
-- `tiktok-store`: round-trip, LRU eviction order, touch-on-read, clear with
-  orphan cleanup, truncated files, invalid keys and oversized writes.
-- `tiktok-web`: Range resume, `Content-Range` validation, cancellation, byte
-  caps and host allow-listing, exercised with `wiremock`.
-- `tiktok-app`: cache hit without a socket, stream → cache → single-request
-  reuse, `403`, malformed containers, cancellation and the size cap.
-- `tiktok-ui`: source badge, cache panel and the existing shell interaction
-  tests, driven through headless `egui` frames.
+- `tiktok-store`: ghi/đọc, thứ tự loại LRU, touch khi đọc, xóa kèm dọn file mồ
+  côi, file bị cắt cụt, khóa không hợp lệ và ghi quá hạn mức.
+- `tiktok-web`: nối tiếp `Range`, kiểm tra `Content-Range`, hủy, trần byte và
+  allow-list host, chạy với `wiremock`.
+- `tiktok-app`: cache hit không cần socket, stream → cache → dùng lại chỉ một
+  request, `403`, container hỏng, hủy và trần kích thước.
+- `tiktok-ui`: nhãn nguồn phát, panel cache và các test tương tác shell sẵn có,
+  chạy qua các frame `egui` headless.
 
-`cargo test` prints the live counts. The implementation reports and research
-package stay on the development machine and are not part of this repository.
+`cargo test` in ra số lượng thực tế. Báo cáo triển khai và gói nghiên cứu nằm
+trên máy phát triển và không thuộc repository này.
 
-## Notes
+## Ghi chú
 
-- Phase 5 here is streaming media, not the roadmap's comments/search/profile
-  phase. That work shipped in Phase 2; the reordering is documented in the
-  local `implementation/PHASE5_REPORT.md`.
-- Media lives under the platform cache directory (`%LOCALAPPDATA%\tiktok-rs\cache\media`
-  on Windows, `$XDG_CACHE_HOME/tiktok-rs/media` on Linux,
-  `~/Library/Caches/tiktok-rs/media` on macOS).
-- The audio path uses a real-time null sink when no device exists, so headless
-  benches measure the same clock the windowed app uses.
+- Giai đoạn 5 ở đây là streaming media, không phải giai đoạn bình luận/tìm
+  kiếm/hồ sơ trong roadmap: phần lớn bề mặt đó đã có từ giai đoạn 2. Việc đổi
+  thứ tự được ghi trong `implementation/PHASE5_REPORT.md` cục bộ.
+- Media nằm trong thư mục cache của nền tảng (`%LOCALAPPDATA%\tiktok-rs\cache\media`
+  trên Windows, `$XDG_CACHE_HOME/tiktok-rs/media` trên Linux,
+  `~/Library/Caches/tiktok-rs/media` trên macOS).
+- Đường âm thanh dùng null sink thời gian thực khi không có thiết bị, nên bench
+  headless đo đúng đồng hồ mà ứng dụng có cửa sổ dùng.
 
-## Contributing
+## Đóng góp
 
-Issues and pull requests are welcome. Before opening one, run the gates from
-[Testing](#testing) and keep the boundary rules intact. Changes that add
-signing, CAPTCHA handling, a WebView or credential storage are out of scope by
-design.
+Issue và pull request đều được hoan nghênh. Trước khi mở, hãy chạy các cổng kiểm
+tra ở [Kiểm thử](#kiểm-thử) và giữ nguyên các quy tắc ranh giới. Thay đổi thêm
+ký request, xử lý CAPTCHA, WebView hay lưu thông tin đăng nhập nằm ngoài phạm vi
+theo thiết kế.
 
-## License
+## Giấy phép
 
-`UNLICENSED`, all rights reserved. No license is granted for redistribution or
-derivative works until the legal review recorded in the research package
-concludes. Do not redistribute fixtures, captures or research material.
+`UNLICENSED`, bảo lưu mọi quyền. Không có giấy phép nào được cấp cho việc phân
+phối lại hay tác phẩm phái sinh cho đến khi phần đánh giá pháp lý trong gói
+nghiên cứu kết thúc. Không phân phối lại fixture, bản ghi hay tài liệu nghiên cứu.
 
-Bundled third-party components keep their own licenses: egui and eframe
-(MIT/Apache-2.0), OpenH264 (BSD-2-Clause, Cisco), Inter (OFL-1.1), Lucide
-(ISC) and SQLite (public domain). `cargo deny` checks the dependency graph.
+Các thành phần bên thứ ba đi kèm giữ giấy phép riêng: egui và eframe
+(MIT/Apache-2.0), OpenH264 (BSD-2-Clause, Cisco), Inter (OFL-1.1), Lucide (ISC)
+và SQLite (public domain). `cargo deny` kiểm tra đồ thị phụ thuộc.
 
-## Acknowledgements
+## Ghi nhận
 
-- [ytm-rs](https://github.com/grapedjuice/ytm-rs) for showing what a native
-  Rust desktop music client can feel like; this README's layout follows it.
-- [egui](https://github.com/emilk/egui) and [eframe](https://github.com/emilk/egui/tree/master/crates/eframe).
-- [openh264-rs](https://github.com/ralfbiedert/openh264-rs) and Cisco's OpenH264.
-- SQLite, rusqlite and the Rust cryptography and HTTP ecosystem.
+- [ytm-rs](https://github.com/grapedjuice/ytm-rs) vì đã cho thấy một client nhạc
+  desktop Rust native có thể mượt thế nào; bố cục README này theo mẫu đó.
+- [egui](https://github.com/emilk/egui) và [eframe](https://github.com/emilk/egui/tree/master/crates/eframe).
+- [openh264-rs](https://github.com/ralfbiedert/openh264-rs) và OpenH264 của Cisco.
+- SQLite, rusqlite cùng hệ sinh thái HTTP và mật mã của Rust.
