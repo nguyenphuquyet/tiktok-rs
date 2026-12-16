@@ -1,3 +1,19 @@
-/target
+# Build output
+/target/
+**/target/
 **/*.rs.bk
 *.log
+
+# Local tooling
+**/node_modules/
+
+# Local-only records: the research package and the phase implementation
+# reports stay on the development machine and are never published.
+/research/
+/implementation/
+
+# Research captures that must not be redistributed: anonymous session material
+# (Set-Cookie headers with ttwid / msToken / tt_csrf_token) and observation
+# snapshots. See tests/fixtures/MANIFEST.md and research/LEGAL_AND_COMPLIANCE.md.
+tests/fixtures/web/foryou_headers.json
+tests/fixtures/web/observations.json

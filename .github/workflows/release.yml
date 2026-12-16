@@ -1,0 +1,130 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example v0.1.0"
+        required: true
+        type: string
+      draft:
+        description: "Create the GitHub Release as a draft"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: tiktok-rs.exe
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binary: tiktok-rs
+          - name: macos-aarch64
+            os: macos-14
+            target: aarch64-apple-darwin
+            binary: tiktok-rs
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux window/audio libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxrandr-dev \
+            pkg-config
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Restore cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked --features window --target ${{ matrix.target }} -p tiktok-rs
+
+      - name: Package binary, LICENSE and README
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          staging="dist/tiktok-rs-${NAME}"
+          mkdir -p "$staging"
+          cp "target/${TARGET}/release/${BINARY}" "$staging/"
+          cp LICENSE "$staging/LICENSE"
+          cp README.md "$staging/README.md"
+          # Fixtures, captures and research material are never redistributed.
+          (cd dist && tar -czf "tiktok-rs-${NAME}.tar.gz" "tiktok-rs-${NAME}")
+          ls -l "dist/tiktok-rs-${NAME}.tar.gz"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tiktok-rs-${{ matrix.name }}
+          path: dist/tiktok-rs-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate the release tag
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          case "$TAG" in
+            v*) ;;
+            *) echo "::error::release tag must start with 'v', got '$TAG'"; exit 1 ;;
+          esac
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: tiktok-rs ${{ inputs.tag || github.ref_name }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: artifacts/*.tar.gz
