@@ -80,6 +80,7 @@ impl Language {
             Route::Item(_) => self.pick("Video", "Video"),
             Route::Search(_) => self.pick("Tìm kiếm", "Search"),
             Route::Gallery => self.pick("Thư viện token", "Gallery"),
+            Route::Saved => self.pick("Đã lưu / Lịch sử", "Saved / History"),
             Route::Settings => self.pick("Cài đặt", "Settings"),
             Route::NotFound => self.pick("Không tìm thấy", "Not found"),
         }

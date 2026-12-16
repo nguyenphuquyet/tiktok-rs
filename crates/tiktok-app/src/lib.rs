@@ -29,8 +29,8 @@ use tiktok_web::{
 };
 
 pub use tiktok_store::{
-    AssetRecord, CachedMedia, MediaCache, MediaCacheUsage, MediaEntryRecord, MediaWrite, Store,
-    StoreError,
+    AssetRecord, CachedMedia, LibraryItemRecord, MediaCache, MediaCacheUsage, MediaEntryRecord,
+    MediaWrite, Store, StoreError,
 };
 pub use tiktok_web::Url;
 
@@ -892,6 +892,122 @@ impl OEmbedService {
     }
 }
 
+/// Local-only saved/liked library and watch history. The data lives in the
+/// SQLite `library_items` table and never syncs to a server: it works without a
+/// session and survives restarts on the same device.
+#[derive(Clone)]
+pub struct LibraryService {
+    store: Arc<Mutex<Store>>,
+}
+
+impl LibraryService {
+    pub fn new(store: Store) -> Self {
+        Self {
+            store: Arc::new(Mutex::new(store)),
+        }
+    }
+
+    fn with_store<T>(
+        &self,
+        action: impl FnOnce(&mut Store) -> Result<T, StoreError>,
+    ) -> Result<T, AppError> {
+        let mut store = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        action(&mut store).map_err(|error| AppError::Io(error.to_string()))
+    }
+
+    /// Refresh the metadata snapshot and count one watch-history view.
+    pub fn record_view(&self, item: &LibraryItemRecord, now: u64) -> Result<(), AppError> {
+        self.with_store(|store| {
+            store.upsert_library_snapshot(item)?;
+            store.increment_library_view(&item.id, now)?;
+            Ok(())
+        })
+    }
+
+    /// Refresh the metadata snapshot and mark the media bytes locally cached.
+    pub fn mark_cached(&self, item: &LibraryItemRecord, now: u64) -> Result<(), AppError> {
+        self.with_store(|store| {
+            store.upsert_library_snapshot(item)?;
+            store.mark_library_cached(&item.id, now)?;
+            Ok(())
+        })
+    }
+
+    /// Set the local like flag, refreshing the snapshot first when needed.
+    pub fn set_liked(
+        &self,
+        item: &LibraryItemRecord,
+        liked: bool,
+        now: u64,
+    ) -> Result<(), AppError> {
+        self.with_store(|store| {
+            store.upsert_library_snapshot(item)?;
+            store.set_library_liked(&item.id, liked, now)?;
+            Ok(())
+        })
+    }
+
+    /// Set the local bookmark flag, refreshing the snapshot first when needed.
+    pub fn set_bookmarked(
+        &self,
+        item: &LibraryItemRecord,
+        bookmarked: bool,
+        now: u64,
+    ) -> Result<(), AppError> {
+        self.with_store(|store| {
+            store.upsert_library_snapshot(item)?;
+            store.set_library_bookmarked(&item.id, bookmarked, now)?;
+            Ok(())
+        })
+    }
+
+    /// Set a flag on an already stored row; returns false when absent.
+    pub fn set_liked_by_id(&self, id: &str, liked: bool, now: u64) -> Result<bool, AppError> {
+        self.with_store(|store| store.set_library_liked(id, liked, now))
+    }
+
+    /// Set a bookmark on an already stored row; returns false when absent.
+    pub fn set_bookmarked_by_id(
+        &self,
+        id: &str,
+        bookmarked: bool,
+        now: u64,
+    ) -> Result<bool, AppError> {
+        self.with_store(|store| store.set_library_bookmarked(id, bookmarked, now))
+    }
+
+    pub fn saved(&self) -> Result<Vec<LibraryItemRecord>, AppError> {
+        self.with_store(|store| store.saved_library_items())
+    }
+
+    pub fn liked(&self) -> Result<Vec<LibraryItemRecord>, AppError> {
+        self.with_store(|store| store.liked_library_items())
+    }
+
+    pub fn history(&self) -> Result<Vec<LibraryItemRecord>, AppError> {
+        self.with_store(|store| store.history_library_items())
+    }
+
+    pub fn all(&self) -> Result<Vec<LibraryItemRecord>, AppError> {
+        self.with_store(|store| store.all_library_items())
+    }
+
+    pub fn search(&self, query: &str) -> Result<Vec<LibraryItemRecord>, AppError> {
+        self.with_store(|store| store.search_library(query))
+    }
+
+    pub fn clear_history(&self) -> Result<u64, AppError> {
+        self.with_store(|store| store.clear_library_history())
+    }
+
+    pub fn count(&self) -> Result<u64, AppError> {
+        self.with_store(|store| store.count_library_items())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1440,5 +1556,86 @@ mod tests {
         assert_eq!(service.cache_usage().expect("usage").entries, 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn library_record(id: &str, caption: &str) -> LibraryItemRecord {
+        LibraryItemRecord {
+            id: id.to_owned(),
+            author_handle: "alice".to_owned(),
+            author_name: "Alice".to_owned(),
+            caption: caption.to_owned(),
+            hashtags: vec!["Pet".to_owned()],
+            music: Some("original sound".to_owned()),
+            likes: 10,
+            comments: 2,
+            shares: 1,
+            plays: 30,
+            duration_s: 6,
+            width: 576,
+            height: 1024,
+            published: Some("12/08/2026".to_owned()),
+            liked: false,
+            bookmarked: false,
+            saved_at: None,
+            last_viewed_at: None,
+            cached_at: None,
+            view_count: 0,
+        }
+    }
+
+    #[test]
+    fn library_service_records_local_history_flags_and_search() {
+        let store = open_memory_store().expect("store");
+        let library = LibraryService::new(store);
+        assert_eq!(library.count().expect("count"), 0);
+        assert!(!library.set_liked_by_id("missing", true, 1).expect("none"));
+
+        let cat = library_record("1", "Mèo con dễ thương");
+        let dog = library_record("2", "Chú chó ngoài vườn");
+        library.record_view(&cat, 100).expect("view cat");
+        library.record_view(&dog, 110).expect("view dog");
+        library.record_view(&cat, 120).expect("view cat again");
+        library.set_liked(&cat, true, 130).expect("like cat");
+        library.set_bookmarked(&dog, true, 140).expect("save dog");
+        library.mark_cached(&dog, 150).expect("cache dog");
+
+        let history = library.history().expect("history");
+        assert_eq!(
+            history
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "2"]
+        );
+        let stored_cat = history.iter().find(|item| item.id == "1").expect("cat");
+        assert_eq!(stored_cat.view_count, 2);
+        assert_eq!(stored_cat.last_viewed_at, Some(120));
+        assert!(stored_cat.liked);
+
+        let saved = library.saved().expect("saved");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, "2");
+        assert!(saved[0].bookmarked);
+        assert_eq!(saved[0].cached_at, Some(150));
+
+        let liked = library.liked().expect("liked");
+        assert_eq!(liked.len(), 1);
+        assert_eq!(liked[0].id, "1");
+        assert_eq!(liked[0].saved_at, Some(130));
+
+        let found = library.search("meo").expect("search");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "1");
+        assert_eq!(library.search("khong co").expect("search").len(), 0);
+
+        assert_eq!(library.clear_history().expect("clear"), 2);
+        assert!(library.history().expect("history").is_empty());
+        assert_eq!(library.saved().expect("saved").len(), 1);
+        assert_eq!(library.liked().expect("liked").len(), 1);
+        assert_eq!(library.count().expect("count"), 2);
+
+        library.set_liked(&cat, false, 200).expect("unlike cat");
+        assert!(library.liked().expect("liked").is_empty());
+        assert_eq!(library.count().expect("count"), 1);
     }
 }

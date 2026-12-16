@@ -7,7 +7,7 @@
 
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, RichText, Role, Sense, Stroke,
-    StrokeKind, Ui, Vec2, WidgetInfo,
+    StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
 };
 
 use crate::CapabilityState;
@@ -406,6 +406,40 @@ pub fn toolbar_button(ui: &mut Ui, theme: &Theme, label: impl Into<String>) -> R
     response
 }
 
+/// A full-width clickable row used by the saved library and local search
+/// lists. The row registers its click first so an action button placed inside
+/// the closure keeps pointer priority; keyboard focus still reaches the row as
+/// one button with an accessible title.
+pub fn list_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    title: &str,
+    add_contents: impl FnOnce(&mut Ui),
+) -> Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 66.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if response.hovered() {
+            color::mix(theme.colours.bg_elevated, theme.colours.text_primary, 0.07)
+        } else {
+            color::mix(theme.colours.bg_elevated, theme.colours.bg_base, 0.25)
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(theme.radii.md), bg);
+        let content = rect.shrink2(Vec2::new(14.0, 8.0));
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(content)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        child.set_clip_rect(content);
+        add_contents(&mut child);
+    }
+    focus_ring(ui, theme, &response);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, title));
+    response
+}
+
 /// A compact pill label. Callers can attach an explanation to the response.
 pub fn pill(
     ui: &mut Ui,
@@ -763,7 +797,7 @@ pub fn action_button(
         painter.circle_filled(chip.center(), ACTION_CHIP * 0.5, fill);
         let icon_colour = if !enabled {
             Color32::from_white_alpha(200)
-        } else if icon == Icon::Heart && active {
+        } else if (icon == Icon::Heart || icon == Icon::Bookmark) && active {
             theme.player.accent
         } else {
             Color32::WHITE

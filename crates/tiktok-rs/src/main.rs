@@ -1,5 +1,6 @@
-//! Phase 5 binary: the desktop shell, the anonymous read data plane, streaming
-//! media through a bounded disk cache, and the native H.264/AAC-LC pipeline.
+//! Phase 6 binary: the desktop shell, a local-only SQLite saved/liked/watch
+//! library, keyboard shortcuts, the anonymous read data plane, streaming media
+//! through a bounded disk cache, and the native H.264/AAC-LC pipeline.
 //!
 //! The default run tries the public anonymous reads (For You, cover
 //! thumbnails, comments, the `@tiktok` profile header, suggestions and
@@ -24,7 +25,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "window")]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "window")]
 use std::sync::Arc;
 #[cfg(feature = "window")]
@@ -37,6 +38,8 @@ use tiktok_app::{
     LiveFeedService, MediaService, OEmbedService, ProfileService, SuggestService, ThumbnailService,
     Url, decode_cover, open_memory_store,
 };
+#[cfg(any(feature = "window", test))]
+use tiktok_app::{LibraryItemRecord, LibraryService};
 #[cfg(feature = "window")]
 use tiktok_app::{MediaCache, MediaPayload, MediaSource};
 use tiktok_core::{AuthCapabilityMap, Capability, CapabilityMap, DefaultCapabilityMap};
@@ -52,6 +55,8 @@ use tiktok_ui::{
     CommentThread, CommentView, FeedCard, Language, NavMode, ProfileView, Route, Shell,
     SuggestionView, ThemeMode, state_for,
 };
+#[cfg(any(feature = "window", test))]
+use tiktok_ui::{LibraryIntent, LibraryItemView};
 
 #[cfg(feature = "window")]
 use tiktok_platform::{AppPaths, InstanceLock, PlatformError};
@@ -59,7 +64,7 @@ use tiktok_platform::{AppPaths, InstanceLock, PlatformError};
 use tiktok_ui::{CacheStatusUi, PlaybackAudioUi, PlaybackSourceUi, PlaybackUiSnapshot};
 
 const HELP: &str = "\
-tiktok-rs — Phase 5 desktop shell (streaming media cache + anonymous public reads)
+tiktok-rs — Phase 6 desktop shell (local library, shortcuts, streaming media cache + anonymous public reads)
 
 USAGE:
     tiktok-rs [--offline] [--fixture <path>] [--media <path> | --no-media]
@@ -690,6 +695,125 @@ fn format_date(seconds: u64) -> String {
     format!("{day:02}/{month:02}/{year}")
 }
 
+/// Project one UI feed card into the local SQLite library snapshot record. The
+/// record starts with neutral user flags; the store preserves the persisted
+/// flags on conflict and only refreshes the metadata snapshot.
+#[cfg(any(feature = "window", test))]
+fn library_record_from_card(card: &FeedCard) -> LibraryItemRecord {
+    LibraryItemRecord {
+        id: card.id.clone(),
+        author_handle: card.author_handle.clone(),
+        author_name: card.author_name.clone(),
+        caption: card.caption.clone(),
+        hashtags: card.hashtags.clone(),
+        music: card.music.clone(),
+        likes: card.likes,
+        comments: card.comments,
+        shares: card.shares,
+        plays: card.plays,
+        duration_s: card.duration_s,
+        width: card.width,
+        height: card.height,
+        published: card.published.clone(),
+        liked: false,
+        bookmarked: false,
+        saved_at: None,
+        last_viewed_at: None,
+        cached_at: None,
+        view_count: 0,
+    }
+}
+
+/// Project one persisted local library row back into the UI view model.
+#[cfg(any(feature = "window", test))]
+fn library_view_from_record(record: LibraryItemRecord) -> LibraryItemView {
+    LibraryItemView {
+        card: FeedCard {
+            id: record.id,
+            author_handle: record.author_handle,
+            author_name: record.author_name,
+            caption: record.caption,
+            hashtags: record.hashtags,
+            music: record.music,
+            likes: record.likes,
+            comments: record.comments,
+            shares: record.shares,
+            plays: record.plays,
+            duration_s: record.duration_s,
+            width: record.width,
+            height: record.height,
+            published: record.published,
+        },
+        liked: record.liked,
+        bookmarked: record.bookmarked,
+        saved_at: record.saved_at,
+        last_viewed_at: record.last_viewed_at,
+        cached_at: record.cached_at,
+        view_count: record.view_count,
+    }
+}
+
+/// Apply one local library intent to SQLite. Nothing is sent to a server.
+#[cfg(any(feature = "window", test))]
+fn apply_library_intent(
+    library: &LibraryService,
+    intent: LibraryIntent,
+    now: u64,
+) -> Result<(), AppError> {
+    match intent {
+        LibraryIntent::Viewed(card) => library.record_view(&library_record_from_card(&card), now),
+        LibraryIntent::SetLiked { card, liked } => {
+            library.set_liked(&library_record_from_card(&card), liked, now)
+        }
+        LibraryIntent::SetBookmarked { card, bookmarked } => {
+            library.set_bookmarked(&library_record_from_card(&card), bookmarked, now)
+        }
+        LibraryIntent::ClearHistory => library.clear_history().map(|_| ()),
+    }
+}
+
+/// Push the persisted saved/liked/history lists (and the local search results
+/// for `query`, when on the search route) into the shell.
+#[cfg(feature = "window")]
+fn refresh_library_shell(shell: &mut Shell, library: &LibraryService, query: Option<&str>) {
+    let (saved, liked, history) = match (library.saved(), library.liked(), library.history()) {
+        (Ok(saved), Ok(liked), Ok(history)) => (saved, liked, history),
+        (saved, liked, history) => {
+            for error in [
+                saved.as_ref().err(),
+                liked.as_ref().err(),
+                history.as_ref().err(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                eprintln!(
+                    "warning: local library read failed: {}",
+                    error_category(error)
+                );
+            }
+            return;
+        }
+    };
+    shell.set_library(
+        saved.into_iter().map(library_view_from_record).collect(),
+        liked.into_iter().map(library_view_from_record).collect(),
+        history.into_iter().map(library_view_from_record).collect(),
+    );
+    if let Some(query) = query {
+        match library.search(query) {
+            Ok(records) => shell.set_local_search_results(
+                query.to_owned(),
+                records.into_iter().map(library_view_from_record).collect(),
+            ),
+            Err(error) => eprintln!(
+                "warning: local library search failed: {}",
+                error_category(&error)
+            ),
+        }
+    }
+}
+
 #[cfg(feature = "window")]
 fn apply_options(
     shell: &mut Shell,
@@ -707,6 +831,9 @@ fn apply_options(
         shell.pager.jump_to(item);
     }
     if let Some(route) = &options.route {
+        if let Route::Search(query) = route {
+            shell.search_query = query.clone();
+        }
         shell.navigate(route.clone());
     }
     shell.environment.fixture = Some(path.display().to_string());
@@ -1675,7 +1802,9 @@ fn app_icon() -> Option<egui::IconData> {
     let rgba = match info.color_type {
         png::ColorType::Rgba => pixels.to_vec(),
         png::ColorType::Rgb => pixels
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
             .collect(),
         _ => return None,
@@ -1689,6 +1818,7 @@ fn app_icon() -> Option<egui::IconData> {
 
 #[cfg(feature = "window")]
 fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode, CliError> {
+    let is_screenshot = screenshot.is_some();
     let local_media = local_media_candidate(options)?;
     let path = fixture_path(options);
     let loaded = load_data(options)?;
@@ -1777,6 +1907,35 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
         shell.playing = false;
     }
 
+    // The local library lives in the app-data SQLite database. Screenshots use
+    // an in-memory store so capturing docs never mutates real saved items or
+    // watch history; a persistent-store failure falls back to memory too.
+    let library = if is_screenshot {
+        open_memory_store().ok().map(LibraryService::new)
+    } else {
+        match AppPaths::for_app("tiktok-rs") {
+            Ok(paths) => {
+                if let Err(error) = paths.ensure_dirs() {
+                    eprintln!("warning: cannot create app-data directories: {error}");
+                }
+                match tiktok_app::open_store(paths.database()) {
+                    Ok(store) => Some(LibraryService::new(store)),
+                    Err(error) => {
+                        eprintln!(
+                            "warning: local library store unavailable: {}",
+                            error_category(&error)
+                        );
+                        open_memory_store().ok().map(LibraryService::new)
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("warning: local library paths unavailable: {error}");
+                open_memory_store().ok().map(LibraryService::new)
+            }
+        }
+    };
+
     let screenshot_job = screenshot.map(|path| ScreenshotJob {
         path,
         warmup: options.frames.max(2),
@@ -1791,13 +1950,17 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     });
     let failed = screenshot_job.as_ref().map(|job| Arc::clone(&job.failed));
 
-    let app = WindowApp {
+    let mut app = WindowApp {
         shell,
         screenshot: screenshot_job,
         media: MediaRuntime::new(local_media, media_setup, options.seek_s, options.audio),
+        library,
+        last_search_query: None,
+        marked_cached: HashSet::new(),
     };
+    app.refresh_library();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("tiktok-rs — Phase 5")
+        .with_title("tiktok-rs — Phase 6")
         .with_inner_size([options.size.0 as f32, options.size.1 as f32])
         .with_min_inner_size([960.0, 640.0])
         .with_decorations(false);
@@ -2022,6 +2185,9 @@ struct MediaRuntime {
     seek_applied: bool,
     jobs: MediaJobs,
     cache_checked: Option<Instant>,
+    /// Active item ids whose bytes are now in the local disk cache. Consumed
+    /// by `WindowApp`, which marks the local library row cached.
+    pending_cached: Vec<String>,
 }
 
 #[cfg(feature = "window")]
@@ -2053,7 +2219,12 @@ impl MediaRuntime {
             seek_applied: false,
             jobs: MediaJobs::new(),
             cache_checked: None,
+            pending_cached: Vec::new(),
         }
+    }
+
+    fn take_cached_item(&mut self) -> Option<String> {
+        self.pending_cached.pop()
     }
 
     fn expects_video(&self) -> bool {
@@ -2164,6 +2335,7 @@ impl MediaRuntime {
         {
             println!("media=cache-hit bytes={}", payload.len());
             self.open_bytes(shell, payload.bytes, Self::source_ui(payload.source));
+            self.pending_cached.push(item_id.to_owned());
             return;
         }
         if self.allow_streaming
@@ -2253,8 +2425,13 @@ impl MediaRuntime {
                                 payload.len(),
                                 payload.source.tag()
                             );
+                            let cached = payload.source == MediaSource::Cached
+                                || payload.cache_path.is_some();
                             let source = Self::source_ui(payload.source);
                             self.open_bytes(shell, payload.bytes, source);
+                            if cached {
+                                self.pending_cached.push(item_id.clone());
+                            }
                             self.cache_checked = None;
                         }
                     } else if self
@@ -2292,6 +2469,7 @@ impl MediaRuntime {
                                 .get(&item_id)
                                 .and_then(|url| self.service.cached(&item_id, url, unix_now()));
                             if let Some(payload) = cached {
+                                self.pending_cached.push(item_id.clone());
                                 self.open_bytes(shell, payload.bytes, PlaybackSourceUi::Cached);
                             } else if !self.open_local(shell) {
                                 self.source = None;
@@ -2470,13 +2648,139 @@ struct WindowApp {
     shell: Shell,
     screenshot: Option<ScreenshotJob>,
     media: MediaRuntime,
+    /// Persistent SQLite-backed local library (in-memory for screenshots so a
+    /// capture never mutates the user's saved items or watch history).
+    library: Option<LibraryService>,
+    /// The route query whose local search results are currently installed.
+    last_search_query: Option<String>,
+    /// Items already marked cached in this session's library row.
+    marked_cached: HashSet<String>,
+}
+
+#[cfg(feature = "window")]
+impl WindowApp {
+    fn refresh_library(&mut self) {
+        let query = match &self.shell.route {
+            Route::Search(query) => Some(query.clone()),
+            _ => None,
+        };
+        if let Some(library) = &self.library {
+            refresh_library_shell(&mut self.shell, library, query.as_deref());
+        }
+        self.last_search_query = query;
+    }
+
+    /// Re-run the local-only library search when the active search route query
+    /// changes. Other routes keep no search query installed.
+    fn sync_local_search(&mut self) {
+        let Route::Search(query) = &self.shell.route else {
+            self.last_search_query = None;
+            return;
+        };
+        if self.last_search_query.as_deref() == Some(query.as_str()) {
+            return;
+        }
+        let query = query.clone();
+        let results = match &self.library {
+            Some(library) => match library.search(&query) {
+                Ok(records) => records.into_iter().map(library_view_from_record).collect(),
+                Err(error) => {
+                    eprintln!(
+                        "warning: local library search failed: {}",
+                        error_category(&error)
+                    );
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        self.shell.set_local_search_results(query.clone(), results);
+        self.last_search_query = Some(query);
+    }
+
+    fn apply_library_intents(&mut self) {
+        let intents = self.shell.take_library_intents();
+        if intents.is_empty() {
+            return;
+        }
+        let now = unix_now();
+        let mut changed = false;
+        let mut failed = false;
+        if let Some(library) = &self.library {
+            for intent in intents {
+                match apply_library_intent(library, intent, now) {
+                    Ok(()) => changed = true,
+                    Err(error) => {
+                        failed = true;
+                        eprintln!(
+                            "warning: local library write failed: {}",
+                            error_category(&error)
+                        );
+                    }
+                }
+            }
+        }
+        if changed {
+            self.refresh_library();
+        }
+        if failed {
+            let language = self.shell.language;
+            self.shell.status_message = Some(match language {
+                Language::Vi => "Không ghi được thư viện cục bộ".to_owned(),
+                Language::En => "Could not write the local library".to_owned(),
+            });
+        }
+    }
+
+    fn apply_cached_media(&mut self) {
+        let mut fresh = Vec::new();
+        while let Some(id) = self.media.take_cached_item() {
+            if self.marked_cached.insert(id.clone()) {
+                fresh.push(id);
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        let records: Vec<LibraryItemRecord> = fresh
+            .iter()
+            .filter_map(|id| self.shell.feed.iter().find(|card| &card.id == id))
+            .map(library_record_from_card)
+            .collect();
+        let mut changed = false;
+        let mut failed = Vec::new();
+        if let Some(library) = &self.library {
+            let now = unix_now();
+            for record in &records {
+                match library.mark_cached(record, now) {
+                    Ok(()) => changed = true,
+                    Err(error) => {
+                        failed.push(record.id.clone());
+                        eprintln!(
+                            "warning: local library cache marker failed: {}",
+                            error_category(&error)
+                        );
+                    }
+                }
+            }
+        }
+        for id in failed {
+            self.marked_cached.remove(&id);
+        }
+        if changed {
+            self.refresh_library();
+        }
+    }
 }
 
 #[cfg(feature = "window")]
 impl eframe::App for WindowApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.media.update(&mut self.shell);
+        self.sync_local_search();
         self.shell.ui(ui);
+        self.apply_library_intents();
+        self.apply_cached_media();
 
         if let Some(job) = &mut self.screenshot {
             job.frames += 1;
@@ -3340,6 +3644,122 @@ mod tests {
         assert_eq!(
             error_category(&AppError::Transport { status: 503 }),
             "http:503"
+        );
+    }
+
+    #[test]
+    fn library_card_mapping_round_trips_metadata_and_local_flags() {
+        let loaded = load_offline_data(&Options {
+            fixture: Some(default_fixture()),
+            ..Default::default()
+        });
+        let card = loaded.cards[0].clone();
+        let record = library_record_from_card(&card);
+        assert_eq!(record.id, card.id);
+        assert_eq!(record.caption, card.caption);
+        assert_eq!(record.author_handle, card.author_handle);
+        assert_eq!(record.width, card.width);
+        assert_eq!(record.height, card.height);
+        assert!(!record.liked && !record.bookmarked);
+        assert_eq!(record.view_count, 0);
+
+        let mut stored = record;
+        stored.liked = true;
+        stored.bookmarked = true;
+        stored.saved_at = Some(1_700_000_000);
+        stored.last_viewed_at = Some(1_700_000_100);
+        stored.cached_at = Some(1_700_000_200);
+        stored.view_count = 3;
+        let view = library_view_from_record(stored);
+        assert_eq!(view.card.id, card.id);
+        assert_eq!(view.card.caption, card.caption);
+        assert_eq!(view.card.author_handle, card.author_handle);
+        assert_eq!(view.card.published, card.published);
+        assert!(view.liked && view.bookmarked);
+        assert_eq!(view.saved_at, Some(1_700_000_000));
+        assert_eq!(view.last_viewed_at, Some(1_700_000_100));
+        assert_eq!(view.cached_at, Some(1_700_000_200));
+        assert_eq!(view.view_count, 3);
+    }
+
+    #[test]
+    fn library_intents_persist_to_sqlite_and_feed_local_search() {
+        let store = open_memory_store().expect("store");
+        let library = LibraryService::new(store);
+        let loaded = load_offline_data(&Options {
+            fixture: Some(default_fixture()),
+            ..Default::default()
+        });
+        let first = loaded.cards[0].clone();
+        let second = loaded.cards[1].clone();
+
+        apply_library_intent(&library, LibraryIntent::Viewed(first.clone()), 100).expect("view");
+        apply_library_intent(
+            &library,
+            LibraryIntent::SetLiked {
+                card: first.clone(),
+                liked: true,
+            },
+            110,
+        )
+        .expect("like");
+        apply_library_intent(
+            &library,
+            LibraryIntent::SetBookmarked {
+                card: second.clone(),
+                bookmarked: true,
+            },
+            120,
+        )
+        .expect("bookmark");
+        library
+            .mark_cached(&library_record_from_card(&first), 130)
+            .expect("cached");
+
+        let history = library.history().expect("history");
+        assert_eq!(history[0].id, first.id);
+        assert_eq!(history[0].view_count, 1);
+        assert!(history[0].liked);
+        assert_eq!(history[0].cached_at, Some(130));
+        let saved = library.saved().expect("saved");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, second.id);
+        assert!(saved[0].bookmarked);
+        assert_eq!(saved[0].saved_at, Some(120));
+        let liked = library.liked().expect("liked");
+        assert_eq!(liked.len(), 1);
+        assert_eq!(liked[0].id, first.id);
+        assert_eq!(liked[0].saved_at, Some(110));
+
+        let token = first
+            .caption
+            .chars()
+            .find(|ch| ch.is_alphanumeric())
+            .map(|ch| ch.to_string())
+            .unwrap_or_default();
+        assert!(!token.is_empty());
+        let found = library.search(&token).expect("search");
+        assert!(found.iter().any(|record| record.id == first.id));
+
+        apply_library_intent(&library, LibraryIntent::ClearHistory, 200).expect("clear");
+        assert!(library.history().expect("history").is_empty());
+        assert_eq!(library.saved().expect("saved").len(), 1);
+        assert_eq!(library.liked().expect("liked").len(), 1);
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn app_icon_decodes_the_embedded_256_png() {
+        let icon = app_icon().expect("icon asset decodes");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert!(
+            icon.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] != 0)
         );
     }
 }

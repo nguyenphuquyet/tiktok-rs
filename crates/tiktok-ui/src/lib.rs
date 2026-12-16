@@ -26,8 +26,9 @@ pub mod widgets;
 
 pub use i18n::Language;
 pub use shell::{
-    CacheStatusUi, CommentThread, CommentView, Environment, FeedCard, NavMode, PlaybackAudioUi,
-    PlaybackSourceUi, PlaybackUiSnapshot, ProfileView, Shell, SuggestionView, VideoFrameData,
+    CacheStatusUi, CommentThread, CommentView, Environment, FeedCard, LibraryIntent,
+    LibraryItemView, NavMode, PlaybackAudioUi, PlaybackSourceUi, PlaybackUiSnapshot, ProfileView,
+    Shell, SuggestionView, VideoFrameData,
 };
 pub use theme::{Theme, install_fonts};
 pub use tokens::ThemeMode;
@@ -45,6 +46,7 @@ pub enum Route {
     Item(String),
     Search(String),
     Gallery,
+    Saved,
     Settings,
     NotFound,
 }
@@ -62,6 +64,7 @@ impl Route {
             (Some("explore"), None, None) => Route::Explore,
             (Some("following"), None, None) => Route::Following,
             (Some("gallery"), None, None) => Route::Gallery,
+            (Some("saved"), None, None) => Route::Saved,
             (Some("settings"), None, None) => Route::Settings,
             (Some("search"), Some(query), None) => Route::Search(query.to_owned()),
             (Some("item"), Some(id), None) => Route::Item(id.to_owned()),
@@ -77,6 +80,7 @@ impl Route {
             Route::Explore => "/explore".to_owned(),
             Route::Following => "/following".to_owned(),
             Route::Gallery => "/gallery".to_owned(),
+            Route::Saved => "/saved".to_owned(),
             Route::Settings => "/settings".to_owned(),
             Route::Search(query) => format!("/search/{query}"),
             Route::Item(id) => format!("/item/{id}"),
@@ -94,6 +98,7 @@ impl Route {
             Route::Item(_) => "Video",
             Route::Search(_) => "Search",
             Route::Gallery => "Gallery",
+            Route::Saved => "Saved",
             Route::Settings => "Settings",
             Route::NotFound => "Not found",
         }
@@ -193,6 +198,7 @@ mod tests {
             Route::Explore,
             Route::Following,
             Route::Gallery,
+            Route::Saved,
             Route::Settings,
             Route::Search("cat videos".to_owned()),
             Route::Item("7697248772358769938".to_owned()),

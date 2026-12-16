@@ -64,6 +64,54 @@ impl FeedCard {
     }
 }
 
+/// One item in the local saved/liked/history library, already mapped from the
+/// SQLite snapshot by the binary. The shell owns no storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryItemView {
+    pub card: FeedCard,
+    pub liked: bool,
+    pub bookmarked: bool,
+    pub saved_at: Option<u64>,
+    pub last_viewed_at: Option<u64>,
+    pub cached_at: Option<u64>,
+    pub view_count: u64,
+}
+
+/// A local library mutation raised by the shell. The binary drains these after
+/// painting and persists them to SQLite; nothing syncs to a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryIntent {
+    /// The active feed item was shown; count a local history view.
+    Viewed(FeedCard),
+    /// Set or clear the local like flag on an item.
+    SetLiked { card: FeedCard, liked: bool },
+    /// Set or clear the local bookmark flag on an item.
+    SetBookmarked { card: FeedCard, bookmarked: bool },
+    /// Clear local watch history while keeping saved/liked/cached entries.
+    ClearHistory,
+}
+
+/// The keyboard presses read once per frame by [`Shell::handle_shortcuts`].
+#[derive(Debug, Clone, Copy, Default)]
+struct ShortcutPresses {
+    help: bool,
+    alt_left: bool,
+    alt_right: bool,
+    gallery: bool,
+    search_focus: bool,
+    escape: bool,
+    space: bool,
+    left: bool,
+    right: bool,
+    next: bool,
+    previous: bool,
+    mute: bool,
+    like: bool,
+    comments: bool,
+    hide: bool,
+    fullscreen: bool,
+}
+
 /// One read-only public comment, already mapped by the binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommentView {
@@ -447,8 +495,26 @@ pub struct Shell {
     pub muted: bool,
     /// Whether the viewport is in fullscreen.
     pub fullscreen: bool,
-    /// Items whose heart is in the liked state (per card id).
+    /// Items whose heart is in the liked state (per card id). Local-only.
     liked: HashSet<String>,
+    /// Items whose bookmark is in the saved state (per card id). Local-only.
+    bookmarked: HashSet<String>,
+    /// Locally bookmarked items, most recently saved first.
+    library_saved: Vec<LibraryItemView>,
+    /// Locally liked items, most recently saved first.
+    library_liked: Vec<LibraryItemView>,
+    /// Local watch history, most recently viewed first.
+    library_history: Vec<LibraryItemView>,
+    /// Local library search results for `local_search_query`.
+    local_search_results: Vec<LibraryItemView>,
+    /// The query `local_search_results` was computed for.
+    local_search_query: String,
+    /// Whether the keyboard-shortcut help overlay is open.
+    shortcuts_open: bool,
+    /// Last feed item emitted as locally viewed, to avoid duplicate intents.
+    last_viewed_item: Option<String>,
+    /// Pending local library mutations for the binary to persist.
+    pending_library: Vec<LibraryIntent>,
     /// Cards whose caption is expanded past the two-line clamp.
     expanded_captions: HashSet<String>,
     /// Decoded cover posters supplied by the binary, keyed by feed item id.
@@ -556,6 +622,116 @@ fn mask_stage_corners(painter: &egui::Painter, rect: Rect, radius: f32, colour: 
     }
 }
 
+/// Format a Unix timestamp (seconds) as a UTC `dd/mm/yyyy` date, without a
+/// calendar crate. Uses Howard Hinnant's civil-from-days algorithm.
+fn format_epoch_date(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{day:02}/{month:02}/{year:04}")
+}
+
+fn library_meta(language: Language, item: &LibraryItemView, date_ts: Option<u64>) -> String {
+    let mut parts = vec![format!("@{}", item.card.author_handle)];
+    let mut flags = Vec::new();
+    if item.liked {
+        flags.push(language.pick("đã thích", "liked"));
+    }
+    if item.bookmarked {
+        flags.push(language.pick("đã lưu", "saved"));
+    }
+    if item.cached_at.is_some() {
+        flags.push(language.pick("đã cache", "cached"));
+    }
+    if !flags.is_empty() {
+        parts.push(flags.join(", "));
+    }
+    parts.push(match language {
+        Language::Vi => format!("{} lượt xem", widgets::format_count(item.view_count)),
+        Language::En => format!("{} views", widgets::format_count(item.view_count)),
+    });
+    if let Some(ts) = date_ts {
+        parts.push(format_epoch_date(ts));
+    }
+    parts.join(" · ")
+}
+
+/// Draw one library/search row. Returns `(row_clicked, action_clicked)`.
+fn library_row_widget(
+    ui: &mut Ui,
+    theme: &Theme,
+    language: Language,
+    item: &LibraryItemView,
+    action_label: Option<&str>,
+    date_ts: Option<u64>,
+) -> (bool, bool) {
+    let title = format!("{} @{}", item.card.caption, item.card.author_handle);
+    let caption = item.card.short_caption(72);
+    let meta = library_meta(language, item, date_ts);
+    let mut action_clicked = false;
+    let response = widgets::list_row(ui, theme, &title, |ui| {
+        let area = ui.available_rect_before_wrap();
+        let reserve = if action_label.is_some() { 110.0 } else { 0.0 };
+        let info_rect = Rect::from_min_max(
+            area.min,
+            egui::pos2(
+                (area.right() - reserve).max(area.left() + 80.0),
+                area.bottom(),
+            ),
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(info_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(info_rect);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&caption)
+                            .font(crate::theme::medium(theme.type_.body))
+                            .color(theme.colours.text_primary),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&meta)
+                            .font(crate::theme::font(theme.type_.count))
+                            .color(theme.colours.text_secondary),
+                    )
+                    .truncate(),
+                );
+            },
+        );
+        if let Some(label) = action_label {
+            let button_rect =
+                Rect::from_min_max(egui::pos2(info_rect.right(), area.top()), area.max);
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(button_rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+                |ui| {
+                    if widgets::toolbar_button(ui, theme, label).clicked() {
+                        action_clicked = true;
+                    }
+                },
+            );
+        }
+    });
+    (response.clicked(), action_clicked)
+}
+
 impl Shell {
     pub fn new(feed: Vec<FeedCard>) -> Self {
         Self::with_map(feed, Box::new(DefaultCapabilityMap))
@@ -597,6 +773,15 @@ impl Shell {
             muted: false,
             fullscreen: false,
             liked: HashSet::new(),
+            bookmarked: HashSet::new(),
+            library_saved: Vec::new(),
+            library_liked: Vec::new(),
+            library_history: Vec::new(),
+            local_search_results: Vec::new(),
+            local_search_query: String::new(),
+            shortcuts_open: false,
+            last_viewed_item: None,
+            pending_library: Vec::new(),
             expanded_captions: HashSet::new(),
             posters: HashMap::new(),
             art: HashMap::new(),
@@ -632,7 +817,7 @@ impl Shell {
         self.scrub = None;
         self.play_position_s = 0.0;
         self.play_index = 0;
-        self.liked.clear();
+        self.last_viewed_item = None;
         self.expanded_captions.clear();
         self.pager = Pager::new(feed.len().saturating_sub(1));
         self.pager.set_reduced_motion(self.theme.reduced_motion);
@@ -666,6 +851,9 @@ impl Shell {
         self.route = route;
         self.comments_open = false;
         self.status_message = None;
+        if self.route != Route::ForYou {
+            self.last_viewed_item = None;
+        }
     }
 
     pub fn back(&mut self) -> bool {
@@ -675,6 +863,9 @@ impl Shell {
         self.cursor -= 1;
         self.route = self.history[self.cursor].clone();
         self.comments_open = false;
+        if self.route != Route::ForYou {
+            self.last_viewed_item = None;
+        }
         true
     }
 
@@ -685,6 +876,9 @@ impl Shell {
         self.cursor += 1;
         self.route = self.history[self.cursor].clone();
         self.comments_open = false;
+        if self.route != Route::ForYou {
+            self.last_viewed_item = None;
+        }
         true
     }
 
@@ -735,6 +929,71 @@ impl Shell {
 
     pub fn set_search_query(&mut self, query: impl Into<String>) {
         self.search_query = query.into();
+    }
+
+    /// Install the local library lists and synchronize the heart/bookmark
+    /// states from the persisted rows. The lists come from SQLite via the
+    /// binary; the shell only renders them.
+    pub fn set_library(
+        &mut self,
+        saved: Vec<LibraryItemView>,
+        liked_items: Vec<LibraryItemView>,
+        history: Vec<LibraryItemView>,
+    ) {
+        let mut liked = HashSet::new();
+        let mut bookmarked = HashSet::new();
+        for item in saved.iter().chain(liked_items.iter()).chain(history.iter()) {
+            if item.liked {
+                liked.insert(item.card.id.clone());
+            }
+            if item.bookmarked {
+                bookmarked.insert(item.card.id.clone());
+            }
+        }
+        // Rows in the dedicated lists keep their own flags authoritative.
+        for item in &saved {
+            if item.bookmarked {
+                bookmarked.insert(item.card.id.clone());
+            }
+        }
+        for item in &liked_items {
+            if item.liked {
+                liked.insert(item.card.id.clone());
+            }
+        }
+        self.liked = liked;
+        self.bookmarked = bookmarked;
+        self.library_saved = saved;
+        self.library_liked = liked_items;
+        self.library_history = history;
+    }
+
+    pub fn library_saved(&self) -> &[LibraryItemView] {
+        &self.library_saved
+    }
+
+    pub fn library_liked(&self) -> &[LibraryItemView] {
+        &self.library_liked
+    }
+
+    pub fn library_history(&self) -> &[LibraryItemView] {
+        &self.library_history
+    }
+
+    /// Install local search results for `query`. The binary computes them with
+    /// the store's normalized local search on every frame the query changes.
+    pub fn set_local_search_results(
+        &mut self,
+        query: impl Into<String>,
+        results: Vec<LibraryItemView>,
+    ) {
+        self.local_search_query = query.into();
+        self.local_search_results = results;
+    }
+
+    /// Drain local library mutations raised since the last call.
+    pub fn take_library_intents(&mut self) -> Vec<LibraryIntent> {
+        std::mem::take(&mut self.pending_library)
     }
 
     /// Give one feed item its real decoded cover pixels. The next frame
@@ -845,6 +1104,163 @@ impl Shell {
             self.play_position_s = seconds;
         }
         true
+    }
+
+    /// Flip play/pause and keep an installed engine snapshot aligned so the
+    /// next painted frame does not overwrite the intent before the binary
+    /// consumes it.
+    pub fn toggle_playing(&mut self) {
+        self.playing = !self.playing;
+        if let Some(snapshot) = self.playback_ui.as_mut() {
+            snapshot.playing = self.playing;
+        }
+    }
+
+    /// Seek relative to the active card's current position, clamped to its
+    /// duration. Updates the installed snapshot for immediate feedback and
+    /// queues a seek request for the binary.
+    pub fn seek_by(&mut self, delta_s: f64) -> bool {
+        if !delta_s.is_finite() {
+            return false;
+        }
+        let Some(card) = self.feed.get(self.pager.nearest_index()).cloned() else {
+            return false;
+        };
+        let card_duration = f64::from(card.duration_s.max(1));
+        if let Some(snapshot) = self
+            .playback_ui
+            .as_mut()
+            .filter(|snapshot| snapshot.item_id == card.id)
+        {
+            let duration = if snapshot.duration_s > 0.0 {
+                snapshot.duration_s
+            } else {
+                card_duration
+            };
+            let target = (snapshot.position_s + delta_s).clamp(0.0, duration);
+            snapshot.position_s = target;
+            self.pending_seek_s = Some(target);
+        } else {
+            let target = (self.play_position_s + delta_s).clamp(0.0, card_duration);
+            self.play_position_s = target;
+            self.pending_seek_s = Some(target);
+        }
+        true
+    }
+
+    fn active_card(&self) -> Option<&FeedCard> {
+        self.feed.get(self.pager.nearest_index())
+    }
+
+    fn toggle_like(&mut self) {
+        let Some(card) = self.active_card().cloned() else {
+            return;
+        };
+        let liked = !self.liked.contains(&card.id);
+        self.set_liked_on(card, liked);
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let Some(card) = self.active_card().cloned() else {
+            return;
+        };
+        let bookmarked = !self.bookmarked.contains(&card.id);
+        self.set_bookmarked_on(card, bookmarked);
+    }
+
+    fn set_liked_on(&mut self, card: FeedCard, liked: bool) {
+        if liked {
+            self.liked.insert(card.id.clone());
+        } else {
+            self.liked.remove(&card.id);
+        }
+        for item in self
+            .library_saved
+            .iter_mut()
+            .chain(self.library_liked.iter_mut())
+            .chain(self.library_history.iter_mut())
+        {
+            if item.card.id == card.id {
+                item.liked = liked;
+            }
+        }
+        if !liked {
+            self.library_liked.retain(|item| item.card.id != card.id);
+        }
+        self.status_message = Some(match self.language {
+            Language::Vi => {
+                if liked {
+                    "Đã thích (chỉ lưu trên thiết bị)".to_owned()
+                } else {
+                    "Đã bỏ thích (chỉ lưu trên thiết bị)".to_owned()
+                }
+            }
+            Language::En => {
+                if liked {
+                    "Liked (local only)".to_owned()
+                } else {
+                    "Like removed (local only)".to_owned()
+                }
+            }
+        });
+        self.pending_library
+            .push(LibraryIntent::SetLiked { card, liked });
+    }
+
+    fn set_bookmarked_on(&mut self, card: FeedCard, bookmarked: bool) {
+        if bookmarked {
+            self.bookmarked.insert(card.id.clone());
+        } else {
+            self.bookmarked.remove(&card.id);
+        }
+        for item in self
+            .library_saved
+            .iter_mut()
+            .chain(self.library_liked.iter_mut())
+            .chain(self.library_history.iter_mut())
+        {
+            if item.card.id == card.id {
+                item.bookmarked = bookmarked;
+            }
+        }
+        if !bookmarked {
+            self.library_saved.retain(|item| item.card.id != card.id);
+        }
+        self.status_message = Some(match self.language {
+            Language::Vi => {
+                if bookmarked {
+                    "Đã lưu (chỉ lưu trên thiết bị)".to_owned()
+                } else {
+                    "Đã bỏ lưu (chỉ lưu trên thiết bị)".to_owned()
+                }
+            }
+            Language::En => {
+                if bookmarked {
+                    "Saved (local only)".to_owned()
+                } else {
+                    "Save removed (local only)".to_owned()
+                }
+            }
+        });
+        self.pending_library
+            .push(LibraryIntent::SetBookmarked { card, bookmarked });
+    }
+
+    fn open_library_item(&mut self, card: &FeedCard) {
+        if self.feed.iter().any(|feed_card| feed_card.id == card.id) {
+            self.navigate(Route::Item(card.id.clone()));
+        } else {
+            self.status_message = Some(match self.language {
+                Language::Vi => format!(
+                    "Mục {} không có trong feed hiện tại; chỉ hiển thị thông tin đã lưu.",
+                    card.id
+                ),
+                Language::En => format!(
+                    "Item {} is not in the current feed; only the saved information is shown.",
+                    card.id
+                ),
+            });
+        }
     }
 
     fn ensure_video_frame(&mut self, context: &egui::Context, id: &str) -> bool {
@@ -1010,11 +1426,13 @@ impl Shell {
                     Route::Profile(handle) => self.profile_view(ui, &handle),
                     Route::Item(id) => self.item_view(ui, &id),
                     Route::Search(query) => self.search_view(ui, &query),
+                    Route::Saved => self.saved_view(ui),
                     Route::Settings => self.settings_view(ui),
                     Route::NotFound => self.not_found_view(ui),
                 }
             });
 
+        self.shortcuts_overlay(ui);
         self.last_glass = (self.budget.used(), self.budget.fallbacks());
     }
 
@@ -1022,43 +1440,93 @@ impl Shell {
         if ui.ctx().egui_wants_keyboard_input() {
             return;
         }
-        let (alt_left, alt_right, gallery_pressed, ctrl_k, escape, next, previous) =
-            ui.input(|i| {
-                (
-                    i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
-                    i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight),
-                    i.modifiers.is_none() && i.key_pressed(egui::Key::G),
-                    i.modifiers.command && i.key_pressed(egui::Key::K),
-                    i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::J) || i.key_pressed(egui::Key::ArrowDown),
-                    i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::ArrowUp),
-                )
-            });
+        let keys = ui.input(|i| {
+            let m = i.modifiers;
+            let plain = !m.ctrl && !m.alt && !m.command && !m.mac_cmd;
+            ShortcutPresses {
+                help: plain
+                    && (i.key_pressed(egui::Key::Questionmark)
+                        || (m.shift && i.key_pressed(egui::Key::Slash))),
+                alt_left: m.alt && i.key_pressed(egui::Key::ArrowLeft),
+                alt_right: m.alt && i.key_pressed(egui::Key::ArrowRight),
+                gallery: m.is_none() && i.key_pressed(egui::Key::G),
+                search_focus: m.command && i.key_pressed(egui::Key::K),
+                escape: i.key_pressed(egui::Key::Escape),
+                space: plain && i.key_pressed(egui::Key::Space),
+                left: plain && i.key_pressed(egui::Key::ArrowLeft),
+                right: plain && i.key_pressed(egui::Key::ArrowRight),
+                next: plain && (i.key_pressed(egui::Key::J) || i.key_pressed(egui::Key::ArrowDown)),
+                previous: plain
+                    && (i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::ArrowUp)),
+                mute: plain && i.key_pressed(egui::Key::M),
+                like: plain && i.key_pressed(egui::Key::L),
+                comments: plain && i.key_pressed(egui::Key::C),
+                hide: plain && i.key_pressed(egui::Key::H),
+                fullscreen: plain && i.key_pressed(egui::Key::F),
+            }
+        });
 
-        if alt_left {
+        if self.shortcuts_open {
+            if keys.help || keys.escape {
+                self.shortcuts_open = false;
+            }
+            return;
+        }
+        if keys.help {
+            self.shortcuts_open = true;
+            return;
+        }
+        if keys.alt_left {
             self.back();
         }
-        if alt_right {
+        if keys.alt_right {
             self.forward();
         }
-        if gallery_pressed {
+        if keys.gallery {
             self.navigate(Route::Gallery);
         }
-        if ctrl_k {
+        if keys.search_focus {
             let id = egui::Id::unique("shell-search");
             ui.ctx().memory_mut(|memory| memory.request_focus(id));
         }
-        if escape {
+        if keys.escape {
             self.comments_open = false;
             self.status_message = None;
         }
-        if self.route == Route::ForYou && !self.feed.is_empty() {
-            if next && self.pager.advance(1, now) {
-                self.snap_started_ms = Some(now);
-            }
-            if previous && self.pager.advance(-1, now) {
-                self.snap_started_ms = Some(now);
-            }
+        if self.route != Route::ForYou || self.feed.is_empty() {
+            return;
+        }
+        if keys.next && self.pager.advance(1, now) {
+            self.snap_started_ms = Some(now);
+        }
+        if keys.previous && self.pager.advance(-1, now) {
+            self.snap_started_ms = Some(now);
+        }
+        if keys.space {
+            self.toggle_playing();
+        }
+        if keys.left {
+            self.seek_by(-5.0);
+        }
+        if keys.right {
+            self.seek_by(5.0);
+        }
+        if keys.mute {
+            self.muted = !self.muted;
+        }
+        if keys.like {
+            self.toggle_like();
+        }
+        if keys.comments {
+            self.comments_open = !self.comments_open;
+        }
+        if keys.hide {
+            self.hide_captions = !self.hide_captions;
+        }
+        if keys.fullscreen {
+            self.fullscreen = !self.fullscreen;
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
         }
     }
 
@@ -1302,6 +1770,10 @@ impl Shell {
             .font(egui::TextStyle::Body)
             .frame(egui::Frame::NONE);
         let field = ui.put(field_rect, search);
+        widgets::focus_ring(ui, &theme, &field);
+        field.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::TextInput, true, l.pick("Tìm kiếm", "Search"))
+        });
         let mut submitted = field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
         let submit = ui.interact(
@@ -1650,6 +2122,12 @@ impl Shell {
                         Capability::Navigation,
                     ),
                     (
+                        widgets::Icon::Bookmark,
+                        l.pick("Đã lưu / Lịch sử", "Saved / History"),
+                        Route::Saved,
+                        Capability::Navigation,
+                    ),
+                    (
                         widgets::Icon::Person,
                         l.pick("Hồ sơ", "Profile"),
                         Route::Profile("tiktok".to_owned()),
@@ -1691,9 +2169,9 @@ impl Shell {
                     if expanded {
                         let version = match l {
                             Language::Vi => {
-                                format!("v{} · giai đoạn 4", self.environment.version)
+                                format!("v{} · giai đoạn 6", self.environment.version)
                             }
-                            Language::En => format!("v{} · phase 4", self.environment.version),
+                            Language::En => format!("v{} · phase 6", self.environment.version),
                         };
                         let session = l.pick("Phiên ẩn danh", "Anonymous session");
                         ui.add(
@@ -1799,9 +2277,9 @@ impl Shell {
                 ui.label(
                     RichText::new(match l {
                         Language::Vi => {
-                            format!("v{} · giai đoạn 4", self.environment.version)
+                            format!("v{} · giai đoạn 6", self.environment.version)
                         }
-                        Language::En => format!("v{} · phase 4", self.environment.version),
+                        Language::En => format!("v{} · phase 6", self.environment.version),
                     })
                     .size(12.0)
                     .color(theme.colours.text_secondary),
@@ -1954,6 +2432,11 @@ impl Shell {
         }
 
         let card = self.feed[index].clone();
+        if self.last_viewed_item.as_deref() != Some(card.id.as_str()) {
+            self.last_viewed_item = Some(card.id.clone());
+            self.pending_library
+                .push(LibraryIntent::Viewed(card.clone()));
+        }
         if self.play_index != index {
             self.play_index = index;
             self.play_position_s = 0.0;
@@ -2385,18 +2868,23 @@ impl Shell {
                         .to_owned(),
                     );
                 }
-                widgets::action_button(
+                let bookmarked = self.bookmarked.contains(&card.id);
+                let bookmark = widgets::action_button(
                     ui,
                     &theme,
                     widgets::Icon::Bookmark,
                     l.pick("Lưu", "Save"),
-                    false,
-                    false,
-                    l.pick(
-                        "Lưu cần phiên đã đăng nhập; bản này không đăng nhập.",
-                        "Saving requires an authenticated session; this build does not sign in.",
-                    ),
+                    true,
+                    bookmarked,
+                    "",
                 );
+                let bookmark = bookmark.on_hover_text(l.pick(
+                    "Lưu cục bộ trên thiết bị (không đồng bộ máy chủ)",
+                    "Save locally on this device (no server sync)",
+                ));
+                if bookmark.clicked() {
+                    self.toggle_bookmark();
+                }
                 let comments = self.state(Capability::Comments);
                 if widgets::action_button(
                     ui,
@@ -2412,27 +2900,22 @@ impl Shell {
                     self.comments_open = !self.comments_open;
                 }
                 let liked = self.liked.contains(&card.id);
-                let like = self.state(Capability::Like);
                 let like_count = widgets::format_count(card.likes.saturating_add(u64::from(liked)));
-                if widgets::action_button(
+                let like = widgets::action_button(
                     ui,
                     &theme,
                     widgets::Icon::Heart,
                     &like_count,
-                    like.is_enabled(),
+                    true,
                     liked,
-                    l.state_reason(like),
-                )
-                .clicked()
-                {
-                    if liked {
-                        self.liked.remove(&card.id);
-                        self.status_message =
-                            Some(l.pick("Đã bỏ thích", "Like removed").to_owned());
-                    } else {
-                        self.liked.insert(card.id.clone());
-                        self.status_message = Some(l.pick("Đã thích", "Liked").to_owned());
-                    }
+                    "",
+                );
+                let like = like.on_hover_text(l.pick(
+                    "Thích cục bộ trên thiết bị (không đồng bộ máy chủ)",
+                    "Like locally on this device (no server sync)",
+                ));
+                if like.clicked() {
+                    self.toggle_like();
                 }
                 // The avatar is one 48 px cell on the rail's axis, so its
                 // centre is the same x as every chip below it. The follow
@@ -2566,7 +3049,7 @@ impl Shell {
                 );
                 widgets::focus_ring(ui, &theme, &play);
                 if play.clicked() {
-                    self.playing = !self.playing;
+                    self.toggle_playing();
                 }
                 play.on_hover_text(if playing {
                     l.pick("Tạm dừng", "Pause")
@@ -3347,9 +3830,18 @@ impl Shell {
         ui.horizontal(|ui| {
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.search_query)
+                    .id(egui::Id::unique("search-view-query"))
                     .hint_text(l.pick("Tìm kiếm TikTok", "Search TikTok"))
                     .desired_width(320.0),
             );
+            widgets::focus_ring(ui, &theme, &response);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::TextInput,
+                    true,
+                    l.pick("Tìm kiếm TikTok", "Search TikTok"),
+                )
+            });
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 let query = self.search_query.trim().to_owned();
                 self.navigate(Route::Search(query));
@@ -3374,7 +3866,56 @@ impl Shell {
                 ),
             },
         );
-        ui.add_space(theme.space.s4);
+        ui.add_space(theme.space.s3);
+        widgets::section_title(
+            ui,
+            &theme,
+            l.pick("Trong thư viện cục bộ", "In your local library"),
+        );
+        widgets::hint(
+            ui,
+            &theme,
+            l.pick(
+                "Tìm ngay trên các mục đã lưu, đã thích, đã xem và đã cache trên thiết bị này.",
+                "Searches items saved, liked, viewed and cached on this device.",
+            ),
+        );
+        ui.add_space(theme.space.s2);
+        let local = if self.local_search_query == query {
+            self.local_search_results.clone()
+        } else {
+            Vec::new()
+        };
+        if local.is_empty() {
+            widgets::hint(
+                ui,
+                &theme,
+                l.pick(
+                    "Không có mục cục bộ nào khớp truy vấn này.",
+                    "No local library items match this query.",
+                ),
+            );
+        } else {
+            let mut open: Option<FeedCard> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("local-search-scroll")
+                .max_height(240.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for item in &local {
+                        let date = item.last_viewed_at.or(item.saved_at).or(item.cached_at);
+                        let (clicked, _) = library_row_widget(ui, &theme, l, item, None, date);
+                        if clicked {
+                            open = Some(item.card.clone());
+                        }
+                    }
+                });
+            if let Some(card) = open {
+                self.open_library_item(&card);
+            }
+        }
+        ui.add_space(theme.space.s3);
         widgets::capability_panel(
             ui,
             &theme,
@@ -3450,6 +3991,308 @@ impl Shell {
                 "Result pages need an attested request. The trending suggestions above are public data.",
             ),
         );
+    }
+
+    fn saved_view(&mut self, ui: &mut Ui) {
+        let theme = self.theme.clone();
+        let l = self.language;
+        egui::ScrollArea::vertical()
+            .id_salt("saved-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(theme.space.s4);
+                widgets::section_title(ui, &theme, l.route_title(&Route::Saved));
+                widgets::hint(
+                    ui,
+                    &theme,
+                    l.pick(
+                        "Thư viện cục bộ trên thiết bị này: đã lưu, đã thích và lịch sử xem. Không cần phiên, không đồng bộ máy chủ.",
+                        "Local library on this device: saved, liked and watch history. No session, no server sync.",
+                    ),
+                );
+                ui.add_space(theme.space.s4);
+
+                widgets::section_title(
+                    ui,
+                    &theme,
+                    &match l {
+                        Language::Vi => format!("Đã lưu ({})", self.library_saved.len()),
+                        Language::En => format!("Saved ({})", self.library_saved.len()),
+                    },
+                );
+                if self.library_saved.is_empty() {
+                    widgets::hint(
+                        ui,
+                        &theme,
+                        l.pick(
+                            "Chưa lưu video nào trên thiết bị này.",
+                            "No videos saved on this device yet.",
+                        ),
+                    );
+                } else {
+                    let items = self.library_saved.clone();
+                    let mut open: Option<FeedCard> = None;
+                    let mut unsave: Option<FeedCard> = None;
+                    for item in &items {
+                        let date = item.saved_at.or(item.cached_at);
+                        let (clicked, action) = library_row_widget(
+                            ui,
+                            &theme,
+                            l,
+                            item,
+                            Some(l.pick("Bỏ lưu", "Unsave")),
+                            date,
+                        );
+                        if action {
+                            unsave = Some(item.card.clone());
+                        } else if clicked {
+                            open = Some(item.card.clone());
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if let Some(card) = unsave {
+                        self.set_bookmarked_on(card, false);
+                    }
+                    if let Some(card) = open {
+                        self.open_library_item(&card);
+                    }
+                }
+                ui.add_space(theme.space.s4);
+
+                widgets::section_title(
+                    ui,
+                    &theme,
+                    &match l {
+                        Language::Vi => format!("Đã thích ({})", self.library_liked.len()),
+                        Language::En => format!("Liked ({})", self.library_liked.len()),
+                    },
+                );
+                if self.library_liked.is_empty() {
+                    widgets::hint(
+                        ui,
+                        &theme,
+                        l.pick(
+                            "Chưa thích video nào trên thiết bị này.",
+                            "No videos liked on this device yet.",
+                        ),
+                    );
+                } else {
+                    let items = self.library_liked.clone();
+                    let mut open: Option<FeedCard> = None;
+                    let mut unlike: Option<FeedCard> = None;
+                    for item in &items {
+                        let (clicked, action) = library_row_widget(
+                            ui,
+                            &theme,
+                            l,
+                            item,
+                            Some(l.pick("Bỏ thích", "Unlike")),
+                            item.saved_at,
+                        );
+                        if action {
+                            unlike = Some(item.card.clone());
+                        } else if clicked {
+                            open = Some(item.card.clone());
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if let Some(card) = unlike {
+                        self.set_liked_on(card, false);
+                    }
+                    if let Some(card) = open {
+                        self.open_library_item(&card);
+                    }
+                }
+                ui.add_space(theme.space.s4);
+
+                let mut clear_history = false;
+                ui.horizontal(|ui| {
+                    widgets::section_title(
+                        ui,
+                        &theme,
+                        &match l {
+                            Language::Vi => format!("Lịch sử xem ({})", self.library_history.len()),
+                            Language::En => format!("Watch history ({})", self.library_history.len()),
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::toolbar_button(
+                            ui,
+                            &theme,
+                            l.pick("Xóa lịch sử", "Clear history"),
+                        )
+                        .clicked()
+                        {
+                            clear_history = true;
+                        }
+                    });
+                });
+                if self.library_history.is_empty() {
+                    widgets::hint(
+                        ui,
+                        &theme,
+                        l.pick(
+                            "Chưa có lịch sử xem trên thiết bị này.",
+                            "No watch history on this device yet.",
+                        ),
+                    );
+                } else {
+                    let items = self.library_history.clone();
+                    let mut open: Option<FeedCard> = None;
+                    for item in &items {
+                        let date = item.last_viewed_at.or(item.saved_at);
+                        let (clicked, _) =
+                            library_row_widget(ui, &theme, l, item, None, date);
+                        if clicked {
+                            open = Some(item.card.clone());
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if let Some(card) = open {
+                        self.open_library_item(&card);
+                    }
+                }
+                if clear_history {
+                    self.clear_local_history();
+                }
+                ui.add_space(theme.space.s6);
+            });
+    }
+
+    fn clear_local_history(&mut self) {
+        self.library_history.clear();
+        self.status_message = Some(
+            self.language
+                .pick(
+                    "Đã xóa lịch sử xem trên thiết bị",
+                    "Watch history cleared on this device",
+                )
+                .to_owned(),
+        );
+        self.pending_library.push(LibraryIntent::ClearHistory);
+    }
+
+    fn shortcuts_overlay(&mut self, ui: &mut Ui) {
+        if !self.shortcuts_open {
+            return;
+        }
+        let theme = self.theme.clone();
+        let l = self.language;
+        let screen = ui.ctx().content_rect();
+        let panel = Rect::from_center_size(
+            screen.center(),
+            Vec2::new(
+                520.0_f32.min((screen.width() - 32.0).max(240.0)),
+                560.0_f32.min((screen.height() - 32.0).max(240.0)),
+            ),
+        );
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("shortcuts-overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ui.ctx(), |ui| {
+                let (backdrop, backdrop_response) =
+                    ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(backdrop, 0, Color32::from_black_alpha(150));
+                if backdrop_response.clicked()
+                    && backdrop_response
+                        .interact_pointer_pos()
+                        .is_some_and(|pos| !panel.contains(pos))
+                {
+                    close = true;
+                }
+                widgets::soft_shadow(ui.painter(), panel, theme.radii.lg);
+                glass::paint_solid(
+                    ui.painter(),
+                    panel,
+                    theme.radii.lg,
+                    color::mix(theme.colours.bg_elevated, theme.colours.bg_base, 0.15),
+                );
+                let inner = panel.shrink(20.0);
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.set_clip_rect(inner);
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.horizontal(|ui| {
+                            widgets::section_title(
+                                ui,
+                                &theme,
+                                l.pick("Phím tắt", "Keyboard shortcuts"),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::icon_button(
+                                    ui,
+                                    &theme,
+                                    widgets::Icon::Close,
+                                    l.pick("Đóng bảng phím tắt", "Close shortcuts"),
+                                )
+                                .clicked()
+                                {
+                                    close = true;
+                                }
+                            });
+                        });
+                        widgets::hint(
+                            ui,
+                            &theme,
+                            l.pick("Nhấn ? hoặc Esc để đóng", "Press ? or Esc to close"),
+                        );
+                        ui.add_space(2.0);
+                        let rows: [(&str, &str); 14] = [
+                            ("Space", l.pick("Phát / tạm dừng", "Play / pause")),
+                            (
+                                "↑ / ↓ hoặc J / K",
+                                l.pick("Mục trước / mục sau", "Previous / next item"),
+                            ),
+                            (
+                                "← / →",
+                                l.pick("Lùi / tiến 5 giây", "Seek back / forward 5 s"),
+                            ),
+                            ("M", l.pick("Tắt / bật tiếng", "Mute / unmute")),
+                            (
+                                "L",
+                                l.pick("Thích / bỏ thích (cục bộ)", "Like / unlike (local)"),
+                            ),
+                            ("C", l.pick("Mở / đóng bình luận", "Toggle comments")),
+                            ("H", l.pick("Ẩn / hiện chữ", "Hide / show text")),
+                            ("F", l.pick("Toàn màn hình", "Fullscreen")),
+                            (
+                                "?",
+                                l.pick("Mở / đóng bảng phím tắt", "Open / close this help"),
+                            ),
+                            (
+                                "Alt+← / Alt+→",
+                                l.pick("Quay lại / tiến tới", "Back / forward"),
+                            ),
+                            ("G", l.pick("Thư viện token", "Token gallery")),
+                            ("Ctrl+K", l.pick("Tập trung ô tìm kiếm", "Focus search")),
+                            (
+                                "Esc",
+                                l.pick("Đóng bình luận / trạng thái", "Close comments / status"),
+                            ),
+                            ("Tab", l.pick("Chuyển tiêu điểm", "Move focus")),
+                        ];
+                        for (key, description) in rows {
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(23.0);
+                                widgets::keycap(ui, &theme, key);
+                                ui.label(
+                                    RichText::new(description)
+                                        .font(crate::theme::font(theme.type_.body))
+                                        .color(theme.colours.text_primary),
+                                );
+                            });
+                        }
+                    },
+                );
+            });
+        if close {
+            self.shortcuts_open = false;
+        }
     }
 
     fn settings_view(&mut self, ui: &mut Ui) {
@@ -3824,7 +4667,22 @@ mod tests {
         Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))
     }
 
-    fn frame(context: &egui::Context, shell: &mut Shell, time: f64, events: Vec<Event>) {
+    fn event_modifiers(events: &[Event]) -> Modifiers {
+        events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn frame(context: &egui::Context, shell: &mut Shell, time: f64, mut events: Vec<Event>) {
+        if !events.is_empty() {
+            let modifiers = event_modifiers(&events);
+            events.insert(0, Event::ModifiersChanged(modifiers));
+        }
         let raw = RawInput {
             screen_rect: Some(screen()),
             time: Some(time),
@@ -4098,8 +4956,12 @@ mod tests {
         context: &egui::Context,
         shell: &mut Shell,
         time: f64,
-        events: Vec<Event>,
+        mut events: Vec<Event>,
     ) -> String {
+        if !events.is_empty() {
+            let modifiers = event_modifiers(&events);
+            events.insert(0, Event::ModifiersChanged(modifiers));
+        }
         let raw = RawInput {
             screen_rect: Some(screen()),
             time: Some(time),
@@ -4380,5 +5242,498 @@ mod tests {
         shell.set_suggestions_error("Gợi ý bị chặn bởi WAF");
         let text = frame_text(&context, &mut shell, 0.2);
         assert!(text.contains("Gợi ý bị chặn bởi WAF"), "{text}");
+    }
+
+    fn library_view(
+        card: FeedCard,
+        liked: bool,
+        bookmarked: bool,
+        saved_at: Option<u64>,
+        last_viewed_at: Option<u64>,
+        view_count: u64,
+    ) -> LibraryItemView {
+        LibraryItemView {
+            card,
+            liked,
+            bookmarked,
+            saved_at,
+            last_viewed_at,
+            cached_at: None,
+            view_count,
+        }
+    }
+
+    #[test]
+    fn format_epoch_date_uses_utc_calendar_dates() {
+        assert_eq!(format_epoch_date(0), "01/01/1970");
+        assert_eq!(format_epoch_date(1_700_000_000), "14/11/2023");
+        assert_eq!(format_epoch_date(1_792_155_392), "16/10/2026");
+    }
+
+    #[test]
+    fn player_shortcuts_drive_playback_seek_audio_and_local_flags() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        let id = "7697248772358769938";
+        shell.set_reduced_motion(true);
+        shell.set_playback_ui(Some(playback_snapshot(id, 4.0, 6.0, true)));
+        frame(&context, &mut shell, 0.0, Vec::new());
+        let _ = shell.take_library_intents();
+
+        frame(
+            &context,
+            &mut shell,
+            0.1,
+            vec![press(Key::Space, Modifiers::NONE)],
+        );
+        assert!(!shell.playing);
+        assert_eq!(
+            shell.playback_ui().map(|snapshot| snapshot.playing),
+            Some(false)
+        );
+
+        frame(
+            &context,
+            &mut shell,
+            0.2,
+            vec![press(Key::ArrowRight, Modifiers::NONE)],
+        );
+        assert_eq!(
+            shell.playback_ui().map(|snapshot| snapshot.position_s),
+            Some(6.0)
+        );
+        assert_eq!(shell.take_seek_request(), Some(6.0));
+
+        frame(
+            &context,
+            &mut shell,
+            0.3,
+            vec![press(Key::ArrowLeft, Modifiers::NONE)],
+        );
+        assert_eq!(
+            shell.playback_ui().map(|snapshot| snapshot.position_s),
+            Some(1.0)
+        );
+        assert_eq!(shell.take_seek_request(), Some(1.0));
+
+        frame(
+            &context,
+            &mut shell,
+            0.4,
+            vec![press(Key::M, Modifiers::NONE)],
+        );
+        assert!(shell.muted);
+
+        frame(
+            &context,
+            &mut shell,
+            0.5,
+            vec![press(Key::L, Modifiers::NONE)],
+        );
+        assert!(shell.liked.contains(id));
+        assert_eq!(
+            shell.take_library_intents(),
+            vec![LibraryIntent::SetLiked {
+                card: feed()[0].clone(),
+                liked: true,
+            }]
+        );
+
+        frame(
+            &context,
+            &mut shell,
+            0.6,
+            vec![press(Key::C, Modifiers::NONE)],
+        );
+        assert!(shell.comments_open);
+        frame(
+            &context,
+            &mut shell,
+            0.7,
+            vec![press(Key::H, Modifiers::NONE)],
+        );
+        assert!(shell.hide_captions);
+        frame(
+            &context,
+            &mut shell,
+            0.8,
+            vec![press(Key::F, Modifiers::NONE)],
+        );
+        assert!(shell.fullscreen);
+
+        // Modified letter keys do not trigger the plain player shortcuts.
+        frame(
+            &context,
+            &mut shell,
+            0.9,
+            vec![press(Key::M, Modifiers::CTRL)],
+        );
+        assert!(shell.muted);
+
+        frame(
+            &context,
+            &mut shell,
+            1.0,
+            vec![press(Key::ArrowDown, Modifiers::NONE)],
+        );
+        assert_eq!(shell.pager.target(), 1);
+        let intents = shell.take_library_intents();
+        assert!(
+            intents.iter().any(|intent| matches!(
+                intent,
+                LibraryIntent::Viewed(card) if card.id == "7693113599358864647"
+            )),
+            "{intents:?}"
+        );
+        frame(
+            &context,
+            &mut shell,
+            1.2,
+            vec![press(Key::ArrowUp, Modifiers::NONE)],
+        );
+        assert_eq!(shell.pager.target(), 0);
+
+        // Seeking without an engine snapshot moves the fixture clock too.
+        let mut fixture = Shell::new(feed());
+        assert!(fixture.seek_to(2.0));
+        assert_eq!(fixture.take_seek_request(), Some(2.0));
+        assert!(fixture.seek_by(5.0));
+        assert_eq!(fixture.play_position_s, 6.0);
+        assert_eq!(fixture.take_seek_request(), Some(6.0));
+        assert!(!fixture.seek_by(f64::NAN));
+    }
+
+    #[test]
+    fn shortcuts_are_suppressed_while_typing_in_search() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        frame(&context, &mut shell, 0.0, Vec::new());
+        let _ = shell.take_library_intents();
+        let search_id = egui::Id::unique("shell-search");
+        context.memory_mut(|memory| memory.request_focus(search_id));
+        frame(&context, &mut shell, 0.1, Vec::new());
+        assert_eq!(context.memory(|memory| memory.focused()), Some(search_id));
+
+        let playing = shell.playing;
+        frame(
+            &context,
+            &mut shell,
+            0.2,
+            vec![
+                press(Key::Space, Modifiers::NONE),
+                press(Key::M, Modifiers::NONE),
+                press(Key::L, Modifiers::NONE),
+                press(Key::Questionmark, Modifiers::NONE),
+            ],
+        );
+        assert_eq!(shell.playing, playing);
+        assert!(!shell.muted);
+        assert!(shell.liked.is_empty());
+        assert!(!shell.shortcuts_open);
+    }
+
+    #[test]
+    fn question_mark_opens_localized_help_and_blocks_other_shortcuts() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_reduced_motion(true);
+        frame(&context, &mut shell, 0.0, Vec::new());
+        let _ = shell.take_library_intents();
+
+        frame(
+            &context,
+            &mut shell,
+            0.1,
+            vec![press(Key::Questionmark, Modifiers::NONE)],
+        );
+        assert!(shell.shortcuts_open);
+        let text = frame_text(&context, &mut shell, 0.2);
+        assert!(text.contains("Phím tắt"), "{text}");
+        assert!(text.contains("Phát / tạm dừng"), "{text}");
+
+        let playing = shell.playing;
+        frame(
+            &context,
+            &mut shell,
+            0.3,
+            vec![
+                press(Key::Space, Modifiers::NONE),
+                press(Key::M, Modifiers::NONE),
+                press(Key::J, Modifiers::NONE),
+            ],
+        );
+        assert_eq!(shell.playing, playing);
+        assert!(!shell.muted);
+        assert_eq!(shell.pager.target(), 0);
+        assert!(shell.shortcuts_open);
+
+        frame(
+            &context,
+            &mut shell,
+            0.4,
+            vec![press(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(!shell.shortcuts_open);
+
+        frame(
+            &context,
+            &mut shell,
+            0.5,
+            vec![press(Key::Slash, Modifiers::SHIFT)],
+        );
+        assert!(shell.shortcuts_open);
+        shell.set_language(Language::En);
+        let text = frame_text(&context, &mut shell, 0.6);
+        assert!(text.contains("Keyboard shortcuts"), "{text}");
+        assert!(text.contains("Play / pause"), "{text}");
+        frame(
+            &context,
+            &mut shell,
+            0.7,
+            vec![press(Key::Questionmark, Modifiers::NONE)],
+        );
+        assert!(!shell.shortcuts_open);
+    }
+
+    #[test]
+    fn escape_closes_overlay_then_comments_and_status() {
+        let mut shell = Shell::new(feed());
+        shell.comments_open = true;
+        shell.status_message = Some("status text".to_owned());
+        shell.shortcuts_open = true;
+        let context = egui::Context::default();
+        frame(
+            &context,
+            &mut shell,
+            0.0,
+            vec![press(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(!shell.shortcuts_open);
+        assert!(shell.comments_open);
+        assert_eq!(shell.status_message.as_deref(), Some("status text"));
+        frame(
+            &context,
+            &mut shell,
+            0.1,
+            vec![press(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(!shell.comments_open);
+        assert!(shell.status_message.is_none());
+    }
+
+    #[test]
+    fn player_shortcuts_only_fire_on_the_feed_and_help_is_global() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_reduced_motion(true);
+        frame(&context, &mut shell, 0.0, Vec::new());
+        let _ = shell.take_library_intents();
+        shell.navigate(Route::Settings);
+        frame(
+            &context,
+            &mut shell,
+            0.1,
+            vec![
+                press(Key::Space, Modifiers::NONE),
+                press(Key::M, Modifiers::NONE),
+                press(Key::L, Modifiers::NONE),
+                press(Key::C, Modifiers::NONE),
+                press(Key::H, Modifiers::NONE),
+                press(Key::J, Modifiers::NONE),
+            ],
+        );
+        assert_eq!(shell.route, Route::Settings);
+        assert!(shell.playing);
+        assert!(!shell.muted);
+        assert!(shell.liked.is_empty());
+        assert!(!shell.comments_open);
+        assert!(!shell.hide_captions);
+        assert_eq!(shell.pager.target(), 0);
+
+        frame(
+            &context,
+            &mut shell,
+            0.2,
+            vec![press(Key::Questionmark, Modifiers::NONE)],
+        );
+        assert!(shell.shortcuts_open);
+    }
+
+    #[test]
+    fn saved_and_history_views_render_local_library_and_emit_intents() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        let cards = feed();
+        let saved_card = cards[0].clone();
+        let liked_card = cards[1].clone();
+        let saved = library_view(
+            saved_card.clone(),
+            false,
+            true,
+            Some(1_700_000_000),
+            None,
+            2,
+        );
+        let liked = library_view(
+            liked_card.clone(),
+            true,
+            false,
+            Some(1_700_000_100),
+            Some(1_700_000_200),
+            3,
+        );
+        let history = library_view(
+            saved_card.clone(),
+            true,
+            true,
+            Some(1_700_000_000),
+            Some(1_700_000_300),
+            4,
+        );
+        shell.set_library(vec![saved], vec![liked], vec![history]);
+        assert!(shell.liked.contains(&liked_card.id));
+        assert!(shell.bookmarked.contains(&saved_card.id));
+        assert!(shell.liked.contains(&saved_card.id));
+
+        shell.navigate(Route::Saved);
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("Đã lưu / Lịch sử"), "{text}");
+        assert!(text.contains("Đã lưu (1)"), "{text}");
+        assert!(text.contains("Đã thích (1)"), "{text}");
+        assert!(text.contains("Lịch sử xem (1)"), "{text}");
+        assert!(text.contains("@alice"), "{text}");
+        assert!(text.contains("@bob"), "{text}");
+        assert!(text.contains("lượt xem"), "{text}");
+        assert!(text.contains("14/11/2023"), "{text}");
+        assert!(text.contains("Bỏ lưu"), "{text}");
+        assert!(text.contains("Bỏ thích"), "{text}");
+        assert!(text.contains("Xóa lịch sử"), "{text}");
+
+        shell.set_bookmarked_on(saved_card.clone(), false);
+        assert!(shell.library_saved.is_empty());
+        assert!(!shell.bookmarked.contains(&saved_card.id));
+        assert_eq!(
+            shell.take_library_intents(),
+            vec![LibraryIntent::SetBookmarked {
+                card: saved_card.clone(),
+                bookmarked: false,
+            }]
+        );
+
+        shell.clear_local_history();
+        assert!(shell.library_history.is_empty());
+        assert_eq!(
+            shell.take_library_intents(),
+            vec![LibraryIntent::ClearHistory]
+        );
+        assert!(
+            shell
+                .status_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Đã xóa lịch sử")
+        );
+
+        shell.set_liked_on(liked_card.clone(), false);
+        assert!(shell.library_liked.is_empty());
+        assert!(!shell.liked.contains(&liked_card.id));
+        assert_eq!(
+            shell.take_library_intents(),
+            vec![LibraryIntent::SetLiked {
+                card: liked_card,
+                liked: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn local_search_results_render_alongside_trending_suggestions() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        shell.set_suggestions(vec![SuggestionView {
+            word: "trending fixture word".to_owned(),
+            group_id: None,
+        }]);
+        let item = library_view(
+            shell.feed[0].clone(),
+            false,
+            true,
+            Some(1_700_000_000),
+            None,
+            1,
+        );
+        shell.set_local_search_results("meo", vec![item]);
+        shell.navigate(Route::Search("meo".to_owned()));
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("In your local library"), "{text}");
+        assert!(text.contains("a fixture caption"), "{text}");
+        assert!(text.contains("saved"), "{text}");
+        assert!(text.contains("14/11/2023"), "{text}");
+        assert!(text.contains("trending fixture word"), "{text}");
+
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        let item = library_view(
+            shell.feed[0].clone(),
+            false,
+            true,
+            Some(1_700_000_000),
+            None,
+            1,
+        );
+        shell.set_local_search_results("meo", vec![item]);
+        shell.navigate(Route::Search("dog".to_owned()));
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(
+            text.contains("No local library items match this query."),
+            "{text}"
+        );
+        assert!(!text.contains("a fixture caption"), "{text}");
+    }
+
+    #[test]
+    fn viewed_intent_is_emitted_once_per_active_item_and_set_feed_keeps_flags() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_reduced_motion(true);
+        frame(&context, &mut shell, 0.0, Vec::new());
+        assert_eq!(
+            shell.take_library_intents(),
+            vec![LibraryIntent::Viewed(feed()[0].clone())]
+        );
+        frame(&context, &mut shell, 0.1, Vec::new());
+        assert!(shell.take_library_intents().is_empty());
+
+        frame(
+            &context,
+            &mut shell,
+            0.2,
+            vec![press(Key::J, Modifiers::NONE)],
+        );
+        assert_eq!(
+            shell.take_library_intents(),
+            vec![LibraryIntent::Viewed(feed()[1].clone())]
+        );
+
+        shell.liked.insert(feed()[0].id.clone());
+        shell.bookmarked.insert(feed()[1].id.clone());
+        shell.set_feed(feed());
+        assert!(shell.liked.contains(&feed()[0].id));
+        assert!(shell.bookmarked.contains(&feed()[1].id));
+
+        shell.navigate(Route::Item(feed()[1].id.clone()));
+        assert_eq!(shell.route, Route::Item(feed()[1].id.clone()));
+        shell.navigate(Route::ForYou);
+        frame(&context, &mut shell, 0.3, Vec::new());
+        let intents = shell.take_library_intents();
+        assert!(
+            intents.iter().any(|intent| matches!(
+                intent,
+                LibraryIntent::Viewed(card) if card.id == "7697248772358769938"
+            )),
+            "{intents:?}"
+        );
     }
 }

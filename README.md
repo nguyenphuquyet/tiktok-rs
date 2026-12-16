@@ -8,7 +8,7 @@
     <a href="https://github.com/nguyenphuquyet/tiktok-rs/releases/latest"><img src="https://img.shields.io/github/v/release/nguyenphuquyet/tiktok-rs?style=flat-square&color=fe2c55" alt="Bản phát hành mới nhất"></a>
     <a href="https://github.com/nguyenphuquyet/tiktok-rs/releases"><img src="https://img.shields.io/github/downloads/nguyenphuquyet/tiktok-rs/total?style=flat-square&color=fe2c55" alt="Lượt tải"></a>
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-333?style=flat-square" alt="Nền tảng">
-    <img src="https://img.shields.io/badge/phase-5-fe2c55?style=flat-square" alt="Giai đoạn 5">
+    <img src="https://img.shields.io/badge/phase-6-fe2c55?style=flat-square" alt="Giai đoạn 6">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-UNLICENSED-333?style=flat-square" alt="Giấy phép: UNLICENSED"></a>
   </p>
 
@@ -78,6 +78,12 @@ Sự đánh đổi này là có chủ đích: tiktok-rs chỉ đọc những gì
 - **Phát lại offline:** `--offline` không mở socket, nhưng clip đã đệm từ phiên trước vẫn phát được.
 - **Quản lý cache:** Settings › Dữ liệu và nền tảng hiển thị số mục, số byte và hạn mức, kèm nút xóa cache.
 
+**Thư viện cục bộ và phím tắt**
+- **Đã lưu, đã thích và lịch sử xem:** lưu trong SQLite trên thiết bị (`library_items`), chỉ cục bộ, không cần phiên và không đồng bộ máy chủ. Sidebar **Đã lưu / Lịch sử** có ba mục, nút bỏ lưu/bỏ thích và nút xóa lịch sử xem.
+- **Tìm kiếm cục bộ:** trang Tìm kiếm lọc ngay các mục đã lưu, đã thích, đã xem và đã cache trên thiết bị (bỏ dấu tiếng Việt, không phân biệt hoa thường) song song với gợi ý thịnh hành công khai.
+- **Phím tắt:** `Space` phát/tạm dừng, `↑`/`↓` hoặc `J`/`K` mục trước/sau, `←`/`→` lùi/tiến 5 giây, `M` tắt/bật tiếng, `L` thích/bỏ thích cục bộ, `C` bình luận, `H` ẩn/hiện chữ, `F` toàn màn hình, `?` mở bảng trợ giúp phím tắt, `Esc` đóng lớp phủ/bình luận/trạng thái. `Alt+←/→` lùi/tiến lịch sử route, `G` mở thư viện token, `Ctrl+K` tập trung ô tìm kiếm, `Tab` chuyển tiêu điểm với vòng focus rõ ràng. Phím tắt không kích hoạt khi đang gõ trong ô tìm kiếm.
+- **Biểu tượng cửa sổ:** `assets/icon/icon-256.png` được nhúng và đặt qua `ViewportBuilder::with_icon`, nên thanh tiêu đề và taskbar Windows hiển thị đúng biểu tượng.
+
 **Desktop và phạm vi**
 - **Giao diện và ngôn ngữ:** sáng và tối, panel kính với phương án đặc khi tắt, giảm chuyển động, và giao diện tiếng Việt/tiếng Anh.
 - **Bench headless:** `--media-bench`, `--memory-bench`, `--bench` và `--live-probe` chạy không cần màn hình hay GPU, nên các số trong báo cáo tái lập được.
@@ -139,6 +145,8 @@ cargo run -p tiktok-rs --features window -- --cache-budget-mib 256
 `--live-probe` chỉ báo trạng thái, nguồn gốc, số byte và độ trễ cho mỗi bề mặt.
 Nó không bao giờ in URL, host hay query.
 
+Thư viện cục bộ (đã lưu, đã thích, lịch sử xem) nằm trong cơ sở dữ liệu SQLite của ứng dụng và không bao giờ được gửi lên máy chủ. Ở cửa sổ, nhấn `?` để xem toàn bộ phím tắt; `--screenshot` dùng thư viện trong bộ nhớ nên không làm thay đổi dữ liệu thật trên máy.
+
 ## Tự build từ mã nguồn
 
 Bạn cần Rust 1.89 trở lên (edition 2024) và một toolchain C cho mã nguồn OpenH264 đi kèm.
@@ -188,10 +196,10 @@ Workspace được chia sao cho mỗi ranh giới là một phụ thuộc lúc b
 | `tiktok-core` | Mô hình capability, barrier và lỗi chính sách. Không I/O. |
 | `tiktok-parser` | Phân tích HTML/island thuần. Không mạng, không đồng hồ. |
 | `tiktok-web` | Transport, phân loại WAF, allow-list host, GET media. |
-| `tiktok-store` | Lưu trữ SQLite: asset, danh tính, chỉ mục cache media có giới hạn. |
+| `tiktok-store` | Lưu trữ SQLite: asset, danh tính, thư viện cục bộ, chỉ mục cache media có giới hạn. |
 | `tiktok-media` | Demux ISO-BMFF, giải mã OpenH264, chuyển màu VUI, engine phát lại. |
-| `tiktok-ui` | Shell egui native: sân khấu, feed, ngăn kéo, điều khiển. |
-| `tiktok-app` | Dịch vụ: client ẩn danh, feed, ảnh bìa, bình luận, hồ sơ, media + cache. |
+| `tiktok-ui` | Shell egui native: sân khấu, feed, ngăn kéo, điều khiển, phím tắt và thư viện cục bộ. |
+| `tiktok-app` | Dịch vụ: client ẩn danh, feed, ảnh bìa, bình luận, hồ sơ, media + cache, thư viện cục bộ. |
 | `tiktok-platform` | Lớp OS: đường dẫn ứng dụng, khóa instance. |
 | `tiktok-telemetry` | Tracing và lược bỏ thông tin nhạy cảm. |
 | `tiktok-rs` | Binary: shell desktop, CLI, bench headless. |
@@ -224,13 +232,15 @@ liên kết, không được chứng thực và không được hỗ trợ bởi
 Workspace có fixture và test tất định, nên lần chạy test mặc định không chạm mạng:
 
 - `tiktok-store`: ghi/đọc, thứ tự loại LRU, touch khi đọc, xóa kèm dọn file mồ
-  côi, file bị cắt cụt, khóa không hợp lệ và ghi quá hạn mức.
+  côi, file bị cắt cụt, khóa không hợp lệ, ghi quá hạn mức, di trú schema v4 và
+  thư viện cục bộ (đã lưu, đã thích, lịch sử xem, tìm kiếm bỏ dấu).
 - `tiktok-web`: nối tiếp `Range`, kiểm tra `Content-Range`, hủy, trần byte và
   allow-list host, chạy với `wiremock`.
 - `tiktok-app`: cache hit không cần socket, stream → cache → dùng lại chỉ một
-  request, `403`, container hỏng, hủy và trần kích thước.
-- `tiktok-ui`: nhãn nguồn phát, panel cache và các test tương tác shell sẵn có,
-  chạy qua các frame `egui` headless.
+  request, `403`, container hỏng, hủy, trần kích thước và `LibraryService` cục bộ.
+- `tiktok-ui`: nhãn nguồn phát, panel cache, các test tương tác shell sẵn có,
+  phím tắt (kể cả chặn khi đang gõ), bảng trợ giúp `?`, thư viện đã lưu/lịch sử
+  và tìm kiếm cục bộ, chạy qua các frame `egui` headless.
 
 `cargo test` in ra số lượng thực tế. Báo cáo triển khai và gói nghiên cứu nằm
 trên máy phát triển và không thuộc repository này.
@@ -240,6 +250,9 @@ trên máy phát triển và không thuộc repository này.
 - Giai đoạn 5 ở đây là streaming media, không phải giai đoạn bình luận/tìm
   kiếm/hồ sơ trong roadmap: phần lớn bề mặt đó đã có từ giai đoạn 2. Việc đổi
   thứ tự được ghi trong `implementation/PHASE5_REPORT.md` cục bộ.
+- Giai đoạn 6 ở đây là thư viện cục bộ, tìm kiếm cục bộ, phím tắt và biểu tượng
+  cửa sổ; phần polish/accessibility rộng hơn của roadmap vẫn để sau. Chi tiết
+  nằm trong `implementation/PHASE6_REPORT.md` cục bộ (ngoài repository).
 - Media nằm trong thư mục cache của nền tảng (`%LOCALAPPDATA%\tiktok-rs\cache\media`
   trên Windows, `$XDG_CACHE_HOME/tiktok-rs/media` trên Linux,
   `~/Library/Caches/tiktok-rs/media` trên macOS).

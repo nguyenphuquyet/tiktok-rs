@@ -22,8 +22,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 /// Current schema version stored in `PRAGMA user_version`.
 ///
 /// v2 adds the content cache (`assets`), keyed by a hash of the URL. v3 adds
-/// the on-disk media-cache index (`media_cache`).
-pub const SCHEMA_VERSION: i64 = 3;
+/// the on-disk media-cache index (`media_cache`). v4 adds the local-only
+/// saved/liked/watch-history snapshot table (`library_items`).
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Default media-cache disk budget: 384 MiB, inside the 256–512 MiB range the
 /// roadmap allows for a desktop session.
@@ -92,6 +93,36 @@ CREATE TABLE IF NOT EXISTS media_cache (
 );
 
 CREATE INDEX IF NOT EXISTS media_cache_lru_idx ON media_cache(last_used_at);
+"#;
+
+const SCHEMA_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS library_items (
+    id             TEXT PRIMARY KEY,
+    author_handle  TEXT NOT NULL,
+    author_name    TEXT NOT NULL,
+    caption        TEXT NOT NULL,
+    hashtags       TEXT NOT NULL DEFAULT '',
+    music          TEXT,
+    likes          INTEGER NOT NULL DEFAULT 0,
+    comments       INTEGER NOT NULL DEFAULT 0,
+    shares         INTEGER NOT NULL DEFAULT 0,
+    plays          INTEGER NOT NULL DEFAULT 0,
+    duration_s     INTEGER NOT NULL DEFAULT 0,
+    width          INTEGER NOT NULL DEFAULT 0,
+    height         INTEGER NOT NULL DEFAULT 0,
+    published      TEXT,
+    liked          INTEGER NOT NULL DEFAULT 0,
+    bookmarked     INTEGER NOT NULL DEFAULT 0,
+    saved_at       INTEGER,
+    last_viewed_at INTEGER,
+    cached_at      INTEGER,
+    view_count     INTEGER NOT NULL DEFAULT 0,
+    search_text    TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS library_items_bookmarked_idx ON library_items(bookmarked);
+CREATE INDEX IF NOT EXISTS library_items_liked_idx ON library_items(liked);
+CREATE INDEX IF NOT EXISTS library_items_viewed_idx ON library_items(last_viewed_at);
 "#;
 
 #[derive(Debug, thiserror::Error)]
@@ -181,6 +212,38 @@ pub struct MediaCacheUsage {
     pub budget: u64,
 }
 
+/// A local-only library snapshot row: the card metadata plus the user's local
+/// flags and timestamps. It never carries a credential, session or server id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryItemRecord {
+    pub id: String,
+    pub author_handle: String,
+    pub author_name: String,
+    pub caption: String,
+    pub hashtags: Vec<String>,
+    pub music: Option<String>,
+    pub likes: u64,
+    pub comments: u64,
+    pub shares: u64,
+    pub plays: u64,
+    pub duration_s: u32,
+    pub width: u32,
+    pub height: u32,
+    pub published: Option<String>,
+    pub liked: bool,
+    pub bookmarked: bool,
+    pub saved_at: Option<u64>,
+    pub last_viewed_at: Option<u64>,
+    pub cached_at: Option<u64>,
+    pub view_count: u64,
+}
+
+const LIBRARY_COLUMNS: &str = "id, author_handle, author_name, caption, hashtags, music, \
+     likes, comments, shares, plays, duration_s, width, height, published, liked, bookmarked, \
+     saved_at, last_viewed_at, cached_at, view_count";
+
+const HASHTAG_SEPARATOR: char = '\u{1f}';
+
 /// The database handle. One connection per process in Phase 0.
 pub struct Store {
     conn: Connection,
@@ -223,6 +286,9 @@ impl Store {
         }
         if current < 3 {
             self.conn.execute_batch(SCHEMA_V3)?;
+        }
+        if current < 4 {
+            self.conn.execute_batch(SCHEMA_V4)?;
         }
         if current < SCHEMA_VERSION {
             self.conn
@@ -479,6 +545,256 @@ impl Store {
         Ok(changed as u64)
     }
 
+    /// Insert or update the metadata snapshot of one local library item. Existing
+    /// local flags, timestamps and view counts are preserved across a refresh;
+    /// only the card metadata and normalized search text change.
+    pub fn upsert_library_snapshot(&mut self, item: &LibraryItemRecord) -> Result<(), StoreError> {
+        let search_text = library_search_text(item);
+        self.conn.execute(
+            "INSERT INTO library_items(
+                 id, author_handle, author_name, caption, hashtags, music, likes, comments,
+                 shares, plays, duration_s, width, height, published, liked, bookmarked,
+                 saved_at, last_viewed_at, cached_at, view_count, search_text
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                       ?17, ?18, ?19, ?20, ?21)
+             ON CONFLICT(id) DO UPDATE SET
+                 author_handle = excluded.author_handle,
+                 author_name = excluded.author_name,
+                 caption = excluded.caption,
+                 hashtags = excluded.hashtags,
+                 music = excluded.music,
+                 likes = excluded.likes,
+                 comments = excluded.comments,
+                 shares = excluded.shares,
+                 plays = excluded.plays,
+                 duration_s = excluded.duration_s,
+                 width = excluded.width,
+                 height = excluded.height,
+                 published = excluded.published,
+                 search_text = excluded.search_text",
+            params![
+                item.id,
+                item.author_handle,
+                item.author_name,
+                item.caption,
+                encode_hashtags(&item.hashtags),
+                item.music,
+                item.likes as i64,
+                item.comments as i64,
+                item.shares as i64,
+                item.plays as i64,
+                i64::from(item.duration_s),
+                i64::from(item.width),
+                i64::from(item.height),
+                item.published,
+                if item.liked { 1_i64 } else { 0_i64 },
+                if item.bookmarked { 1_i64 } else { 0_i64 },
+                item.saved_at.map(|value| value as i64),
+                item.last_viewed_at.map(|value| value as i64),
+                item.cached_at.map(|value| value as i64),
+                item.view_count as i64,
+                search_text,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn library_item(&self, id: &str) -> Result<Option<LibraryItemRecord>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {LIBRARY_COLUMNS} FROM library_items WHERE id = ?1"),
+                [id],
+                library_record_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn count_library_items(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM library_items", [], |row| {
+                row.get::<_, i64>(0)
+            })? as u64)
+    }
+
+    /// Every library row, most recently saved/viewed/cached first.
+    pub fn all_library_items(&self) -> Result<Vec<LibraryItemRecord>, StoreError> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {LIBRARY_COLUMNS} FROM library_items
+             ORDER BY COALESCE(saved_at, last_viewed_at, cached_at, 0) DESC, id ASC"
+        ))?;
+        let rows = statement.query_map([], library_record_from_row)?;
+        collect_library_rows(rows)
+    }
+
+    /// Locally bookmarked items, most recently saved first.
+    pub fn saved_library_items(&self) -> Result<Vec<LibraryItemRecord>, StoreError> {
+        self.library_items_where(
+            "bookmarked = 1",
+            "ORDER BY COALESCE(saved_at, 0) DESC, id ASC",
+        )
+    }
+
+    /// Locally liked items, most recently saved first.
+    pub fn liked_library_items(&self) -> Result<Vec<LibraryItemRecord>, StoreError> {
+        self.library_items_where("liked = 1", "ORDER BY COALESCE(saved_at, 0) DESC, id ASC")
+    }
+
+    /// Watch history, most recently viewed first.
+    pub fn history_library_items(&self) -> Result<Vec<LibraryItemRecord>, StoreError> {
+        self.library_items_where(
+            "last_viewed_at IS NOT NULL OR view_count > 0",
+            "ORDER BY COALESCE(last_viewed_at, 0) DESC, id ASC",
+        )
+    }
+
+    fn library_items_where(
+        &self,
+        filter: &str,
+        order: &str,
+    ) -> Result<Vec<LibraryItemRecord>, StoreError> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {LIBRARY_COLUMNS} FROM library_items WHERE {filter} {order}"
+        ))?;
+        let rows = statement.query_map([], library_record_from_row)?;
+        collect_library_rows(rows)
+    }
+
+    /// Local full-text search over the snapshot (`caption`, author, hashtags,
+    /// music), normalized for Vietnamese diacritics. Every whitespace token must
+    /// match. LIKE wildcards in the query are escaped and matched literally.
+    pub fn search_library(&self, query: &str) -> Result<Vec<LibraryItemRecord>, StoreError> {
+        let normalized = normalize_library_text(query);
+        let patterns: Vec<String> = normalized
+            .split_whitespace()
+            .map(|token| format!("%{}%", escape_like(token)))
+            .collect();
+        if patterns.is_empty() {
+            return self.all_library_items();
+        }
+        let clauses = std::iter::repeat_n("search_text LIKE ? ESCAPE '\\'", patterns.len())
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {LIBRARY_COLUMNS} FROM library_items WHERE {clauses}
+             ORDER BY COALESCE(saved_at, last_viewed_at, cached_at, 0) DESC, id ASC"
+        ))?;
+        let rows = statement.query_map(
+            rusqlite::params_from_iter(patterns.iter()),
+            library_record_from_row,
+        )?;
+        collect_library_rows(rows)
+    }
+
+    /// Set or clear the local like flag on an existing row. Liking stamps
+    /// `saved_at` once; removing the last flag prunes a row with no other trace.
+    pub fn set_library_liked(
+        &mut self,
+        id: &str,
+        liked: bool,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        self.set_library_flag("liked", id, liked, now)
+    }
+
+    /// Set or clear the local bookmark flag on an existing row.
+    pub fn set_library_bookmarked(
+        &mut self,
+        id: &str,
+        bookmarked: bool,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        self.set_library_flag("bookmarked", id, bookmarked, now)
+    }
+
+    fn set_library_flag(
+        &mut self,
+        column: &str,
+        id: &str,
+        enabled: bool,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM library_items WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        if enabled {
+            self.conn.execute(
+                &format!(
+                    "UPDATE library_items
+                     SET {column} = 1, saved_at = COALESCE(saved_at, ?2)
+                     WHERE id = ?1"
+                ),
+                params![id, now as i64],
+            )?;
+        } else {
+            self.conn.execute(
+                &format!("UPDATE library_items SET {column} = 0 WHERE id = ?1"),
+                [id],
+            )?;
+            self.conn.execute(
+                "UPDATE library_items SET saved_at = NULL
+                 WHERE id = ?1 AND liked = 0 AND bookmarked = 0",
+                [id],
+            )?;
+            self.prune_library_row(id)?;
+        }
+        Ok(true)
+    }
+
+    /// Record one watch-history view for an existing row.
+    pub fn increment_library_view(&mut self, id: &str, now: u64) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE library_items
+             SET view_count = view_count + 1, last_viewed_at = ?2
+             WHERE id = ?1",
+            params![id, now as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Mark that this item's media bytes are in the local disk cache.
+    pub fn mark_library_cached(&mut self, id: &str, now: u64) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE library_items SET cached_at = COALESCE(cached_at, ?2) WHERE id = ?1",
+            params![id, now as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Clear watch history while keeping likes, bookmarks and cache markers.
+    /// Returns how many rows had history before the clear.
+    pub fn clear_library_history(&mut self) -> Result<u64, StoreError> {
+        let cleared = self.conn.execute(
+            "UPDATE library_items
+             SET last_viewed_at = NULL, view_count = 0
+             WHERE last_viewed_at IS NOT NULL OR view_count > 0",
+            [],
+        )? as u64;
+        self.conn.execute(
+            "DELETE FROM library_items
+             WHERE liked = 0 AND bookmarked = 0 AND saved_at IS NULL
+               AND last_viewed_at IS NULL AND cached_at IS NULL AND view_count = 0",
+            [],
+        )?;
+        Ok(cleared)
+    }
+
+    fn prune_library_row(&self, id: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM library_items
+             WHERE id = ?1 AND liked = 0 AND bookmarked = 0 AND saved_at IS NULL
+               AND last_viewed_at IS NULL AND cached_at IS NULL AND view_count = 0",
+            [id],
+        )?;
+        Ok(())
+    }
+
     /// Column names of a table. `table` is a trusted literal (tests only).
     pub fn columns(&self, table: &str) -> Result<Vec<String>, StoreError> {
         let mut statement = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -501,6 +817,130 @@ fn media_entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaEntryR
         fetched_at: row.get::<_, i64>(5)?.max(0) as u64,
         last_used_at: row.get::<_, i64>(6)?.max(0) as u64,
     })
+}
+
+fn encode_hashtags(tags: &[String]) -> String {
+    tags.iter()
+        .filter(|tag| !tag.is_empty())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(&HASHTAG_SEPARATOR.to_string())
+}
+
+fn decode_hashtags(raw: &str) -> Vec<String> {
+    raw.split(HASHTAG_SEPARATOR)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn library_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryItemRecord> {
+    let hashtags: String = row.get(4)?;
+    Ok(LibraryItemRecord {
+        id: row.get(0)?,
+        author_handle: row.get(1)?,
+        author_name: row.get(2)?,
+        caption: row.get(3)?,
+        hashtags: decode_hashtags(&hashtags),
+        music: row.get(5)?,
+        likes: row.get::<_, i64>(6)?.max(0) as u64,
+        comments: row.get::<_, i64>(7)?.max(0) as u64,
+        shares: row.get::<_, i64>(8)?.max(0) as u64,
+        plays: row.get::<_, i64>(9)?.max(0) as u64,
+        duration_s: row.get::<_, i64>(10)?.clamp(0, i64::from(u32::MAX)) as u32,
+        width: row.get::<_, i64>(11)?.clamp(0, i64::from(u32::MAX)) as u32,
+        height: row.get::<_, i64>(12)?.clamp(0, i64::from(u32::MAX)) as u32,
+        published: row.get(13)?,
+        liked: row.get::<_, i64>(14)? != 0,
+        bookmarked: row.get::<_, i64>(15)? != 0,
+        saved_at: row
+            .get::<_, Option<i64>>(16)?
+            .map(|value| value.max(0) as u64),
+        last_viewed_at: row
+            .get::<_, Option<i64>>(17)?
+            .map(|value| value.max(0) as u64),
+        cached_at: row
+            .get::<_, Option<i64>>(18)?
+            .map(|value| value.max(0) as u64),
+        view_count: row.get::<_, i64>(19)?.max(0) as u64,
+    })
+}
+
+fn collect_library_rows<I>(rows: I) -> Result<Vec<LibraryItemRecord>, StoreError>
+where
+    I: Iterator<Item = rusqlite::Result<LibraryItemRecord>>,
+{
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row?);
+    }
+    Ok(items)
+}
+
+fn library_search_text(item: &LibraryItemRecord) -> String {
+    let joined = format!(
+        "{} @{} {} {} {}",
+        item.caption,
+        item.author_handle,
+        item.author_name,
+        item.hashtags.join(" "),
+        item.music.as_deref().unwrap_or(""),
+    );
+    normalize_library_text(&joined)
+}
+
+fn escape_like(token: &str) -> String {
+    let mut escaped = String::with_capacity(token.len());
+    for ch in token.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Normalize text for local library search: lowercase, fold Vietnamese (and
+/// common Latin) diacritics, turn punctuation into spaces and collapse runs.
+pub fn normalize_library_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.to_lowercase().chars() {
+        if is_combining_mark(ch) {
+            continue;
+        }
+        let folded = fold_latin(ch);
+        if folded.is_alphanumeric() {
+            out.push(folded);
+        } else {
+            out.push(' ');
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    ('\u{0300}'..='\u{036f}').contains(&ch)
+}
+
+fn fold_latin(ch: char) -> char {
+    match ch {
+        'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ' | 'ặ'
+        | 'ẳ' | 'ẵ' | 'ä' | 'å' => 'a',
+        'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' | 'ë' => {
+            'e'
+        }
+        'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' | 'ï' => 'i',
+        'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ' | 'ợ'
+        | 'ở' | 'ỡ' | 'ö' => 'o',
+        'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' | 'ü' => {
+            'u'
+        }
+        'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+        'đ' => 'd',
+        'ç' => 'c',
+        'ñ' => 'n',
+        other => other,
+    }
 }
 
 /// True only for a 64-character lowercase hex key.
@@ -821,11 +1261,11 @@ mod tests {
     #[test]
     fn migration_is_idempotent_and_versioned() {
         let mut store = Store::open_in_memory().expect("store");
-        assert_eq!(store.schema_version().expect("version"), 3);
+        assert_eq!(store.schema_version().expect("version"), 4);
         store.migrate().expect("second migrate");
-        assert_eq!(store.schema_version().expect("version"), 3);
+        assert_eq!(store.schema_version().expect("version"), 4);
         store.migrate().expect("third migrate");
-        assert_eq!(store.schema_version().expect("version"), 3);
+        assert_eq!(store.schema_version().expect("version"), 4);
     }
 
     #[test]
@@ -857,11 +1297,12 @@ mod tests {
             .expect("item");
         }
         let mut store = Store::open(&path).expect("reopen");
-        assert_eq!(store.schema_version().expect("version"), 3);
+        assert_eq!(store.schema_version().expect("version"), 4);
         assert_eq!(store.count_items().expect("items"), 1);
         assert!(store.item("1").expect("get").is_some());
         assert_eq!(store.count_assets().expect("assets"), 0);
         assert_eq!(store.count_media_entries().expect("media"), 0);
+        assert_eq!(store.count_library_items().expect("library"), 0);
         let asset = asset("hash1", "https://example.invalid/a.jpg");
         store.put_asset(&asset).expect("put asset");
         assert_eq!(store.get_asset("hash1").expect("get"), Some(asset));
@@ -959,7 +1400,14 @@ mod tests {
             "password",
             "credential",
         ];
-        for table in ["items", "authors", "meta", "assets", "media_cache"] {
+        for table in [
+            "items",
+            "authors",
+            "meta",
+            "assets",
+            "media_cache",
+            "library_items",
+        ] {
             for column in store.columns(table).expect("columns") {
                 let lower = column.to_ascii_lowercase();
                 for needle in forbidden {
@@ -1180,5 +1628,174 @@ mod tests {
         assert!(!stored.path.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn library_item(id: &str, caption: &str) -> LibraryItemRecord {
+        LibraryItemRecord {
+            id: id.to_owned(),
+            author_handle: "alice".to_owned(),
+            author_name: "Alice".to_owned(),
+            caption: caption.to_owned(),
+            hashtags: vec!["Pet".to_owned(), "VietNam".to_owned()],
+            music: Some("original sound".to_owned()),
+            likes: 1_200,
+            comments: 34,
+            shares: 5,
+            plays: 9_000,
+            duration_s: 6,
+            width: 576,
+            height: 1024,
+            published: Some("12/08/2026".to_owned()),
+            liked: false,
+            bookmarked: false,
+            saved_at: None,
+            last_viewed_at: None,
+            cached_at: None,
+            view_count: 0,
+        }
+    }
+
+    #[test]
+    fn library_snapshot_upsert_preserves_flags_timestamps_and_counts() {
+        let mut store = Store::open_in_memory().expect("store");
+        assert_eq!(store.count_library_items().expect("count"), 0);
+        assert!(
+            !store
+                .set_library_liked("missing", true, 10)
+                .expect("missing")
+        );
+        assert!(
+            !store
+                .increment_library_view("missing", 10)
+                .expect("missing view")
+        );
+
+        let mut first = library_item("1", "Xin chào Việt Nam");
+        store.upsert_library_snapshot(&first).expect("insert");
+        assert_eq!(store.count_library_items().expect("count"), 1);
+        assert!(store.set_library_liked("1", true, 100).expect("like"));
+        assert!(store.set_library_bookmarked("1", true, 110).expect("save"));
+        assert!(store.increment_library_view("1", 120).expect("view"));
+        assert!(store.mark_library_cached("1", 130).expect("cache"));
+
+        first.caption = "Đã cập nhật nội dung".to_owned();
+        first.likes = 99;
+        first.hashtags = vec!["Mới".to_owned()];
+        store.upsert_library_snapshot(&first).expect("refresh");
+        let stored = store.library_item("1").expect("get").expect("row");
+        assert_eq!(stored.caption, "Đã cập nhật nội dung");
+        assert_eq!(stored.author_handle, "alice");
+        assert_eq!(stored.hashtags, vec!["Mới".to_owned()]);
+        assert_eq!(stored.music.as_deref(), Some("original sound"));
+        assert_eq!(stored.likes, 99);
+        assert_eq!(stored.duration_s, 6);
+        assert_eq!(stored.width, 576);
+        assert_eq!(stored.height, 1024);
+        assert_eq!(stored.published.as_deref(), Some("12/08/2026"));
+        assert!(stored.liked && stored.bookmarked);
+        assert_eq!(stored.saved_at, Some(100));
+        assert_eq!(stored.last_viewed_at, Some(120));
+        assert_eq!(stored.cached_at, Some(130));
+        assert_eq!(stored.view_count, 1);
+
+        let mut second = library_item("2", "Chỉ thích rồi bỏ");
+        second.id = "2".to_owned();
+        store.upsert_library_snapshot(&second).expect("insert 2");
+        assert!(store.set_library_liked("2", true, 200).expect("like 2"));
+        assert!(store.set_library_liked("2", false, 210).expect("unlike 2"));
+        assert_eq!(store.library_item("2").expect("get"), None);
+        assert_eq!(store.count_library_items().expect("count"), 1);
+    }
+
+    #[test]
+    fn library_lists_order_and_clear_history_keeps_saved_and_cached() {
+        let mut store = Store::open_in_memory().expect("store");
+        for id in ["1", "2", "3", "4"] {
+            store
+                .upsert_library_snapshot(&library_item(id, &format!("item {id}")))
+                .expect("insert");
+        }
+        store.set_library_liked("1", true, 100).expect("like 1");
+        store.increment_library_view("1", 400).expect("view 1");
+        store
+            .set_library_bookmarked("2", true, 200)
+            .expect("save 2");
+        store.mark_library_cached("2", 300).expect("cache 2");
+        store.increment_library_view("3", 500).expect("view 3");
+        store.set_library_liked("4", true, 50).expect("like 4");
+        store.set_library_liked("4", false, 60).expect("unlike 4");
+
+        let ids = |items: Vec<LibraryItemRecord>| {
+            items.into_iter().map(|item| item.id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(store.saved_library_items().expect("saved")),
+            vec!["2".to_owned()]
+        );
+        assert_eq!(
+            ids(store.liked_library_items().expect("liked")),
+            vec!["1".to_owned()]
+        );
+        assert_eq!(
+            ids(store.history_library_items().expect("history")),
+            vec!["3".to_owned(), "1".to_owned()]
+        );
+        assert_eq!(store.count_library_items().expect("count"), 3);
+
+        assert_eq!(store.clear_library_history().expect("clear"), 2);
+        assert!(store.history_library_items().expect("history").is_empty());
+        assert_eq!(store.library_item("3").expect("get"), None);
+        assert_eq!(store.count_library_items().expect("count"), 2);
+        let one = store.library_item("1").expect("get").expect("liked");
+        assert!(one.liked);
+        assert_eq!(one.view_count, 0);
+        assert_eq!(one.last_viewed_at, None);
+        let two = store.library_item("2").expect("get").expect("saved");
+        assert!(two.bookmarked);
+        assert_eq!(two.cached_at, Some(300));
+
+        store
+            .set_library_bookmarked("2", false, 600)
+            .expect("unsave 2");
+        let two = store.library_item("2").expect("get").expect("cached");
+        assert!(!two.bookmarked);
+        assert_eq!(two.saved_at, None);
+        assert_eq!(two.cached_at, Some(300));
+        assert_eq!(store.clear_library_history().expect("empty clear"), 0);
+    }
+
+    #[test]
+    fn library_search_folds_vietnamese_diacritics_and_matches_all_tokens() {
+        let mut store = Store::open_in_memory().expect("store");
+        store
+            .upsert_library_snapshot(&library_item("1", "Mèo con dễ thương ngoài nắng #ĐángYêu"))
+            .expect("insert 1");
+        store
+            .upsert_library_snapshot(&library_item("2", "Phở bò Hà Nội"))
+            .expect("insert 2");
+        store
+            .upsert_library_snapshot(&library_item("3", "Ocean waves at sunset"))
+            .expect("insert 3");
+
+        let ids = |query: &str| {
+            store
+                .search_library(query)
+                .expect("search")
+                .into_iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("meo"), vec!["1".to_owned()]);
+        assert_eq!(ids("MÈO CON"), vec!["1".to_owned()]);
+        assert_eq!(ids("de thuong nang dangyeu"), vec!["1".to_owned()]);
+        assert_eq!(ids("pho bo"), vec!["2".to_owned()]);
+        assert_eq!(ids("ha noi"), vec!["2".to_owned()]);
+        assert_eq!(ids("meo, con!"), vec!["1".to_owned()]);
+        assert_eq!(ids("meo pho"), Vec::<String>::new());
+        assert_eq!(ids("OCEAN"), vec!["3".to_owned()]);
+        assert_eq!(ids("").len(), 3);
+        assert_eq!(ids("   ").len(), 3);
+        assert_eq!(escape_like("50%_\\"), "50\\%\\_\\\\");
+        assert_eq!(normalize_library_text("  ĐỒNG   Đội!  "), "dong doi");
     }
 }
