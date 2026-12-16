@@ -876,6 +876,7 @@ fn unix_now() -> u64 {
 #[cfg(feature = "window")]
 struct LoadedMedia {
     client: Option<AnonymousClient>,
+    feed_client: Option<AnonymousClient>,
     urls: HashMap<String, String>,
     covers: HashMap<String, String>,
     allow_streaming: bool,
@@ -964,6 +965,7 @@ fn describe_error(error: &AppError, language: Language) -> String {
 
 /// Localized explanation for a failed live feed load. Network failures say so
 /// directly and tell the user to check the connection and reopen the app.
+#[cfg(feature = "window")]
 fn describe_feed_error(error: &AppError, language: Language) -> String {
     match error {
         AppError::Network { .. } => match language {
@@ -978,6 +980,7 @@ fn describe_feed_error(error: &AppError, language: Language) -> String {
     }
 }
 
+#[cfg(feature = "window")]
 fn describe_empty_feed_error(language: Language) -> String {
     match language {
         Language::Vi => {
@@ -1202,6 +1205,7 @@ fn load_offline_data(options: &Options) -> Loaded {
     {
         loaded.media = Some(LoadedMedia {
             client: None,
+            feed_client: None,
             urls: media_urls(&page),
             covers: cover_urls(&page),
             allow_streaming: false,
@@ -1324,6 +1328,7 @@ async fn load_live_data_with_client(client: AnonymousClient, options: &Options) 
     loaded.cards = page.items.iter().map(card_from_item).collect();
     loaded.media = Some(LoadedMedia {
         client: Some(client.clone()),
+        feed_client: Some(client.clone()),
         urls: media_urls(&page),
         covers: cover_urls(&page),
         allow_streaming: !options.no_media && options.media.is_none(),
@@ -1856,9 +1861,11 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     let local_media = local_media_candidate(options)?;
     let path = fixture_path(options);
     let loaded = load_data(options)?;
-    let (media_service, media_urls, media_covers, allow_streaming) = match loaded.media {
+    let (media_service, feed_client, media_urls, media_covers, allow_streaming) = match loaded.media
+    {
         Some(LoadedMedia {
             client,
+            feed_client,
             urls,
             covers,
             allow_streaming,
@@ -1868,12 +1875,13 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
                 Some(client) => MediaService::new(client, cache),
                 None => MediaService::cache_only(cache),
             };
-            (service, urls, covers, allow_streaming)
+            (service, feed_client, urls, covers, allow_streaming)
         }
         None => {
             let cache = open_media_cache(options.cache_budget_mib);
             (
                 MediaService::cache_only(cache),
+                None,
                 HashMap::new(),
                 HashMap::new(),
                 false,
@@ -1882,6 +1890,7 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     };
     let media_setup = MediaSetup {
         service: media_service,
+        feed_client,
         urls: media_urls,
         covers: media_covers,
         allow_streaming,
@@ -2065,6 +2074,13 @@ enum MediaMessage {
         item_id: String,
         poster: DecodedPoster,
     },
+    FeedMore {
+        items: Vec<Item>,
+        has_more: bool,
+    },
+    FeedMoreFailed {
+        message: String,
+    },
 }
 
 #[cfg(feature = "window")]
@@ -2182,12 +2198,87 @@ fn spawn_media_job(
     }
 }
 
+/// Fetch the next fresh `/foryou` items and their first covers off the UI
+/// thread. The items are delivered before the covers are fetched so the feed
+/// extends immediately; a WAF challenge or transport failure is reported as an
+/// honest localized message and never retried.
+#[cfg(feature = "window")]
+fn spawn_feed_more_job(
+    tx: mpsc::Sender<MediaMessage>,
+    client: AnonymousClient,
+    seen: HashSet<String>,
+    language: Language,
+) {
+    let fallback = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tiktok-feed-more".to_owned())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(_) => {
+                    let _ = tx.send(MediaMessage::FeedMoreFailed {
+                        message: describe_feed_error(
+                            &AppError::Io("feed load-more runtime unavailable".to_owned()),
+                            language,
+                        ),
+                    });
+                    return;
+                }
+            };
+            let loaded = runtime.block_on(async {
+                LiveFeedService::new(client.clone(), Box::new(DefaultCapabilityMap))
+                    .load_more(&seen)
+                    .await
+            });
+            match loaded {
+                Ok(more) => {
+                    let cover_targets: Vec<(String, String)> = more
+                        .items
+                        .iter()
+                        .take(2)
+                        .filter_map(|item| {
+                            cover_url(item).map(|url| (item.id.clone(), url.to_owned()))
+                        })
+                        .collect();
+                    let _ = tx.send(MediaMessage::FeedMore {
+                        items: more.items,
+                        has_more: more.has_more,
+                    });
+                    let thumbnails = ThumbnailService::new(client);
+                    let now = unix_now();
+                    for (item_id, url) in cover_targets {
+                        if let Ok(poster) = runtime.block_on(thumbnails.fetch_cover(&url, now)) {
+                            let _ = tx.send(MediaMessage::Cover { item_id, poster });
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(MediaMessage::FeedMoreFailed {
+                        message: describe_feed_error(&error, language),
+                    });
+                }
+            }
+        });
+    if spawned.is_err() {
+        let _ = fallback.send(MediaMessage::FeedMoreFailed {
+            message: describe_feed_error(
+                &AppError::Io("feed load-more thread unavailable".to_owned()),
+                language,
+            ),
+        });
+    }
+}
+
 /// Everything the runtime needs to source media, resolved once the window
 /// exists. `allow_cached` is false for `--media`/`--no-media`/`--fixture` so an
 /// explicit local choice always wins over a stale cache entry.
 #[cfg(feature = "window")]
 struct MediaSetup {
     service: MediaService,
+    feed_client: Option<AnonymousClient>,
     urls: HashMap<String, String>,
     covers: HashMap<String, String>,
     allow_streaming: bool,
@@ -2211,10 +2302,12 @@ struct MediaRuntime {
     item_id: Option<String>,
     local_media: Option<PathBuf>,
     service: MediaService,
+    feed_client: Option<AnonymousClient>,
     urls: HashMap<String, String>,
     covers: HashMap<String, String>,
     allow_streaming: bool,
     allow_cached: bool,
+    feed_more_active: bool,
     audio: AudioOutputMode,
     language: Language,
     error: Option<String>,
@@ -2247,10 +2340,12 @@ impl MediaRuntime {
             item_id: None,
             local_media,
             service: setup.service,
+            feed_client: setup.feed_client,
             urls: setup.urls,
             covers: setup.covers,
             allow_streaming: setup.allow_streaming,
             allow_cached: setup.allow_cached,
+            feed_more_active: false,
             audio,
             language,
             error: None,
@@ -2544,6 +2639,48 @@ impl MediaRuntime {
                 MediaMessage::Cover { item_id, poster } => {
                     shell.set_card_poster(&item_id, poster.width, poster.height, poster.rgba);
                 }
+                MediaMessage::FeedMore { items, has_more } => {
+                    if !self.feed_more_active {
+                        continue;
+                    }
+                    self.feed_more_active = false;
+                    let mut cards = Vec::with_capacity(items.len());
+                    for item in &items {
+                        if item.id.is_empty() {
+                            continue;
+                        }
+                        if let Some(url) = selected_media_url(item) {
+                            self.urls.insert(item.id.clone(), url);
+                        }
+                        if let Some(url) = cover_url(item) {
+                            self.covers.insert(item.id.clone(), url.to_owned());
+                        }
+                        cards.push(card_from_item(item));
+                    }
+                    let added = shell.append_feed(cards);
+                    let status = if added > 0 && has_more {
+                        Some(match self.language {
+                            Language::Vi => format!("Đã tải thêm {added} video"),
+                            Language::En => format!(
+                                "Loaded {added} more video{}",
+                                if added == 1 { "" } else { "s" }
+                            ),
+                        })
+                    } else {
+                        None
+                    };
+                    let has_more = has_more && added > 0;
+                    shell.finish_feed_more(has_more, status);
+                    let next = self.next_item(shell);
+                    self.start_prefetch(next);
+                }
+                MediaMessage::FeedMoreFailed { message } => {
+                    if !self.feed_more_active {
+                        continue;
+                    }
+                    self.feed_more_active = false;
+                    shell.fail_feed_more(message);
+                }
             }
         }
     }
@@ -2576,6 +2713,22 @@ impl MediaRuntime {
         }
 
         self.poll_messages(shell);
+
+        let want_more = shell.take_feed_more_request();
+        if want_more && !self.feed_more_active {
+            if let Some(client) = self.feed_client.clone() {
+                let seen: HashSet<String> = shell.feed.iter().map(|card| card.id.clone()).collect();
+                self.feed_more_active = true;
+                shell.set_feed_loading_more(true);
+                spawn_feed_more_job(self.jobs.tx.clone(), client, seen, self.language);
+            } else {
+                let message = match self.language {
+                    Language::Vi => "Chế độ ngoại tuyến không tải thêm video trực tuyến",
+                    Language::En => "Offline mode cannot load more live videos",
+                };
+                shell.finish_feed_more(false, Some(message.to_owned()));
+            }
+        }
 
         if let Some(engine) = &self.engine {
             if self.last_auto_advance != Some(shell.auto_advance) {
@@ -2636,6 +2789,7 @@ impl MediaRuntime {
                         latency_ms: status.map_or(0.0, |status| status.latency_ms),
                         underruns: status.map_or(0, |status| status.underruns),
                         pcm_frames: status.map_or(0, |status| status.pcm_frames),
+                        error: status.and_then(|status| status.error.clone()),
                     }
                 });
                 shell.set_playback_ui(Some(PlaybackUiSnapshot {
@@ -2656,7 +2810,9 @@ impl MediaRuntime {
                     audio_error: snapshot.audio_error.clone(),
                     error: snapshot.error.clone(),
                     preview_pending: snapshot.preview_pending,
-                    background_pending: self.jobs.active.is_some() || self.jobs.prefetch.is_some(),
+                    background_pending: self.jobs.active.is_some()
+                        || self.jobs.prefetch.is_some()
+                        || self.feed_more_active,
                 }));
             }
         } else {
@@ -2680,7 +2836,9 @@ impl MediaRuntime {
                     audio_error: None,
                     error: self.error.clone(),
                     preview_pending: false,
-                    background_pending: self.jobs.active.is_some() || self.jobs.prefetch.is_some(),
+                    background_pending: self.jobs.active.is_some()
+                        || self.jobs.prefetch.is_some()
+                        || self.feed_more_active,
                 }));
             } else {
                 shell.set_playback_ui(None);

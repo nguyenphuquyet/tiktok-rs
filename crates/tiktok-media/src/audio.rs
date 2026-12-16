@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedStreamConfig,
+    ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
+    SupportedStreamConfigRange,
 };
 use symphonia::core::audio::Channels;
 use symphonia::core::codecs::audio::{
@@ -37,7 +38,7 @@ use symphonia::core::packet::Packet;
 use symphonia::core::units::{Duration as SymphoniaDuration, Timestamp};
 
 use crate::MediaError;
-use crate::mp4::{AudioTrack, Movie};
+use crate::mp4::{AudioTrack, Movie, parse_aac_config};
 
 /// Sink frames per producer block (~11.6 ms at 44.1 kHz).
 const BLOCK_FRAMES: usize = 512;
@@ -426,60 +427,92 @@ impl AudioPipeline {
         // the caller keeps the wall clock instead of playing a broken stream.
         build_decoder(&track)?;
 
-        let (device, device_error) = match mode {
-            AudioOutputMode::Auto => match probe_device() {
-                Ok(choice) => (Some(choice), None),
-                Err(error) => (None, Some(error)),
-            },
-            _ => (None, None),
-        };
-        let (rate, channels, output) = match &device {
-            Some(choice) => (
-                choice.config.sample_rate,
-                choice.config.channels,
-                AudioOutput::Device,
-            ),
-            None => (
-                track.sample_rate.max(1),
-                track.channels.max(1),
-                if device_error.is_some() {
-                    AudioOutput::Unavailable
-                } else {
-                    AudioOutput::Silent
-                },
-            ),
-        };
-        let shared = Arc::new(AudioShared::new(rate, channels, output));
-        if let Some(error) = &device_error {
-            shared.note_error(format!("device unavailable, using null sink: {error}"));
-        }
-
-        let (sender, sink) = if let Some(choice) = device {
-            let (sender, receiver) = sync_channel::<Vec<f32>>(BLOCK_QUEUE);
-            match build_stream(&choice, Arc::clone(&shared), receiver) {
-                Ok(stream) => {
-                    shared.set_output(AudioOutput::Device);
-                    (sender, AudioSink::Device(stream))
+        let (shared, sender, sink) = match mode {
+            AudioOutputMode::Auto => {
+                let mut problem: Option<String> = None;
+                let mut opened = None;
+                match probe_device() {
+                    Ok(choices) => {
+                        let mut failures = Vec::new();
+                        for choice in choices {
+                            let rate = choice.config.sample_rate;
+                            let channels = choice.config.channels;
+                            if rate == 0 || channels == 0 {
+                                failures.push(format!("{rate} Hz/{channels} ch: invalid config"));
+                                continue;
+                            }
+                            let candidate_shared =
+                                Arc::new(AudioShared::new(rate, channels, AudioOutput::Device));
+                            let (candidate_sender, receiver) =
+                                sync_channel::<Vec<f32>>(BLOCK_QUEUE);
+                            match build_stream(&choice, Arc::clone(&candidate_shared), receiver) {
+                                Ok(stream) => {
+                                    candidate_shared.set_output(AudioOutput::Device);
+                                    opened = Some((
+                                        candidate_shared,
+                                        candidate_sender,
+                                        AudioSink::Device(stream),
+                                    ));
+                                    break;
+                                }
+                                Err(error) => failures.push(format!(
+                                    "{} Hz/{} ch/{:?}: {error}",
+                                    rate, channels, choice.sample_format
+                                )),
+                            }
+                        }
+                        if opened.is_none() && !failures.is_empty() {
+                            problem = Some(format!(
+                                "all output configs failed: {}",
+                                failures.join("; ")
+                            ));
+                        }
+                    }
+                    Err(error) => problem = Some(error),
                 }
-                Err(error) => {
-                    shared.set_output(AudioOutput::Unavailable);
-                    shared.note_error(format!("device stream failed, using null sink: {error}"));
+                if let Some(opened) = opened {
+                    opened
+                } else {
+                    let shared = Arc::new(AudioShared::new(
+                        track.sample_rate.max(1),
+                        track.channels.max(1),
+                        if problem.is_some() {
+                            AudioOutput::Unavailable
+                        } else {
+                            AudioOutput::Silent
+                        },
+                    ));
+                    if let Some(error) = problem {
+                        shared.note_error(format!("device unavailable, using null sink: {error}"));
+                    }
                     let (sender, receiver) = sync_channel::<Vec<f32>>(BLOCK_QUEUE);
-                    (
-                        sender,
-                        AudioSink::Silent(spawn_null_sink(Arc::clone(&shared), receiver)),
-                    )
+                    let sink = AudioSink::Silent(spawn_null_sink(Arc::clone(&shared), receiver));
+                    (shared, sender, sink)
                 }
             }
-        } else {
-            let (sender, receiver) = sync_channel::<Vec<f32>>(BLOCK_QUEUE);
-            (
-                sender,
-                AudioSink::Silent(spawn_null_sink(Arc::clone(&shared), receiver)),
-            )
+            _ => {
+                let shared = Arc::new(AudioShared::new(
+                    track.sample_rate.max(1),
+                    track.channels.max(1),
+                    AudioOutput::Silent,
+                ));
+                let (sender, receiver) = sync_channel::<Vec<f32>>(BLOCK_QUEUE);
+                let sink = AudioSink::Silent(spawn_null_sink(Arc::clone(&shared), receiver));
+                (shared, sender, sink)
+            }
         };
 
-        let producer = spawn_producer(Arc::clone(&shared), movie.clone(), bytes, track, sender)?;
+        let producer =
+            match spawn_producer(Arc::clone(&shared), movie.clone(), bytes, track, sender) {
+                Ok(producer) => producer,
+                Err(error) => {
+                    shared.close_request();
+                    if let AudioSink::Silent(handle) = sink {
+                        let _ = handle.join();
+                    }
+                    return Err(error);
+                }
+            };
         let control = AudioControl {
             shared,
             duration_ms: movie.duration_ms,
@@ -518,37 +551,164 @@ impl Drop for AudioPipeline {
     }
 }
 
+/// Core AAC parameters the symphonia decoder can actually synthesize: an
+/// AAC-LC stream at its native rate and channel count, with SBR/PS stripped.
+struct CoreAudioConfig {
+    sample_rate: u32,
+    channels: u16,
+    asc: Vec<u8>,
+}
+
+fn core_audio_config(track: &AudioTrack) -> Result<CoreAudioConfig, MediaError> {
+    let config = parse_aac_config(&track.config).ok_or_else(|| {
+        MediaError::Decoder("AAC AudioSpecificConfig is missing or malformed".to_owned())
+    })?;
+    let asc = config.clean_lc_asc().ok_or_else(|| {
+        MediaError::Decoder(format!(
+            "AAC config not supported (object type {}, frame length {})",
+            config.core_object_type, config.samples
+        ))
+    })?;
+    if config.core_sample_rate == 0 || config.core_channels == 0 {
+        return Err(MediaError::Decoder(
+            "AAC config has no usable core format".to_owned(),
+        ));
+    }
+    Ok(CoreAudioConfig {
+        sample_rate: config.core_sample_rate,
+        channels: config.core_channels,
+        asc,
+    })
+}
+
 fn build_decoder(track: &AudioTrack) -> Result<Box<dyn AudioDecoder>, MediaError> {
+    let core = core_audio_config(track)?;
+    build_decoder_for_core(&core)
+}
+
+fn build_decoder_for_core(core: &CoreAudioConfig) -> Result<Box<dyn AudioDecoder>, MediaError> {
     let mut params = AudioCodecParameters::new();
     params
         .for_codec(CODEC_ID_AAC)
-        .with_sample_rate(track.sample_rate)
-        .with_channels(Channels::Discrete(track.channels));
-    params.extra_data = Some(track.config.clone().into_boxed_slice());
+        .with_sample_rate(core.sample_rate)
+        .with_channels(Channels::Discrete(core.channels));
+    params.extra_data = Some(core.asc.clone().into_boxed_slice());
     let options = AudioDecoderOptions::default();
     symphonia::default::get_codecs()
         .make_audio_decoder(&params, &options)
         .map_err(|error| MediaError::Decoder(format!("AAC decoder: {error}")))
 }
 
-fn probe_device() -> Result<DeviceChoice, String> {
+/// Ordered output configurations to try: the device default first, then
+/// unique supported configurations preferring 48/44.1 kHz, F32/I16 and stereo.
+fn probe_device() -> Result<Vec<DeviceChoice>, String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
         .ok_or_else(|| "no default output device".to_owned())?;
-    let supported: SupportedStreamConfig = device
-        .default_output_config()
-        .map_err(|error| format!("default output config: {error}"))?;
-    let sample_format = supported.sample_format();
-    let config: StreamConfig = supported.into();
-    if config.channels == 0 {
-        return Err("device reports zero channels".to_owned());
+    let mut candidates = Vec::new();
+    let mut problems = Vec::new();
+    match device.default_output_config() {
+        Ok(supported) => {
+            let config = supported.config();
+            if config.sample_rate == 0 || config.channels == 0 {
+                problems.push("default output config has zero rate or channels".to_owned());
+            } else {
+                candidates.push(DeviceChoice {
+                    device: device.clone(),
+                    config,
+                    sample_format: supported.sample_format(),
+                });
+            }
+        }
+        Err(error) => problems.push(format!("default output config: {error}")),
     }
-    Ok(DeviceChoice {
-        device,
-        config,
-        sample_format,
+    match device.supported_output_configs() {
+        Ok(ranges) => {
+            let mut extras: Vec<DeviceChoice> = Vec::new();
+            for range in ranges {
+                extras.extend(range_candidates(&device, range));
+            }
+            extras.sort_by_key(|choice| {
+                (
+                    rate_rank(choice.config.sample_rate),
+                    format_rank(choice.sample_format),
+                    channel_rank(choice.config.channels),
+                    choice.config.sample_rate,
+                )
+            });
+            for choice in extras {
+                let duplicate = candidates.iter().any(|existing| {
+                    existing.config.sample_rate == choice.config.sample_rate
+                        && existing.config.channels == choice.config.channels
+                        && existing.sample_format == choice.sample_format
+                });
+                if !duplicate {
+                    candidates.push(choice);
+                }
+            }
+        }
+        Err(error) => problems.push(format!("supported output configs: {error}")),
+    }
+    if candidates.is_empty() {
+        return Err(if problems.is_empty() {
+            "no usable output configuration".to_owned()
+        } else {
+            problems.join("; ")
+        });
+    }
+    Ok(candidates)
+}
+
+fn range_candidates(
+    device: &cpal::Device,
+    range: SupportedStreamConfigRange,
+) -> Option<DeviceChoice> {
+    if range.channels() == 0 {
+        return None;
+    }
+    let rate = [48_000_u32, 44_100_u32]
+        .into_iter()
+        .find(|&rate| range.min_sample_rate() <= rate && rate <= range.max_sample_rate())
+        .unwrap_or_else(|| range.max_sample_rate());
+    if rate == 0 {
+        return None;
+    }
+    let supported = range.try_with_sample_rate(rate)?;
+    Some(DeviceChoice {
+        device: device.clone(),
+        config: supported.config(),
+        sample_format: supported.sample_format(),
     })
+}
+
+fn rate_rank(rate: u32) -> u8 {
+    match rate {
+        48_000 => 0,
+        44_100 => 1,
+        _ => 2,
+    }
+}
+
+fn format_rank(format: SampleFormat) -> u8 {
+    match format {
+        SampleFormat::F32 => 0,
+        SampleFormat::I16 => 1,
+        SampleFormat::I32 => 2,
+        SampleFormat::F64 => 3,
+        SampleFormat::I8 | SampleFormat::U8 => 4,
+        SampleFormat::U16 => 5,
+        SampleFormat::I64 | SampleFormat::U64 => 6,
+        _ => 7,
+    }
+}
+
+fn channel_rank(channels: u16) -> u8 {
+    match channels {
+        2 => 0,
+        1 => 1,
+        _ => 2,
+    }
 }
 
 fn build_stream(
@@ -939,7 +1099,8 @@ impl ProducerState {
         target_ms: u64,
         shared: &AudioShared,
     ) -> Result<Self, String> {
-        let decoder = build_decoder(track).map_err(|error| error.to_string())?;
+        let core = core_audio_config(track).map_err(|error| error.to_string())?;
+        let decoder = build_decoder_for_core(&core).map_err(|error| error.to_string())?;
         if track.samples.is_empty() {
             return Err("audio track has no samples".to_owned());
         }
@@ -961,14 +1122,14 @@ impl ProducerState {
             .unwrap_or(0)
             .max(0);
         let skip = if target as i64 > start_pts {
-            (target as f64 - start_pts as f64) / 1000.0 * f64::from(track.sample_rate)
+            (target as f64 - start_pts as f64) / 1000.0 * f64::from(core.sample_rate)
         } else {
             0.0
         };
-        let source_channels = usize::from(track.channels).max(1);
+        let source_channels = usize::from(core.channels).max(1);
         let destination_channels = shared.channels.load(Ordering::Relaxed).max(1) as usize;
         let mut resampler = Resampler::new(
-            track.sample_rate.max(1) as usize,
+            core.sample_rate.max(1) as usize,
             shared.rate.load(Ordering::Relaxed).max(1) as usize,
             source_channels,
             destination_channels,
@@ -1232,6 +1393,49 @@ mod tests {
         thread::sleep(Duration::from_millis(80));
         assert!(control.position_ms().is_some());
         pipeline.close();
+    }
+
+    fn he_aac_track(config: Vec<u8>) -> AudioTrack {
+        AudioTrack {
+            codec: "HE-AACv2",
+            timescale: 44_100,
+            duration_ms: 1_000,
+            sample_rate: 44_100,
+            channels: 2,
+            samples: Vec::new(),
+            config,
+        }
+    }
+
+    #[test]
+    fn explicit_he_aac_configs_derive_a_decodable_aac_lc_core() {
+        for asc in [vec![0xEB, 0x8A, 0x08, 0x00], vec![0x2B, 0x8A, 0x08, 0x00]] {
+            let track = he_aac_track(asc.clone());
+            let core = core_audio_config(&track).expect("core config");
+            assert_eq!(core.sample_rate, 22_050, "{asc:?}");
+            assert_eq!(core.channels, 1, "{asc:?}");
+            assert_eq!(core.asc, vec![0x13, 0x88], "{asc:?}");
+            build_decoder_for_core(&core).expect("decoder");
+            build_decoder(&track).expect("decoder from track");
+        }
+    }
+
+    #[test]
+    fn resampler_upsamples_22050_mono_to_44100_stereo_duplicating_channels() {
+        let mut resampler = Resampler::new(22_050, 44_100, 1, 2, 1.0);
+        for _ in 0..22_050 {
+            resampler.source.push_back(0.25);
+        }
+        let mut frame = [0.0_f32; 2];
+        let mut frames = 0_usize;
+        while resampler.front_frames() > 0 {
+            frame.fill(0.0);
+            resampler.sample_into(&mut frame);
+            assert_eq!(frame, [0.25, 0.25]);
+            resampler.advance();
+            frames += 1;
+        }
+        assert_eq!(frames, 44_100);
     }
 
     #[test]

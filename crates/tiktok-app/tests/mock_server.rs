@@ -5,6 +5,7 @@
 //! production crate has no server and no listener. The fixtures are the saved
 //! public samples, and the tests assert the same shapes the binary renders.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use tiktok_app::{
@@ -579,6 +580,73 @@ async fn a_transport_failure_is_a_redacted_network_state() {
             assert!(!message.contains("foryou"));
         }
         other => panic!("expected Network, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn load_more_filters_seen_ids_and_in_page_duplicates() {
+    let server = MockServer::start().await;
+    let html = "<html><body><script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\" \
+        type=\"application/json\">{\"__DEFAULT_SCOPE__\":{\"webapp.foryou.video\":{\
+        \"itemList\":[{\"id\":\"100\"},{\"id\":\"100\"},{\"id\":\"200\"}],\
+        \"hasMore\":true}}}</script></body></html>";
+    Mock::given(method("GET"))
+        .and(path("/foryou"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html; charset=utf-8")
+                .set_body_string(html),
+        )
+        .mount(&server)
+        .await;
+    let client = test_client(&server);
+    let service = LiveFeedService::new(client.clone(), Box::new(DefaultCapabilityMap));
+
+    let mut seen = HashSet::new();
+    seen.insert("100".to_owned());
+    let more = service.load_more(&seen).await.expect("load more");
+    assert_eq!(
+        more.items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["200"]
+    );
+    assert!(more.has_more);
+
+    seen.insert("200".to_owned());
+    let none = service.load_more(&seen).await.expect("no fresh items");
+    assert!(none.items.is_empty());
+    assert!(!none.has_more);
+
+    match LiveFeedService::new(client, Box::new(ClosedMap))
+        .load_more(&seen)
+        .await
+    {
+        Err(AppError::Gated {
+            capability: Capability::FeedSample,
+            ..
+        }) => {}
+        other => panic!("expected Gated FeedSample, got {other:?}"),
+    }
+
+    let challenge_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/foryou"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html; charset=utf-8")
+                .set_body_bytes(fixture("root_browser.body.txt")),
+        )
+        .mount(&challenge_server)
+        .await;
+    let challenge_client = test_client(&challenge_server);
+    match LiveFeedService::new(challenge_client, Box::new(DefaultCapabilityMap))
+        .load_more(&seen)
+        .await
+    {
+        Err(AppError::Blocked { barrier, .. }) => assert_eq!(barrier, Barrier::WafChallenge),
+        other => panic!("expected Blocked WafChallenge, got {other:?}"),
     }
 }
 

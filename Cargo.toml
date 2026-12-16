@@ -54,7 +54,7 @@ winresource = { version = "0.1.34", default-features = false }
 
 
 # Spikes
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 egui = "0.38"
 openh264 = "0.9.10"
 png = "0.18"

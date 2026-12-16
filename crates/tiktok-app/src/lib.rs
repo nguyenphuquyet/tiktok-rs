@@ -11,7 +11,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use tiktok_core::{Availability, Barrier, Capability, CapabilityMap};
 use tiktok_media::Movie;
 use tiktok_parser::{
-    CommentPage, FeedPage, OEmbed, ParseError, ProfileHeader, SuggestionPage, parse_comments,
+    CommentPage, FeedPage, Item, OEmbed, ParseError, ProfileHeader, SuggestionPage, parse_comments,
     parse_foryou_html, parse_oembed, parse_profile_html, parse_suggestions,
 };
 use tiktok_web::{
@@ -330,6 +330,14 @@ impl FeedService {
     }
 }
 
+/// One load-more attempt for the live feed: only items whose id has not been
+/// seen before, plus whether the page suggests further fetches may yield more.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeedMore {
+    pub items: Vec<Item>,
+    pub has_more: bool,
+}
+
 /// The live `/foryou` service.
 pub struct LiveFeedService {
     client: AnonymousClient,
@@ -342,6 +350,32 @@ impl LiveFeedService {
     }
 
     pub async fn load(&self) -> Result<FeedPage, AppError> {
+        self.fetch_page().await
+    }
+
+    /// Extend the feed by re-fetching `/foryou`. The SSR page carries no cursor,
+    /// so this is a fresh public read; items already seen are filtered out by
+    /// `item.id` and duplicates within the page are dropped too. A WAF
+    /// challenge still surfaces as `AppError::Blocked { barrier: WafChallenge }`.
+    pub async fn load_more(&self, seen_ids: &HashSet<String>) -> Result<FeedMore, AppError> {
+        let page = self.fetch_page().await?;
+        let mut seen: HashSet<String> = seen_ids.clone();
+        let mut items = Vec::new();
+        let mut fresh_all = false;
+        for item in page.items {
+            if item.id.is_empty() {
+                continue;
+            }
+            if seen.insert(item.id.clone()) {
+                fresh_all = true;
+                items.push(item);
+            }
+        }
+        let has_more = fresh_all && page.has_more.unwrap_or(true);
+        Ok(FeedMore { items, has_more })
+    }
+
+    async fn fetch_page(&self) -> Result<FeedPage, AppError> {
         ensure_available(self.map.as_ref(), Capability::FeedSample)?;
         let url = foryou_url(self.client.base()).map_err(|_| policy_error())?;
         let fetch = self.client.get(url).await?;

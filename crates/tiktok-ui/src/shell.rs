@@ -309,6 +309,8 @@ pub struct PlaybackAudioUi {
     pub latency_ms: f32,
     pub underruns: u64,
     pub pcm_frames: u64,
+    /// Sink/decoder diagnostic, e.g. why the null sink was used.
+    pub error: Option<String>,
 }
 
 /// Where the bytes behind the active clip came from. The binary pushes this;
@@ -393,19 +395,36 @@ fn audio_tooltip(language: Language, snapshot: &PlaybackUiSnapshot) -> String {
     } else {
         language.pick("đồng hồ thời gian", "wall clock")
     };
-    format!(
+    let output = match audio.output.as_str() {
+        "device" => language.pick("loa thiết bị", "device speaker"),
+        "silent" => language.pick("im lặng (null sink)", "silent (null sink)"),
+        value if value.starts_with("silent (device unavailable)") => language.pick(
+            "im lặng (không mở được thiết bị)",
+            "silent (device unavailable)",
+        ),
+        "off" => language.pick("tắt", "off"),
+        other => other,
+    };
+    let mut note = format!(
         "{}: {} · {} Hz · {} ch · {} {} · {} · {:.0} ms · {} {:.1} s",
         language.pick("Âm thanh", "Audio"),
         audio.codec,
         audio.sample_rate_hz,
         audio.channels,
         language.pick("xuất", "output"),
-        audio.output,
+        output,
         clock,
         audio.latency_ms,
         language.pick("đã giải mã", "decoded"),
         audio.pcm_frames as f64 / f64::from(audio.sample_rate_hz.max(1)),
-    )
+    );
+    if let Some(error) = &audio.error {
+        note.push_str(&format!(
+            " · {}: {error}",
+            language.pick("lỗi thiết bị", "device error")
+        ));
+    }
+    note
 }
 
 /// One decoded RGBA frame delivered by the binary. The shell uploads it to an
@@ -474,6 +493,16 @@ pub struct Shell {
     pub feed: Vec<FeedCard>,
     pub feed_state: CapabilityState,
     pub feed_error: Option<String>,
+    /// A background live-feed load-more request is in flight.
+    feed_loading_more: bool,
+    /// The live feed reported no further fresh items.
+    feed_more_exhausted: bool,
+    /// Honest load-more failure (for example a WAF challenge).
+    feed_more_error: Option<String>,
+    /// Short status shown after a load-more attempt.
+    feed_more_status: Option<String>,
+    /// One-shot intent consumed by the binary to start a load-more job.
+    feed_more_requested: bool,
     pub search_query: String,
     pub status_message: Option<String>,
     pub comments_open: bool,
@@ -765,6 +794,11 @@ impl Shell {
             feed: Vec::new(),
             feed_state: CapabilityState::Empty("no fixture loaded"),
             feed_error: None,
+            feed_loading_more: false,
+            feed_more_exhausted: false,
+            feed_more_error: None,
+            feed_more_status: None,
+            feed_more_requested: false,
             search_query: String::new(),
             status_message: None,
             comments_open: false,
@@ -830,6 +864,11 @@ impl Shell {
         self.play_index = 0;
         self.last_viewed_item = None;
         self.expanded_captions.clear();
+        self.feed_loading_more = false;
+        self.feed_more_exhausted = false;
+        self.feed_more_error = None;
+        self.feed_more_status = None;
+        self.feed_more_requested = false;
         self.pager = Pager::new(feed.len().saturating_sub(1));
         self.pager.set_reduced_motion(self.theme.reduced_motion);
         self.feed_state = if feed.is_empty() {
@@ -838,6 +877,71 @@ impl Shell {
             state_for(self.map.as_ref(), Capability::FeedSample)
         };
         self.feed = feed;
+    }
+
+    /// Consume the one-shot load-more request raised when the viewer reaches
+    /// the last card. The binary turns it into a background live fetch.
+    pub fn take_feed_more_request(&mut self) -> bool {
+        std::mem::take(&mut self.feed_more_requested)
+    }
+
+    /// Mark the background load-more state. While loading, the end-of-feed
+    /// trigger is suppressed and stale status/error labels are cleared.
+    pub fn set_feed_loading_more(&mut self, loading: bool) {
+        self.feed_loading_more = loading;
+        if loading {
+            self.feed_more_error = None;
+            self.feed_more_status = None;
+        }
+    }
+
+    /// Append newly fetched cards, dropping ids already in the feed (and
+    /// duplicates inside the batch). Returns how many cards were added and
+    /// extends the pager so the new items are reachable by scroll/keys.
+    pub fn append_feed(&mut self, cards: Vec<FeedCard>) -> usize {
+        let mut added = 0;
+        for card in cards {
+            if card.id.is_empty() || self.feed.iter().any(|existing| existing.id == card.id) {
+                continue;
+            }
+            self.feed.push(card);
+            added += 1;
+        }
+        if added > 0 {
+            self.pager.set_max_index(self.feed.len().saturating_sub(1));
+            self.feed_more_exhausted = false;
+            self.feed_more_error = None;
+        }
+        added
+    }
+
+    /// Complete a load-more attempt. When the source reports no continuation,
+    /// the shell shows an honest "no more" status instead of retrying forever.
+    pub fn finish_feed_more(&mut self, has_more: bool, status: Option<String>) {
+        self.feed_loading_more = false;
+        self.feed_more_requested = false;
+        self.feed_more_error = None;
+        self.feed_more_exhausted = !has_more;
+        self.feed_more_status = status.or_else(|| {
+            if has_more {
+                None
+            } else {
+                Some(match self.language {
+                    Language::Vi => "Không còn video mới để tải".to_owned(),
+                    Language::En => "No more new videos to load".to_owned(),
+                })
+            }
+        });
+    }
+
+    /// Record why load-more failed. Automatic retries stay suppressed while
+    /// the viewer remains on the last card, so a WAF challenge is not hammered.
+    pub fn fail_feed_more(&mut self, message: impl Into<String>) {
+        self.feed_loading_more = false;
+        self.feed_more_requested = false;
+        self.feed_more_exhausted = false;
+        self.feed_more_status = None;
+        self.feed_more_error = Some(message.into());
     }
 
     pub fn map(&self) -> &dyn CapabilityMap {
@@ -2432,6 +2536,24 @@ impl Shell {
         }
 
         let index = self.pager.nearest_index();
+        // End-of-feed trigger: reaching the last card raises one background
+        // load-more request. Failures and exhausted feeds suppress the trigger
+        // so a WAF challenge or a fixed fixture is never hammered in a loop.
+        let at_last = index + 1 >= self.feed.len();
+        if at_last
+            && !self.feed_loading_more
+            && !self.feed_more_requested
+            && !self.feed_more_exhausted
+            && self.feed_more_error.is_none()
+        {
+            self.feed_more_requested = true;
+        }
+        if !at_last && !self.feed_loading_more {
+            self.feed_more_error = None;
+        }
+        if self.feed_loading_more || self.feed_more_requested {
+            ui.ctx().request_repaint_after(BACKGROUND_POLL);
+        }
         let active_id = self.feed[index].id.clone();
         let mut accent = None;
         for neighbour in [
@@ -2698,6 +2820,42 @@ impl Shell {
                 let text_pos = chip.min + Vec2::new(9.0, 5.0);
                 stage_painter.galley(text_pos, galley, Color32::WHITE);
             }
+        }
+
+        // Feed load-more status, below the media badge: a pending hint, the
+        // last outcome, or an honest error (for example a WAF challenge).
+        let feed_more_note: Option<(String, Color32)> = if self.feed_loading_more {
+            Some((
+                l.pick("Đang tải thêm video…", "Loading more videos…")
+                    .to_owned(),
+                Color32::from_white_alpha(230),
+            ))
+        } else if let Some(error) = &self.feed_more_error {
+            let mut message = error.clone();
+            if message.chars().count() > 96 {
+                message = message.chars().take(95).collect::<String>() + "…";
+            }
+            Some((
+                format!(
+                    "{}: {message}",
+                    l.pick("Không tải thêm được", "Could not load more")
+                ),
+                theme.colours.warn,
+            ))
+        } else {
+            self.feed_more_status
+                .as_ref()
+                .map(|status| (status.clone(), Color32::from_white_alpha(220)))
+        };
+        if let Some((label, color)) = feed_more_note {
+            let galley = stage_painter.layout_no_wrap(label, crate::theme::medium(11.0), color);
+            let chip = Rect::from_min_size(
+                egui::pos2(stage.left() + 18.0, stage.top() + 44.0),
+                galley.size() + Vec2::new(18.0, 10.0),
+            );
+            stage_painter.rect_filled(chip, theme.radii.full, Color32::from_black_alpha(160));
+            let text_pos = chip.min + Vec2::new(9.0, 5.0);
+            stage_painter.galley(text_pos, galley, color);
         }
 
         // Caption block, bottom-left, 56 px above the stage bottom (12 px above
@@ -4993,6 +5151,7 @@ mod tests {
                 latency_ms: 12.0,
                 underruns: 0,
                 pcm_frames: 132_300,
+                error: None,
             }),
             source: None,
             audio_error: None,
@@ -5883,6 +6042,100 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("a fixture caption"), "{text}");
+    }
+
+    #[test]
+    fn feed_more_triggers_once_at_last_item_and_renders_status() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        let _ = frame_text(&context, &mut shell, 0.0);
+        assert!(!shell.take_feed_more_request());
+
+        shell.pager.jump_to(1);
+        let text = frame_text(&context, &mut shell, 0.02);
+        assert!(shell.take_feed_more_request());
+        assert!(!text.contains("Loading more videos"), "{text}");
+
+        // Once the binary marks the request in flight, no duplicate is raised
+        // and the pending chip is painted.
+        shell.set_feed_loading_more(true);
+        let text = frame_text(&context, &mut shell, 0.04);
+        assert!(!shell.take_feed_more_request());
+        assert!(text.contains("Loading more videos"), "{text}");
+
+        // Exhaustion shows the localized default status and stops triggering.
+        shell.finish_feed_more(false, None);
+        let text = frame_text(&context, &mut shell, 0.06);
+        assert!(!shell.take_feed_more_request());
+        assert!(text.contains("No more new videos to load"), "{text}");
+
+        // A failure is honest and suppresses retries while on the last card.
+        shell.fail_feed_more("Blocked by WAF challenge");
+        let text = frame_text(&context, &mut shell, 0.08);
+        assert!(!shell.take_feed_more_request());
+        assert!(text.contains("Could not load more"), "{text}");
+        assert!(text.contains("Blocked by WAF challenge"), "{text}");
+
+        // Moving back to an earlier card clears the error and re-arms end-of-feed.
+        shell.pager.jump_to(0);
+        let _ = frame_text(&context, &mut shell, 0.10);
+        assert!(shell.feed_more_error.is_none());
+        shell.pager.jump_to(1);
+        let _ = frame_text(&context, &mut shell, 0.12);
+        assert!(shell.take_feed_more_request());
+    }
+
+    #[test]
+    fn append_feed_dedupes_and_extends_pager() {
+        let mut shell = Shell::new(feed());
+        let added = shell.append_feed(vec![
+            card("7693113599358864647", "duplicate"),
+            card("fresh-id", "carol"),
+            card("fresh-id", "carol-again"),
+        ]);
+        assert_eq!(added, 1);
+        assert_eq!(shell.feed.len(), 3);
+        assert_eq!(shell.pager.max_index(), 2);
+        assert_eq!(shell.feed[2].author_handle, "carol");
+
+        shell.finish_feed_more(false, None);
+        let added = shell.append_feed(vec![card("second-fresh", "dave")]);
+        assert_eq!(added, 1);
+        assert_eq!(shell.feed.len(), 4);
+        assert_eq!(shell.pager.max_index(), 3);
+        assert!(!shell.feed_more_exhausted);
+    }
+
+    #[test]
+    fn audio_tooltip_reports_sink_state_and_device_error() {
+        let id = "7697248772358769938";
+        let mut snapshot = playback_snapshot(id, 0.0, 3.0, true);
+        snapshot.audio.as_mut().expect("audio").output = "device".to_owned();
+        let note = audio_tooltip(Language::En, &snapshot);
+        assert!(note.contains("device speaker"), "{note}");
+        assert!(!note.contains("device error"), "{note}");
+
+        snapshot.audio.as_mut().expect("audio").output = "silent".to_owned();
+        let note = audio_tooltip(Language::Vi, &snapshot);
+        assert!(note.contains("im lặng (null sink)"), "{note}");
+
+        {
+            let audio = snapshot.audio.as_mut().expect("audio");
+            audio.output = "silent (device unavailable)".to_owned();
+            audio.error = Some("no output device".to_owned());
+        }
+        let note = audio_tooltip(Language::En, &snapshot);
+        assert!(note.contains("silent (device unavailable)"), "{note}");
+        assert!(note.contains("device error: no output device"), "{note}");
+
+        {
+            let audio = snapshot.audio.as_mut().expect("audio");
+            audio.output = "off".to_owned();
+            audio.error = None;
+        }
+        let note = audio_tooltip(Language::Vi, &snapshot);
+        assert!(note.contains("tắt"), "{note}");
     }
 
     #[test]

@@ -64,6 +64,72 @@ pub struct AudioTrack {
     pub config: Vec<u8>,
 }
 
+/// Parsed AAC AudioSpecificConfig, including explicit or implicit SBR/PS
+/// signalling. `sample_rate`/`channels` in [`AudioTrack`] describe the decoded
+/// output (e.g. HE-AACv2 at 44.1 kHz stereo); the decoder consumes the clean
+/// AAC-LC core configuration derived here (e.g. 22.05 kHz mono).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AacConfig {
+    /// Initial audio object type from the ASC (2 LC, 5 SBR, 29 PS, ...).
+    pub object_type: u8,
+    /// Core audio object type (2 = AAC-LC for the streams this crate plays).
+    pub core_object_type: u8,
+    pub core_sample_rate: u32,
+    pub core_channels: u16,
+    /// Original channelConfiguration nibble (1 mono, 2 stereo, ...).
+    pub channel_config: u8,
+    pub output_sample_rate: u32,
+    pub output_channels: u16,
+    /// Core frame length in samples (1024 for long frames).
+    pub samples: u16,
+    pub sbr_present: bool,
+    pub ps_present: bool,
+}
+
+impl AacConfig {
+    /// Container-level codec label shown in the UI.
+    pub fn codec_label(&self) -> &'static str {
+        if self.ps_present {
+            "HE-AACv2"
+        } else if self.sbr_present {
+            "HE-AAC"
+        } else if self.core_object_type == 2 {
+            "AAC-LC"
+        } else {
+            "AAC"
+        }
+    }
+
+    /// Build a clean AAC-LC AudioSpecificConfig for the core stream so a
+    /// decoder that does not implement SBR/PS can decode the native core.
+    pub fn clean_lc_asc(&self) -> Option<Vec<u8>> {
+        if self.core_object_type != 2 || self.samples != 1024 || self.channel_config == 0 {
+            return None;
+        }
+        if self.core_sample_rate == 0 || self.core_sample_rate >= (1 << 24) {
+            return None;
+        }
+        let mut writer = BitWriter::new();
+        writer.write_bits(2, 5); // AAC-LC
+        match RATES.iter().position(|&rate| rate == self.core_sample_rate) {
+            Some(index) => writer.write_bits(index as u32, 4),
+            None => {
+                writer.write_bits(15, 4);
+                writer.write_bits(self.core_sample_rate, 24);
+            }
+        }
+        writer.write_bits(u32::from(self.channel_config), 4);
+        // GASpecificConfig: frameLengthFlag=0 (1024), dependsOnCoreCoder=0,
+        // extensionFlag=0.
+        writer.write_bits(0, 3);
+        Some(writer.finish())
+    }
+}
+
+const RATES: [u32; 13] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Movie {
     pub video: VideoTrack,
@@ -814,7 +880,8 @@ fn parse_audio_track(
         // are valid; otherwise it is not playable and is omitted.
         return Err(MediaError::Unsupported("non-AAC audio track"));
     }
-    let channels = be_u16(bytes, entry_start + 24).ok_or(MediaError::Malformed("mp4a channels"))?;
+    let mut channels =
+        be_u16(bytes, entry_start + 24).ok_or(MediaError::Malformed("mp4a channels"))?;
     let mut sample_rate =
         be_u32(bytes, entry_start + 32).ok_or(MediaError::Malformed("mp4a sample rate"))? >> 16;
     let mut codec = "AAC";
@@ -822,18 +889,15 @@ fn parse_audio_track(
     let entry_children = child_boxes(bytes, entry_start + 36, entry_end, 6)?;
     if let Some(esds) = entry_children.iter().find(|header| &header.kind == b"esds")
         && let Some(asc) = parse_esds_asc(&bytes[esds.payload_start..esds.end])
-        && let Some((asc_rate, asc_channels, object_type)) = parse_audio_specific_config(asc)
+        && let Some(aac) = parse_aac_config(asc)
     {
-        if asc_rate != 0 {
-            sample_rate = asc_rate;
+        if aac.output_sample_rate != 0 {
+            sample_rate = aac.output_sample_rate;
         }
-        if asc_channels != 0 {
-            // Prefer the container channel count when it is non-zero.
-            let _ = asc_channels;
+        if aac.output_channels != 0 {
+            channels = aac.output_channels;
         }
-        if object_type == 2 {
-            codec = "AAC-LC";
-        }
+        codec = aac.codec_label();
         config.extend_from_slice(asc);
     }
     let tables = parse_sample_tables(bytes, children, timescale)?;
@@ -909,23 +973,144 @@ fn descriptor_length(bytes: &[u8], mut cursor: usize) -> Option<(u32, usize)> {
     None
 }
 
-fn parse_audio_specific_config(bytes: &[u8]) -> Option<(u32, u8, u8)> {
+pub fn parse_aac_config(bytes: &[u8]) -> Option<AacConfig> {
     let mut reader = BitReader::new(bytes.to_vec());
-    let mut object_type = reader.read_bits(5)? as u8;
-    if object_type == 31 {
-        object_type = 32 + reader.read_bits(6)? as u8;
+    let object_type = read_audio_object_type(&mut reader)?;
+    let initial_rate = read_sampling_frequency(&mut reader)?;
+    if initial_rate == 0 {
+        return None;
     }
-    let rate_index = reader.read_bits(4)? as usize;
-    const RATES: [u32; 13] = [
-        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
-    ];
-    let sample_rate = if rate_index == 15 {
-        reader.read_bits(24)?
+    let channel_config = reader.read_bits(4)? as u8;
+    let core_channels = channels_for_config(channel_config)?;
+    let mut core_object_type = object_type;
+    let mut output_rate = initial_rate;
+    let mut sbr_present = false;
+    let mut ps_present = false;
+    if matches!(object_type, 5 | 29) {
+        // Explicit HE-AAC / HE-AACv2 signalling: the first samplingFrequency
+        // is the core rate, extensionSamplingFrequency is the output rate and
+        // the next audioObjectType is the core codec (normally AAC-LC).
+        sbr_present = true;
+        ps_present = object_type == 29;
+        let extension_rate = read_sampling_frequency(&mut reader)?;
+        if extension_rate != 0 {
+            output_rate = extension_rate;
+        }
+        let core_aot = read_audio_object_type(&mut reader)?;
+        if core_aot == 22 {
+            let _ = reader.read_bits(4)?;
+        }
+        core_object_type = core_aot;
+    }
+    let samples = if is_ga_object_type(core_object_type) {
+        let short_frame = reader.read_bits(1)?;
+        let depends_on_core = reader.read_bits(1)?;
+        if depends_on_core == 1 {
+            let _ = reader.read_bits(14)?;
+        }
+        let extension_flag = reader.read_bits(1)?;
+        if extension_flag == 1 {
+            if matches!(core_object_type, 17 | 19 | 20 | 23) {
+                let _ = reader.read_bits(3)?;
+            }
+            let extension_flag3 = reader.read_bits(1)?;
+            if extension_flag3 == 1 {
+                return None;
+            }
+        }
+        if matches!(core_object_type, 6 | 20) {
+            let _ = reader.read_bits(3)?;
+        }
+        if short_frame == 1 { 960 } else { 1024 }
     } else {
-        *RATES.get(rate_index)?
+        return None;
     };
-    let channels = reader.read_bits(4)? as u8;
-    Some((sample_rate, channels, object_type))
+    if !matches!(object_type, 5 | 29) && reader.remaining_bits() >= 16 {
+        // Implicit backwards-compatible signalling: syncExtensionType 0x2B7
+        // followed by extensionAudioObjectType 5 (SBR), sbrPresentFlag,
+        // extensionSamplingFrequency and optionally 0x548/psPresentFlag.
+        let sync = reader.read_bits(11)?;
+        if sync == 0x2B7 {
+            let extension_type = read_audio_object_type(&mut reader)?;
+            match extension_type {
+                5 => {
+                    let present = reader.read_bits(1)?;
+                    if present == 1 {
+                        sbr_present = true;
+                        let extension_rate = read_sampling_frequency(&mut reader)?;
+                        if extension_rate != 0 {
+                            output_rate = extension_rate;
+                        }
+                        if reader.remaining_bits() >= 12 {
+                            let ps_sync = reader.read_bits(11)?;
+                            if ps_sync == 0x548 {
+                                let ps = reader.read_bits(1)?;
+                                if ps == 1 {
+                                    ps_present = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                29 => {
+                    sbr_present = true;
+                    ps_present = true;
+                    let present = reader.read_bits(1)?;
+                    if present == 1 {
+                        let extension_rate = read_sampling_frequency(&mut reader)?;
+                        if extension_rate != 0 {
+                            output_rate = extension_rate;
+                        }
+                    }
+                    let _ = reader.read_bits(4);
+                }
+                _ => {}
+            }
+        }
+    }
+    let output_channels = if ps_present { 2 } else { core_channels as u16 };
+    Some(AacConfig {
+        object_type,
+        core_object_type,
+        core_sample_rate: initial_rate,
+        core_channels: core_channels as u16,
+        channel_config,
+        output_sample_rate: output_rate,
+        output_channels,
+        samples,
+        sbr_present,
+        ps_present,
+    })
+}
+
+fn read_audio_object_type(reader: &mut BitReader) -> Option<u8> {
+    let value = reader.read_bits(5)?;
+    if value == 31 {
+        Some(32 + reader.read_bits(6)? as u8)
+    } else {
+        Some(value as u8)
+    }
+}
+
+fn read_sampling_frequency(reader: &mut BitReader) -> Option<u32> {
+    let index = reader.read_bits(4)? as usize;
+    if index == 15 {
+        reader.read_bits(24)
+    } else {
+        RATES.get(index).copied()
+    }
+}
+
+fn channels_for_config(config: u8) -> Option<u8> {
+    match config {
+        1..=6 => Some(config),
+        7 => Some(8),
+        _ => None,
+    }
+}
+
+fn is_ga_object_type(object_type: u8) -> bool {
+    matches!(object_type, 1 | 2 | 3 | 6 | 17 | 19 | 20 | 21 | 22 | 23)
 }
 
 struct BitReader {
@@ -936,6 +1121,10 @@ struct BitReader {
 impl BitReader {
     fn new(data: Vec<u8>) -> Self {
         Self { data, bit: 0 }
+    }
+
+    fn remaining_bits(&self) -> usize {
+        self.data.len().saturating_mul(8).saturating_sub(self.bit)
     }
 
     fn read_bits(&mut self, count: u32) -> Option<u32> {
@@ -950,6 +1139,37 @@ impl BitReader {
             value = (value << 1) | u32::from((byte >> shift) & 1);
         }
         Some(value)
+    }
+}
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    bit: usize,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            bit: 0,
+        }
+    }
+
+    fn write_bits(&mut self, value: u32, count: u32) {
+        for shift in (0..count).rev() {
+            let index = self.bit / 8;
+            if index == self.bytes.len() {
+                self.bytes.push(0);
+            }
+            if (value >> shift) & 1 != 0 {
+                self.bytes[index] |= 1 << (7 - (self.bit % 8));
+            }
+            self.bit += 1;
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.bytes
     }
 }
 
@@ -1053,6 +1273,55 @@ mod tests {
         let mut bad = bytes.clone();
         bad[0..4].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(Movie::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn parses_aac_lc_and_explicit_he_aac_configurations() {
+        let lc = parse_aac_config(&[0x12, 0x10]).expect("AAC-LC config");
+        assert_eq!(lc.codec_label(), "AAC-LC");
+        assert_eq!((lc.core_sample_rate, lc.core_channels), (44_100, 2));
+        assert_eq!((lc.output_sample_rate, lc.output_channels), (44_100, 2));
+        assert!(!lc.sbr_present && !lc.ps_present);
+        assert_eq!(lc.clean_lc_asc(), Some(vec![0x12, 0x10]));
+
+        let sbr = parse_aac_config(&[0x2B, 0x8A, 0x08, 0x00]).expect("HE-AAC config");
+        assert_eq!(sbr.codec_label(), "HE-AAC");
+        assert_eq!((sbr.core_sample_rate, sbr.core_channels), (22_050, 1));
+        assert_eq!((sbr.output_sample_rate, sbr.output_channels), (44_100, 1));
+        assert!(sbr.sbr_present && !sbr.ps_present);
+        assert_eq!(sbr.clean_lc_asc(), Some(vec![0x13, 0x88]));
+
+        let ps = parse_aac_config(&[0xEB, 0x8A, 0x08, 0x00]).expect("HE-AACv2 config");
+        assert_eq!(ps.codec_label(), "HE-AACv2");
+        assert_eq!((ps.core_sample_rate, ps.core_channels), (22_050, 1));
+        assert_eq!((ps.output_sample_rate, ps.output_channels), (44_100, 2));
+        assert!(ps.sbr_present && ps.ps_present);
+        assert_eq!(ps.clean_lc_asc(), Some(vec![0x13, 0x88]));
+    }
+
+    #[test]
+    fn parses_implicit_sbr_and_ps_sync_extension() {
+        let mut writer = BitWriter::new();
+        writer.write_bits(2, 5); // AAC-LC
+        writer.write_bits(7, 4); // 22050 Hz core
+        writer.write_bits(1, 4); // mono core
+        writer.write_bits(0, 3); // GA flags
+        writer.write_bits(0x2B7, 11);
+        writer.write_bits(5, 5); // SBR
+        writer.write_bits(1, 1); // sbrPresentFlag
+        writer.write_bits(4, 4); // 44100 Hz extension rate
+        writer.write_bits(0x548, 11);
+        writer.write_bits(1, 1); // psPresentFlag
+        let bytes = writer.finish();
+        let config = parse_aac_config(&bytes).expect("implicit HE-AACv2 config");
+        assert_eq!(config.codec_label(), "HE-AACv2");
+        assert_eq!((config.core_sample_rate, config.core_channels), (22_050, 1));
+        assert_eq!(
+            (config.output_sample_rate, config.output_channels),
+            (44_100, 2)
+        );
+        assert!(config.sbr_present && config.ps_present);
+        assert_eq!(config.clean_lc_asc(), Some(vec![0x13, 0x88]));
     }
 
     #[test]
