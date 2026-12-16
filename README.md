@@ -8,7 +8,7 @@
     <a href="https://github.com/nguyenphuquyet/tiktok-rs/releases/latest"><img src="https://img.shields.io/github/v/release/nguyenphuquyet/tiktok-rs?style=flat-square&color=fe2c55" alt="Bản phát hành mới nhất"></a>
     <a href="https://github.com/nguyenphuquyet/tiktok-rs/releases"><img src="https://img.shields.io/github/downloads/nguyenphuquyet/tiktok-rs/total?style=flat-square&color=fe2c55" alt="Lượt tải"></a>
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-333?style=flat-square" alt="Nền tảng">
-    <img src="https://img.shields.io/badge/phase-6-fe2c55?style=flat-square" alt="Giai đoạn 6">
+    <img src="https://img.shields.io/badge/phase-7-fe2c55?style=flat-square" alt="Giai đoạn 7">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-UNLICENSED-333?style=flat-square" alt="Giấy phép: UNLICENSED"></a>
   </p>
 
@@ -82,12 +82,14 @@ Sự đánh đổi này là có chủ đích: tiktok-rs chỉ đọc những gì
 - **Đã lưu, đã thích và lịch sử xem:** lưu trong SQLite trên thiết bị (`library_items`), chỉ cục bộ, không cần phiên và không đồng bộ máy chủ. Sidebar **Đã lưu / Lịch sử** có ba mục, nút bỏ lưu/bỏ thích và nút xóa lịch sử xem.
 - **Tìm kiếm cục bộ:** trang Tìm kiếm lọc ngay các mục đã lưu, đã thích, đã xem và đã cache trên thiết bị (bỏ dấu tiếng Việt, không phân biệt hoa thường) song song với gợi ý thịnh hành công khai.
 - **Phím tắt:** `Space` phát/tạm dừng, `↑`/`↓` hoặc `J`/`K` mục trước/sau, `←`/`→` lùi/tiến 5 giây, `M` tắt/bật tiếng, `L` thích/bỏ thích cục bộ, `C` bình luận, `H` ẩn/hiện chữ, `F` toàn màn hình, `?` mở bảng trợ giúp phím tắt, `Esc` đóng lớp phủ/bình luận/trạng thái. `Alt+←/→` lùi/tiến lịch sử route, `G` mở thư viện token, `Ctrl+K` tập trung ô tìm kiếm, `Tab` chuyển tiêu điểm với vòng focus rõ ràng. Phím tắt không kích hoạt khi đang gõ trong ô tìm kiếm.
-- **Biểu tượng cửa sổ:** `assets/icon/icon-256.png` được nhúng và đặt qua `ViewportBuilder::with_icon`, nên thanh tiêu đề và taskbar Windows hiển thị đúng biểu tượng.
+- **Biểu tượng và bản phát hành Windows:** `crates/tiktok-rs/build.rs` tạo file `.ico` nhiều độ phân giải (16/24/32/48/64/128/256 px) từ `assets/icon/icon-256.png` và nhúng vào binary qua `winresource`, nên Explorer và taskbar hiển thị đúng biểu tượng; cửa sổ vẫn đặt biểu tượng qua `ViewportBuilder::with_icon`. Bản release dùng subsystem GUI của Windows (`windows_subsystem = "windows"`), nên không mở cửa sổ console khi chạy trực tiếp, trong khi `--help`, `--version`, `--caps`, `--bench` và các lệnh headless vẫn in ra terminal/pipe bình thường.
+- **Tạm dừng tĩnh:** khi clip đã dừng ở trạng thái ổn định, worker giải mã và luồng âm thanh ngủ trên condvar thay vì thăm dò liên tục, và shell ngừng yêu cầu repaint cho tới khi có input, khung xem trước hoặc job nền cần đánh thức. Lúc đang phát, thời gian chờ được giới hạn để đồng hồ và vòng lặp vẫn chính xác.
+- **Bộ nhớ ổn định:** ảnh bìa đã giải mã nằm trong cache LRU có giới hạn (64 mục và 32 MiB) và được chia sẻ giữa prefetch N+1 với dịch vụ media; shell chỉ giữ art, ảnh bìa, frame chờ và texture video của mục đang hoạt động cùng một mục mỗi bên.
 
 **Desktop và phạm vi**
 - **Giao diện và ngôn ngữ:** sáng và tối, panel kính với phương án đặc khi tắt, giảm chuyển động, và giao diện tiếng Việt/tiếng Anh.
 - **Bench headless:** `--media-bench`, `--memory-bench`, `--bench` và `--live-probe` chạy không cần màn hình hay GPU, nên các số trong báo cáo tái lập được.
-- **Đóng gói phát hành:** một workflow build tối ưu cho Windows, Linux và macOS, chỉ đóng gói binary, `README.md` và `LICENSE`.
+- **Đóng gói phát hành:** một workflow build tối ưu (`strip = "symbols"`, Windows MSVC liên kết CRT tĩnh) cho Windows, Linux và macOS, kiểm tra chính xác nội dung tar và chạy thử `--version`, chỉ đóng gói binary, `README.md` và `LICENSE`.
 
 ## Ảnh chụp
 
@@ -237,10 +239,14 @@ Workspace có fixture và test tất định, nên lần chạy test mặc đị
 - `tiktok-web`: nối tiếp `Range`, kiểm tra `Content-Range`, hủy, trần byte và
   allow-list host, chạy với `wiremock`.
 - `tiktok-app`: cache hit không cần socket, stream → cache → dùng lại chỉ một
-  request, `403`, container hỏng, hủy, trần kích thước và `LibraryService` cục bộ.
+  request, `403`, container hỏng, hủy, trần kích thước, cache ảnh bìa có giới
+  hạn LRU và `LibraryService` cục bộ.
+- `tiktok-media`: phát/seek/lặp/tốc độ, âm thanh AAC-LC, hàng đợi frame có
+  giới hạn và tạm dừng/đánh thức worker cùng null sink bằng condvar.
 - `tiktok-ui`: nhãn nguồn phát, panel cache, các test tương tác shell sẵn có,
   phím tắt (kể cả chặn khi đang gõ), bảng trợ giúp `?`, thư viện đã lưu/lịch sử
-  và tìm kiếm cục bộ, chạy qua các frame `egui` headless.
+  và tìm kiếm cục bộ, không repaint khi đang dừng ổn định, cửa sổ cache theo
+  mục đang xem, chạy qua các frame `egui` headless.
 
 `cargo test` in ra số lượng thực tế. Báo cáo triển khai và gói nghiên cứu nằm
 trên máy phát triển và không thuộc repository này.
@@ -253,6 +259,10 @@ trên máy phát triển và không thuộc repository này.
 - Giai đoạn 6 ở đây là thư viện cục bộ, tìm kiếm cục bộ, phím tắt và biểu tượng
   cửa sổ; phần polish/accessibility rộng hơn của roadmap vẫn để sau. Chi tiết
   nằm trong `implementation/PHASE6_REPORT.md` cục bộ (ngoài repository).
+- Giai đoạn 7 ở đây là subsystem GUI và biểu tượng `.ico` nhiều độ phân giải
+  cho binary Windows, tạm dừng tĩnh không repaint/thăm dò, giới hạn bộ nhớ ảnh
+  bìa/texture, và đóng gói release kiểm chứng nội dung. Chi tiết nằm trong
+  `implementation/PHASE7_REPORT.md` cục bộ (ngoài repository).
 - Media nằm trong thư mục cache của nền tảng (`%LOCALAPPDATA%\tiktok-rs\cache\media`
   trên Windows, `$XDG_CACHE_HOME/tiktok-rs/media` trên Linux,
   `~/Library/Caches/tiktok-rs/media` trên macOS).

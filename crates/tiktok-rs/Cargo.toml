@@ -32,3 +32,7 @@ unicode-normalization.workspace = true
 eframe = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 memory-stats = "1.2"
+
+[build-dependencies]
+png = { workspace = true }
+winresource = { workspace = true }

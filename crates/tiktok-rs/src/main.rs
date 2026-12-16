@@ -1,6 +1,10 @@
-//! Phase 6 binary: the desktop shell, a local-only SQLite saved/liked/watch
+//! Phase 7 binary: the desktop shell, a local-only SQLite saved/liked/watch
 //! library, keyboard shortcuts, the anonymous read data plane, streaming media
-//! through a bounded disk cache, and the native H.264/AAC-LC pipeline.
+//! through a bounded disk cache, and the native H.264/AAC-LC pipeline. Release
+//! builds are a native Windows GUI subsystem executable with an embedded
+//! multi-resolution icon and no console window; pausing settles the audio/video
+//! workers and the shell stops repainting until input or background work wakes
+//! it.
 //!
 //! The default run tries the public anonymous reads (For You, cover
 //! thumbnails, comments, the `@tiktok` profile header, suggestions and
@@ -17,6 +21,10 @@
 //! `--memory-bench` are headless either way. AAC-LC audio is decoded and sent to
 //! the host output, or to a real-time null sink when no device exists.
 
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
@@ -64,7 +72,7 @@ use tiktok_platform::{AppPaths, InstanceLock, PlatformError};
 use tiktok_ui::{CacheStatusUi, PlaybackAudioUi, PlaybackSourceUi, PlaybackUiSnapshot};
 
 const HELP: &str = "\
-tiktok-rs — Phase 6 desktop shell (local library, shortcuts, streaming media cache + anonymous public reads)
+tiktok-rs — Phase 7 desktop shell (native Windows GUI/icon, idle pause, local library, streaming media cache + anonymous public reads)
 
 USAGE:
     tiktok-rs [--offline] [--fixture <path>] [--media <path> | --no-media]
@@ -1960,7 +1968,7 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     };
     app.refresh_library();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("tiktok-rs — Phase 6")
+        .with_title("tiktok-rs — Phase 7")
         .with_inner_size([options.size.0 as f32, options.size.1 as f32])
         .with_min_inner_size([960.0, 640.0])
         .with_decorations(false);
@@ -2600,6 +2608,8 @@ impl MediaRuntime {
                     source: self.source,
                     audio_error: snapshot.audio_error.clone(),
                     error: snapshot.error.clone(),
+                    preview_pending: snapshot.preview_pending,
+                    background_pending: self.jobs.active.is_some() || self.jobs.prefetch.is_some(),
                 }));
             }
         } else {
@@ -2622,6 +2632,8 @@ impl MediaRuntime {
                     source: self.source,
                     audio_error: None,
                     error: self.error.clone(),
+                    preview_pending: false,
+                    background_pending: self.jobs.active.is_some() || self.jobs.prefetch.is_some(),
                 }));
             } else {
                 shell.set_playback_ui(None);
@@ -2634,10 +2646,9 @@ impl MediaRuntime {
                 Err(error) => println!("cache=clear-failed({})", error_category(&error)),
             }
             self.refresh_cache_status(shell);
-        } else if self
-            .cache_checked
-            .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(2))
-        {
+        } else if self.cache_checked.is_none() {
+            // Refresh occupancy once at startup and after job completion/clear;
+            // idle frames do not poll the cache on a timer.
             self.refresh_cache_status(shell);
         }
     }

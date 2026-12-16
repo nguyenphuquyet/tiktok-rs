@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,9 @@ pub const MIN_READY_FRAMES: usize = 2;
 pub const MAX_READY_FRAMES: usize = 32;
 /// Tolerance in milliseconds when selecting a frame to present.
 const PRESENT_TOLERANCE_MS: i64 = 18;
+/// Bounded worker wait while playing/looping so clock milestones (end of
+/// clip, loop restart) are noticed even when no frame is taken.
+const PLAYING_POLL: Duration = Duration::from_millis(50);
 
 /// Audio track metadata parsed from the container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +72,11 @@ pub struct PlaybackSnapshot {
     pub duration_ms: u64,
     pub playing: bool,
     pub ended: bool,
+    /// While paused, a seek preview frame is still decoding or waiting to be
+    /// taken by the UI.
+    pub preview_pending: bool,
+    /// The engine is playing but the frame queue is empty (initial load or
+    /// after an underrun); a settled paused engine is not buffering.
     pub buffering: bool,
     pub queue_len: usize,
     pub max_queue: usize,
@@ -113,6 +121,7 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
+    signal: Condvar,
 }
 
 impl Shared {
@@ -120,6 +129,32 @@ impl Shared {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Park the worker until a control changes the state or the bounded
+    /// timeout expires. The state guard is held while the worker decides to
+    /// wait and released atomically by the condvar, so notifications sent
+    /// under the same mutex cannot be lost.
+    fn wait<'a>(
+        &self,
+        guard: std::sync::MutexGuard<'a, State>,
+        timeout: Option<Duration>,
+    ) -> std::sync::MutexGuard<'a, State> {
+        match timeout {
+            Some(timeout) => match self.signal.wait_timeout(guard, timeout) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            },
+            None => match self.signal.wait(guard) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            },
+        }
+    }
+
+    /// Wake the worker after a state change. Callers hold the state lock.
+    fn notify(&self) {
+        self.signal.notify_all();
     }
 }
 
@@ -400,6 +435,7 @@ impl PlaybackEngine {
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
+            signal: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
@@ -418,12 +454,16 @@ impl PlaybackEngine {
         let mut state = self.shared.lock();
         sync_clock(&mut state, now);
         let audio_status = state.audio_clock.as_ref().map(AudioControl::status);
-        PlaybackSnapshot {
+        let snapshot = PlaybackSnapshot {
             position_ms: current_position(&state, now),
             duration_ms: state.duration_ms,
             playing: state.playing,
             ended: state.ended,
-            buffering: state.queue.is_empty() && !state.ended && state.error.is_none(),
+            preview_pending: !state.playing && (state.preview_decode || state.awaiting_preview),
+            buffering: state.playing
+                && state.queue.is_empty()
+                && !state.ended
+                && state.error.is_none(),
             queue_len: state.queue.len(),
             max_queue: state.max_queue,
             decoded_frames: state.decoded_frames,
@@ -435,7 +475,9 @@ impl PlaybackEngine {
             audio_error: state.audio_error.clone(),
             generation: state.generation,
             error: state.error.clone(),
-        }
+        };
+        self.shared.notify();
+        snapshot
     }
 
     pub fn set_playing(&self, playing: bool) {
@@ -486,6 +528,7 @@ impl PlaybackEngine {
                 control.set_playing(false);
             }
         }
+        self.shared.notify();
     }
 
     pub fn toggle_playing(&self) -> bool {
@@ -515,6 +558,7 @@ impl PlaybackEngine {
             control.seek_ms(target);
             state.audio_master = true;
         }
+        self.shared.notify();
     }
 
     pub fn seek_fraction(&self, fraction: f32) {
@@ -534,6 +578,7 @@ impl PlaybackEngine {
         }
         rebase_clock(&mut state, now);
         state.speed = speed;
+        self.shared.notify();
     }
 
     /// Set the output gain (0.0–1.0). Applied with a short ramp by the sink.
@@ -551,7 +596,9 @@ impl PlaybackEngine {
     }
 
     pub fn set_loop(&self, enabled: bool) {
-        self.shared.lock().loop_enabled = enabled;
+        let mut state = self.shared.lock();
+        state.loop_enabled = enabled;
+        self.shared.notify();
     }
 
     pub fn position_ms(&self) -> u64 {
@@ -570,32 +617,38 @@ impl PlaybackEngine {
         let now = Instant::now();
         let mut state = self.shared.lock();
         sync_clock(&mut state, now);
-        if !state.playing && state.awaiting_preview {
+        let frame = if !state.playing && state.awaiting_preview {
             if let Some(frame) = state.queue.pop_front() {
                 state.awaiting_preview = false;
                 state.preview_decode = false;
-                return Some(frame);
+                Some(frame)
+            } else {
+                None
             }
-            return None;
-        }
-        let position = current_position(&state, now) as i64;
-        let tolerance = if state.playing {
-            PRESENT_TOLERANCE_MS
         } else {
-            1
+            let position = current_position(&state, now) as i64;
+            let tolerance = if state.playing {
+                PRESENT_TOLERANCE_MS
+            } else {
+                1
+            };
+            let mut chosen: Option<Frame> = None;
+            while let Some(front) = state.queue.front() {
+                if front.pts_ms > position + tolerance {
+                    break;
+                }
+                let frame = state.queue.pop_front().expect("front checked");
+                if chosen.is_some() {
+                    state.dropped_frames += 1;
+                }
+                chosen = Some(frame);
+            }
+            chosen
         };
-        let mut chosen: Option<Frame> = None;
-        while let Some(front) = state.queue.front() {
-            if front.pts_ms > position + tolerance {
-                break;
-            }
-            let frame = state.queue.pop_front().expect("front checked");
-            if chosen.is_some() {
-                state.dropped_frames += 1;
-            }
-            chosen = Some(frame);
+        if frame.is_some() {
+            self.shared.notify();
         }
-        chosen
+        frame
     }
 
     /// Stop the worker and join it. Idempotent.
@@ -606,6 +659,7 @@ impl PlaybackEngine {
             if let Some(control) = &state.audio_clock {
                 control.set_playing(false);
             }
+            self.shared.notify();
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -631,21 +685,24 @@ fn worker_loop(movie: Movie, bytes: Arc<[u8]>, shared: Arc<Shared>) {
             Stop,
             Reset(u64),
             Step,
-            Wait,
+            /// Park on the condvar: indefinitely while paused with nothing to
+            /// decode, or for a bounded poll while playing/looping.
+            Wait(Option<Duration>),
         }
+        let mut guard = shared.lock();
         let action = {
-            let mut state = shared.lock();
+            let state = &mut *guard;
             if state.closed {
                 Action::Stop
             } else {
-                sync_clock(&mut state, now);
+                sync_clock(state, now);
                 if let Some(target) = state.seek_request.take() {
                     current_generation = state.generation;
                     Action::Reset(target)
                 } else if state.loop_enabled
                     && state.playing
                     && state.duration_ms > 0
-                    && current_position(&state, now) >= state.duration_ms
+                    && current_position(state, now) >= state.duration_ms
                 {
                     // Loop restart: reset the clock and cursor while keeping
                     // the playing state. The old decode generation is
@@ -669,7 +726,7 @@ fn worker_loop(movie: Movie, bytes: Arc<[u8]>, shared: Arc<Shared>) {
                     }
                     Action::Reset(0)
                 } else if state.error.is_some() {
-                    Action::Wait
+                    Action::Wait(wait_timeout(state))
                 } else if cursor.is_none() {
                     current_generation = state.generation;
                     Action::Reset(0)
@@ -683,25 +740,32 @@ fn worker_loop(movie: Movie, bytes: Arc<[u8]>, shared: Arc<Shared>) {
                     if has_room && (pending || (wants && can_decode)) {
                         Action::Step
                     } else {
-                        Action::Wait
+                        Action::Wait(wait_timeout(state))
                     }
                 }
             }
         };
         match action {
             Action::Stop => break,
-            Action::Wait => thread::sleep(Duration::from_millis(4)),
-            Action::Reset(target) => match Cursor::new(&movie, target, &bytes) {
-                Ok(new_cursor) => cursor = Some(new_cursor),
-                Err(error) => {
-                    let mut state = shared.lock();
-                    if current_generation == state.generation {
-                        state.error = Some(error.to_string());
+            Action::Wait(timeout) => {
+                let _guard = shared.wait(guard, timeout);
+            }
+            Action::Reset(target) => {
+                drop(guard);
+                match Cursor::new(&movie, target, &bytes) {
+                    Ok(new_cursor) => cursor = Some(new_cursor),
+                    Err(error) => {
+                        let mut state = shared.lock();
+                        if current_generation == state.generation {
+                            state.error = Some(error.to_string());
+                            shared.notify();
+                        }
+                        cursor = None;
                     }
-                    cursor = None;
                 }
-            },
+            }
             Action::Step => {
+                drop(guard);
                 let Some(active) = cursor.as_mut() else {
                     continue;
                 };
@@ -748,6 +812,12 @@ fn worker_loop(movie: Movie, bytes: Arc<[u8]>, shared: Arc<Shared>) {
             }
         }
     }
+}
+
+/// While playing, poll for clock milestones; while paused, sleep until a
+/// control wakes the worker.
+fn wait_timeout(state: &State) -> Option<Duration> {
+    state.playing.then_some(PLAYING_POLL)
 }
 
 #[cfg(test)]

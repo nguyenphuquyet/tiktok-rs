@@ -11,7 +11,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -446,12 +446,73 @@ pub fn decode_cover(bytes: &[u8]) -> Result<DecodedPoster, AppError> {
     })
 }
 
+/// Decoded RGBA poster cache caps. A 1080x1920 poster is ~8 MiB, so the byte
+/// budget bounds the steady-state memory far tighter than the entry count.
+const POSTER_MEMORY_ENTRIES: usize = 64;
+const POSTER_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Bounded LRU cache of decoded posters, ordered by last use.
+#[derive(Default)]
+struct PosterMemory {
+    entries: HashMap<String, DecodedPoster>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl PosterMemory {
+    fn get(&mut self, key: &str) -> Option<DecodedPoster> {
+        let poster = self.entries.get(key)?.clone();
+        self.touch(key);
+        Some(poster)
+    }
+
+    fn touch(&mut self, key: &str) {
+        if let Some(position) = self.order.iter().position(|entry| entry == key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key.to_owned());
+    }
+
+    fn insert(&mut self, key: String, poster: DecodedPoster) {
+        let size = poster.rgba.len();
+        if size > POSTER_MEMORY_BYTES {
+            return;
+        }
+        if let Some(previous) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(previous.rgba.len());
+            if let Some(position) = self.order.iter().position(|entry| entry == &key) {
+                self.order.remove(position);
+            }
+        }
+        self.entries.insert(key.clone(), poster);
+        self.order.push_back(key);
+        self.bytes += size;
+        while self.entries.len() > POSTER_MEMORY_ENTRIES || self.bytes > POSTER_MEMORY_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(evicted.rgba.len());
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 /// Fetch, decode and cache cover thumbnails. Repeats hit the memory map, then
 /// the SQLite asset cache, and never contact the network again.
 pub struct ThumbnailService {
     client: AnonymousClient,
     store: Option<Arc<Mutex<Store>>>,
-    memory: Mutex<HashMap<String, DecodedPoster>>,
+    memory: Mutex<PosterMemory>,
 }
 
 impl ThumbnailService {
@@ -460,7 +521,7 @@ impl ThumbnailService {
         Self {
             client,
             store,
-            memory: Mutex::new(HashMap::new()),
+            memory: Mutex::new(PosterMemory::default()),
         }
     }
 
@@ -479,7 +540,6 @@ impl ThumbnailService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&key)
-            .cloned()
         {
             return Ok(poster);
         }
@@ -626,14 +686,18 @@ pub struct MediaService {
     client: Option<AnonymousClient>,
     cache: Option<Arc<Mutex<MediaCache>>>,
     limits: MediaLimits,
+    /// Shared decoded-poster cache so prefetched covers hit the memory cache.
+    thumbnails: Option<Arc<ThumbnailService>>,
 }
 
 impl MediaService {
     pub fn new(client: AnonymousClient, cache: Option<Arc<Mutex<MediaCache>>>) -> Self {
+        let thumbnails = Some(Arc::new(ThumbnailService::new(client.clone())));
         Self {
             client: Some(client),
             cache,
             limits: MediaLimits::DEFAULT,
+            thumbnails,
         }
     }
 
@@ -644,6 +708,7 @@ impl MediaService {
             client: None,
             cache,
             limits: MediaLimits::DEFAULT,
+            thumbnails: None,
         }
     }
 
@@ -802,11 +867,8 @@ impl MediaService {
     /// Fetch and decode one cover through the same identity-free client.
     /// Used by the bounded N+1 prefetch; errors are not interesting to it.
     pub async fn cover(&self, url: &str, fetched_at: u64) -> Option<DecodedPoster> {
-        let client = self.client.as_ref()?.clone();
-        ThumbnailService::new(client)
-            .fetch_cover(url, fetched_at)
-            .await
-            .ok()
+        let thumbnails = self.thumbnails.as_ref()?;
+        thumbnails.fetch_cover(url, fetched_at).await.ok()
     }
 
     pub fn cache_usage(&self) -> Option<MediaCacheUsage> {
@@ -1219,6 +1281,37 @@ mod tests {
             decode_cover(b"not an image"),
             Err(AppError::Image(_))
         ));
+    }
+
+    #[test]
+    fn poster_memory_is_bounded_and_lru() {
+        let mut memory = PosterMemory::default();
+        let poster = || DecodedPoster {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 4],
+        };
+        for index in 0..POSTER_MEMORY_ENTRIES + 4 {
+            memory.insert(format!("k{index}"), poster());
+        }
+        assert_eq!(memory.len(), POSTER_MEMORY_ENTRIES);
+        assert_eq!(memory.bytes(), POSTER_MEMORY_ENTRIES * 4);
+        assert!(!memory.entries.contains_key("k0"));
+        assert!(memory.get("k4").is_some());
+        memory.insert("fresh".to_owned(), poster());
+        assert_eq!(memory.len(), POSTER_MEMORY_ENTRIES);
+        assert!(memory.entries.contains_key("k4"));
+        assert!(!memory.entries.contains_key("k5"));
+
+        memory.insert("oversize".to_owned(), poster());
+        let oversized = DecodedPoster {
+            width: 1,
+            height: 1,
+            rgba: vec![0; POSTER_MEMORY_BYTES + 4],
+        };
+        memory.insert("too-big".to_owned(), oversized);
+        assert!(!memory.entries.contains_key("too-big"));
+        assert_eq!(memory.len(), POSTER_MEMORY_ENTRIES);
     }
 
     #[test]

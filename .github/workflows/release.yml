@@ -33,14 +33,17 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             binary: tiktok-rs.exe
+            rustflags: "-C target-feature=+crt-static"
           - name: linux-x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             binary: tiktok-rs
+            rustflags: ""
           - name: macos-aarch64
             os: macos-14
             target: aarch64-apple-darwin
             binary: tiktok-rs
+            rustflags: ""
     steps:
       - uses: actions/checkout@v4
 
@@ -72,6 +75,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked --features window --target ${{ matrix.target }} -p tiktok-rs
 
       - name: Package binary, LICENSE and README
@@ -88,7 +93,26 @@ jobs:
           cp LICENSE "$staging/LICENSE"
           cp README.md "$staging/README.md"
           # Fixtures, captures and research material are never redistributed.
-          (cd dist && tar -czf "tiktok-rs-${NAME}.tar.gz" "tiktok-rs-${NAME}")
+          # Archive exactly the three staged files (no directory entries).
+          members=(
+            "tiktok-rs-${NAME}/${BINARY}"
+            "tiktok-rs-${NAME}/LICENSE"
+            "tiktok-rs-${NAME}/README.md"
+          )
+          tar -czf "dist/tiktok-rs-${NAME}.tar.gz" -C dist "${members[@]}"
+          actual="$(tar -tzf "dist/tiktok-rs-${NAME}.tar.gz" | LC_ALL=C sort)"
+          expected="$(printf '%s\n' "${members[@]}" | LC_ALL=C sort)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::unexpected archive members for ${NAME}"
+            printf 'actual:\n%s\nexpected:\n%s\n' "$actual" "$expected"
+            exit 1
+          fi
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          tar -xzf "dist/tiktok-rs-${NAME}.tar.gz" -C "$smoke"
+          "$smoke/tiktok-rs-${NAME}/${BINARY}" --version
+          rm -rf "$smoke"
+          trap - EXIT
           ls -l "dist/tiktok-rs-${NAME}.tar.gz"
 
       - name: Upload workflow artifact

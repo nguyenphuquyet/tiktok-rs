@@ -12,6 +12,7 @@
 //! callback path.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use egui::{
     Align, Align2, Color32, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
@@ -368,6 +369,10 @@ pub struct PlaybackUiSnapshot {
     /// Why audio was disabled while video still plays, if it was.
     pub audio_error: Option<String>,
     pub error: Option<String>,
+    /// A paused seek/preview frame has been requested but not delivered yet.
+    pub preview_pending: bool,
+    /// Background media/cover jobs are still in flight and need polling.
+    pub background_pending: bool,
 }
 
 /// Human-readable sink/clock diagnostics for the control-bar tooltip.
@@ -425,6 +430,12 @@ struct VideoFrameArt {
 
 /// Ambient accent is re-sampled from decoded frames at most twice a second.
 const VIDEO_ACCENT_INTERVAL_MS: i64 = 500;
+/// Feed neighbours whose decoded art/posters/textures stay resident. The
+/// active card plus one on each side keeps scroll transitions warm while
+/// bounding texture memory to a small constant window.
+const CACHE_WINDOW_RADIUS: usize = 1;
+/// Background media/cover job poll period while the player is settled paused.
+const BACKGROUND_POLL: Duration = Duration::from_millis(50);
 
 /// Environment strings supplied by the binary. The UI does not reach into the
 /// OS itself.
@@ -2169,9 +2180,9 @@ impl Shell {
                     if expanded {
                         let version = match l {
                             Language::Vi => {
-                                format!("v{} · giai đoạn 6", self.environment.version)
+                                format!("v{} · giai đoạn 7", self.environment.version)
                             }
-                            Language::En => format!("v{} · phase 6", self.environment.version),
+                            Language::En => format!("v{} · phase 7", self.environment.version),
                         };
                         let session = l.pick("Phiên ẩn danh", "Anonymous session");
                         ui.add(
@@ -2277,9 +2288,9 @@ impl Shell {
                 ui.label(
                     RichText::new(match l {
                         Language::Vi => {
-                            format!("v{} · giai đoạn 6", self.environment.version)
+                            format!("v{} · giai đoạn 7", self.environment.version)
                         }
-                        Language::En => format!("v{} · phase 6", self.environment.version),
+                        Language::En => format!("v{} · phase 7", self.environment.version),
                     })
                     .size(12.0)
                     .color(theme.colours.text_secondary),
@@ -2431,6 +2442,19 @@ impl Shell {
             }
         }
 
+        // Keep only the active window's decoded art/posters/textures resident.
+        let keep_from = index.saturating_sub(CACHE_WINDOW_RADIUS);
+        let keep_to = (index + CACHE_WINDOW_RADIUS).min(self.feed.len() - 1);
+        let keep: HashSet<&str> = self.feed[keep_from..=keep_to]
+            .iter()
+            .map(|card| card.id.as_str())
+            .collect();
+        self.art.retain(|id, _| keep.contains(id.as_str()));
+        self.posters.retain(|id, _| keep.contains(id.as_str()));
+        self.video_pending
+            .retain(|id, _| keep.contains(id.as_str()));
+        self.video_frames.retain(|id, _| keep.contains(id.as_str()));
+
         let card = self.feed[index].clone();
         if self.last_viewed_item.as_deref() != Some(card.id.as_str()) {
             self.last_viewed_item = Some(card.id.clone());
@@ -2446,6 +2470,7 @@ impl Shell {
             .playback_ui
             .clone()
             .filter(|snapshot| snapshot.item_id == card.id);
+        let mut add_fixture_repaint = false;
         let (duration, position, playing, ended) = if let Some(snapshot) = &external {
             let duration = if snapshot.duration_s > 0.0 {
                 snapshot.duration_s
@@ -2469,7 +2494,7 @@ impl Shell {
                         self.play_position_s %= card_duration;
                     }
                 }
-                ui.ctx().request_repaint();
+                add_fixture_repaint = true;
             }
             (
                 card_duration,
@@ -2478,14 +2503,20 @@ impl Shell {
                 false,
             )
         };
-        if external.is_some() {
-            ui.ctx().request_repaint();
+        if let Some(snapshot) = &external {
             if ended && self.auto_advance && self.pager.advance(1, now) {
                 self.snap_started_ms = Some(now);
                 // The next item auto-plays; the binary rebuilds the engine for
                 // it on the following frame.
                 self.playing = true;
             }
+            if snapshot.playing || snapshot.preview_pending || (ended && self.auto_advance) {
+                ui.ctx().request_repaint();
+            } else if snapshot.background_pending {
+                ui.ctx().request_repaint_after(BACKGROUND_POLL);
+            }
+        } else if add_fixture_repaint {
+            ui.ctx().request_repaint();
         }
         let waiting_for_frame = external.as_ref().is_some_and(|snapshot| snapshot.buffering)
             && !self.video_frames.contains_key(&card.id);
@@ -4949,6 +4980,8 @@ mod tests {
             source: None,
             audio_error: None,
             error: None,
+            preview_pending: false,
+            background_pending: false,
         }
     }
 
@@ -5167,6 +5200,111 @@ mod tests {
         let text = frame_text(&context, &mut shell, 0.0);
         assert!(text.contains("Media cache"), "{text}");
         assert!(text.contains("No on-disk media cache"), "{text}");
+    }
+
+    #[test]
+    fn settled_paused_shell_requests_no_repaint_and_polls_only_background_work() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        let id = "7697248772358769938";
+        let mut snapshot = playback_snapshot(id, 1.0, 3.0, false);
+        shell.set_playback_ui(Some(snapshot.clone()));
+
+        let delay = |shell: &mut Shell, context: &egui::Context, time: f64| {
+            let raw = RawInput {
+                screen_rect: Some(screen()),
+                time: Some(time),
+                focused: true,
+                ..Default::default()
+            };
+            let mut output = context.run_ui(raw, |ui| shell.ui(ui));
+            output.textures_delta.clear();
+            output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|viewport| viewport.repaint_delay)
+                .unwrap_or(Duration::MAX)
+        };
+
+        // Warm up any one-time layout/theme transitions.
+        let _ = delay(&mut shell, &context, 0.0);
+        let _ = delay(&mut shell, &context, 1.0);
+        assert_eq!(
+            delay(&mut shell, &context, 2.0),
+            Duration::MAX,
+            "a settled paused player must not wake the event loop"
+        );
+
+        snapshot.background_pending = true;
+        shell.set_playback_ui(Some(snapshot.clone()));
+        let pending = delay(&mut shell, &context, 2.05);
+        assert!(
+            pending > Duration::ZERO && pending <= BACKGROUND_POLL,
+            "{pending:?}"
+        );
+
+        snapshot.background_pending = false;
+        snapshot.preview_pending = true;
+        shell.set_playback_ui(Some(snapshot.clone()));
+        assert_eq!(delay(&mut shell, &context, 2.1), Duration::ZERO);
+
+        snapshot.preview_pending = false;
+        snapshot.playing = true;
+        shell.set_playback_ui(Some(snapshot.clone()));
+        assert_eq!(delay(&mut shell, &context, 2.15), Duration::ZERO);
+
+        // Without an installed engine the fixture clock also rests when paused.
+        let mut fixture = Shell::new(feed());
+        fixture.playing = false;
+        let _ = delay(&mut fixture, &context, 3.0);
+        let _ = delay(&mut fixture, &context, 4.0);
+        assert_eq!(delay(&mut fixture, &context, 5.0), Duration::MAX);
+        fixture.playing = true;
+        assert_eq!(delay(&mut fixture, &context, 5.1), Duration::ZERO);
+    }
+
+    #[test]
+    fn feed_scrolling_prunes_decoded_art_posters_and_textures_to_the_active_window() {
+        let context = egui::Context::default();
+        let mut cards = Vec::new();
+        for index in 0..5 {
+            cards.push(card(&format!("item-{index}"), &format!("user{index}")));
+        }
+        let mut shell = Shell::new(cards);
+        shell.playing = false;
+        for index in 0..5 {
+            let id = format!("item-{index}");
+            assert!(shell.set_card_poster(&id, 2, 2, vec![index as u8; 16]));
+        }
+        assert!(shell.set_card_video_frame("item-0", 2, 2, vec![7; 16], 0));
+        frame(&context, &mut shell, 0.0, Vec::new());
+        assert!(shell.art.contains_key("item-0"));
+        assert!(shell.art.contains_key("item-1"));
+        assert!(!shell.art.contains_key("item-4"));
+        assert!(shell.video_frames.contains_key("item-0"));
+        let kept: HashSet<&str> = shell.posters.keys().map(String::as_str).collect();
+        assert_eq!(kept, HashSet::from(["item-0", "item-1"]));
+
+        shell.pager.jump_to(2);
+        for index in 0..5 {
+            let id = format!("item-{index}");
+            assert!(shell.set_card_poster(&id, 2, 2, vec![index as u8; 16]));
+        }
+        assert!(shell.set_card_video_frame("item-2", 2, 2, vec![9; 16], 0));
+        frame(&context, &mut shell, 0.1, Vec::new());
+        let kept: HashSet<&str> = shell.posters.keys().map(String::as_str).collect();
+        assert_eq!(kept, HashSet::from(["item-1", "item-2", "item-3"]));
+        assert!(shell.video_frames.contains_key("item-2"));
+        assert!(!shell.video_frames.contains_key("item-0"));
+
+        shell.pager.jump_to(4);
+        frame(&context, &mut shell, 0.2, Vec::new());
+        let kept: HashSet<&str> = shell.posters.keys().map(String::as_str).collect();
+        assert_eq!(kept, HashSet::from(["item-3"]));
+        let kept_art: HashSet<&str> = shell.art.keys().map(String::as_str).collect();
+        assert_eq!(kept_art, HashSet::from(["item-3", "item-4"]));
+        assert!(!shell.video_frames.contains_key("item-2"));
+        assert!(shell.video_pending.is_empty());
     }
 
     #[test]

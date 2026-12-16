@@ -20,7 +20,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -43,9 +43,9 @@ use crate::mp4::{AudioTrack, Movie};
 const BLOCK_FRAMES: usize = 512;
 /// Blocks in flight between the producer and the sink (~93 ms).
 const BLOCK_QUEUE: usize = 8;
-/// Producer polling period while a block is blocked or paused.
+/// Producer backpressure poll period while the sink queue is full.
 const PRODUCER_TICK: Duration = Duration::from_millis(3);
-/// Null-sink polling period.
+/// Null-sink pacing period while audio is actually playing.
 const NULL_TICK: Duration = Duration::from_millis(5);
 /// Gain ramp used to avoid clicks on pause, speed change and seek (seconds).
 const GAIN_RAMP_S: f32 = 0.008;
@@ -144,6 +144,11 @@ struct AudioShared {
     channels: AtomicU32,
     output: AtomicU8,
     error: Mutex<Option<String>>,
+    /// Idle gate: the producer and the null sink park on `signal` while
+    /// paused/closed instead of polling. Controls take `gate` before notifying
+    /// so a wake cannot slip between the waiter's condition check and wait.
+    gate: Mutex<()>,
+    signal: Condvar,
 }
 
 impl AudioShared {
@@ -169,7 +174,32 @@ impl AudioShared {
             channels: AtomicU32::new(u32::from(channels.max(1))),
             output: AtomicU8::new(output_code(output)),
             error: Mutex::new(None),
+            gate: Mutex::new(()),
+            signal: Condvar::new(),
         }
+    }
+
+    fn gate(&self) -> MutexGuard<'_, ()> {
+        self.gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn wait<'a>(&self, gate: MutexGuard<'a, ()>) -> MutexGuard<'a, ()> {
+        match self.signal.wait(gate) {
+            Ok(gate) => gate,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn notify_waiters(&self) {
+        let _gate = self.gate();
+        self.signal.notify_all();
+    }
+
+    fn close_request(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify_waiters();
     }
 
     fn output(&self) -> AudioOutput {
@@ -240,6 +270,7 @@ impl AudioShared {
         self.finished.store(false, Ordering::Relaxed);
         self.drained.store(false, Ordering::Relaxed);
         self.epoch.fetch_add(1, Ordering::Release);
+        self.notify_waiters();
     }
 
     fn position_anchor(&self) -> u64 {
@@ -296,6 +327,7 @@ impl AudioControl {
 
     pub fn set_playing(&self, playing: bool) {
         self.shared.paused.store(!playing, Ordering::Release);
+        self.shared.notify_waiters();
     }
 
     pub fn seek_ms(&self, target_ms: u64) {
@@ -465,7 +497,7 @@ impl AudioPipeline {
 
     /// Stop the sink and join every thread. Idempotent.
     pub fn close(&mut self) {
-        self.control.shared.closed.store(true, Ordering::Release);
+        self.control.shared.close_request();
         // Dropping the cpal stream stops the callback before the producer joins.
         match self.sink.take() {
             Some(AudioSink::Device(stream)) => drop(stream),
@@ -724,6 +756,25 @@ fn null_sink_loop(shared: Arc<AudioShared>, receiver: Receiver<Vec<f32>>) {
     let mut last = Instant::now();
     let mut epoch = shared.epoch.load(Ordering::Acquire);
     while !shared.closed.load(Ordering::Acquire) {
+        let current_epoch = shared.epoch.load(Ordering::Acquire);
+        if current_epoch != epoch {
+            epoch = current_epoch;
+            while receiver.try_recv().is_ok() {}
+            scratch.clear();
+            offset = 0;
+        }
+        if shared.paused.load(Ordering::Acquire) {
+            let gate = shared.gate();
+            if shared.paused.load(Ordering::Acquire)
+                && !shared.closed.load(Ordering::Acquire)
+                && shared.epoch.load(Ordering::Acquire) == epoch
+            {
+                let _gate = shared.wait(gate);
+            }
+            // Do not count the parked interval as played time on resume.
+            last = Instant::now();
+            continue;
+        }
         thread::sleep(NULL_TICK);
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(last);
@@ -735,7 +786,7 @@ fn null_sink_loop(shared: Arc<AudioShared>, receiver: Receiver<Vec<f32>>) {
             scratch.clear();
             offset = 0;
         }
-        if shared.paused.load(Ordering::Relaxed) {
+        if shared.paused.load(Ordering::Acquire) {
             continue;
         }
         let rate = shared.rate.load(Ordering::Relaxed).max(1);
@@ -817,8 +868,14 @@ fn producer_loop(
                 }
             }
         }
-        if shared.paused.load(Ordering::Relaxed) {
-            thread::sleep(PRODUCER_TICK);
+        if shared.paused.load(Ordering::Acquire) {
+            let gate = shared.gate();
+            if shared.paused.load(Ordering::Acquire)
+                && !shared.closed.load(Ordering::Acquire)
+                && shared.epoch.load(Ordering::Acquire) == epoch_seen
+            {
+                let _gate = shared.wait(gate);
+            }
             continue;
         }
         if let Some(block) = pending.take() {
@@ -829,7 +886,10 @@ fn producer_loop(
                     thread::sleep(PRODUCER_TICK);
                     continue;
                 }
-                Err(TrySendError::Disconnected(_)) => break,
+                Err(TrySendError::Disconnected(_)) => {
+                    shared.close_request();
+                    break;
+                }
             }
         }
         let Some(active) = state.as_mut() else {
@@ -850,7 +910,7 @@ fn producer_loop(
                     break;
                 }
                 Err(TrySendError::Disconnected(_)) => {
-                    shared.closed.store(true, Ordering::Release);
+                    shared.close_request();
                     break;
                 }
             }
