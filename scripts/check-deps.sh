@@ -42,7 +42,7 @@ check_edges tiktok-store
 check_edges tiktok-media
 check_edges tiktok-platform
 check_edges tiktok-telemetry
-check_edges tiktok-app tiktok-core tiktok-parser tiktok-store tiktok-web
+check_edges tiktok-app tiktok-core tiktok-parser tiktok-store tiktok-web tiktok-media
 check_edges tiktok-ui tiktok-core
 check_edges tiktok-rs tiktok-app tiktok-core tiktok-media tiktok-parser tiktok-platform tiktok-telemetry tiktok-ui
 

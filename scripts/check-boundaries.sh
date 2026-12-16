@@ -69,7 +69,7 @@ check_crate crates/tiktok-store
 check_crate crates/tiktok-media
 check_crate crates/tiktok-platform
 check_crate crates/tiktok-telemetry
-check_crate crates/tiktok-app tiktok-core tiktok-parser tiktok-store tiktok-web
+check_crate crates/tiktok-app tiktok-core tiktok-parser tiktok-store tiktok-web tiktok-media
 check_crate crates/tiktok-ui tiktok-core
 check_crate crates/tiktok-rs tiktok-app tiktok-core tiktok-media tiktok-parser tiktok-platform tiktok-telemetry tiktok-ui
 
