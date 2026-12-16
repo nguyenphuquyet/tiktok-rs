@@ -3036,6 +3036,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "tiktok-core",
+ "tiktok-media",
  "tiktok-parser",
  "tiktok-store",
  "tiktok-web",

@@ -26,8 +26,8 @@ pub mod widgets;
 
 pub use i18n::Language;
 pub use shell::{
-    CommentThread, CommentView, Environment, FeedCard, NavMode, PlaybackAudioUi,
-    PlaybackUiSnapshot, ProfileView, Shell, SuggestionView, VideoFrameData,
+    CacheStatusUi, CommentThread, CommentView, Environment, FeedCard, NavMode, PlaybackAudioUi,
+    PlaybackSourceUi, PlaybackUiSnapshot, ProfileView, Shell, SuggestionView, VideoFrameData,
 };
 pub use theme::{Theme, install_fonts};
 pub use tokens::ThemeMode;

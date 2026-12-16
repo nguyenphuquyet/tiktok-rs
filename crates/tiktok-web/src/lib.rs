@@ -12,12 +12,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 pub use reqwest::Url;
 use reqwest::header::{
-    ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, HeaderMap, LOCATION, RETRY_AFTER, SET_COOKIE,
+    ACCEPT, ACCEPT_LANGUAGE, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, HeaderMap,
+    LOCATION, RANGE, RETRY_AFTER, SET_COOKIE,
 };
 
 /// Upper bound on a response we are willing to buffer. The largest observed SSR
@@ -26,6 +28,33 @@ pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Upper bound on one cached media asset (a cover thumbnail is tens of KB).
 pub const MAX_ASSET_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default ceiling for one media fetch. TikTok clips are single-digit MiB; the
+/// cap is deliberately generous but finite so a hostile CDN cannot exhaust RAM.
+pub const MAX_MEDIA_BYTES: usize = 64 * 1024 * 1024;
+
+/// Tunable limits for a bounded media GET.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaLimits {
+    /// Maximum bytes accepted from one response.
+    pub max_bytes: usize,
+}
+
+impl MediaLimits {
+    pub const DEFAULT: Self = Self {
+        max_bytes: MAX_MEDIA_BYTES,
+    };
+
+    pub const fn with_max_bytes(max_bytes: usize) -> Self {
+        Self { max_bytes }
+    }
+}
+
+impl Default for MediaLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 /// Exact size of the challenge stub captured on 2026-12-14 (E01).
 pub const WAF_STUB_BYTES: usize = 1_462;
@@ -488,6 +517,278 @@ impl WebClient {
         }
         Ok(classify_asset(&url, status, &headers, content_type, &body))
     }
+
+    /// GET a media segment with an optional `Range: bytes=N-` resume, a hard
+    /// byte cap and cooperative cancellation.
+    ///
+    /// CDN requests never carry the page identity cookie. A `206` is only
+    /// treated as resumable when its `Content-Range` start matches
+    /// `resume_from`; anything else is surfaced as a full replacement body so
+    /// the caller can restart rather than splice corrupt media.
+    pub async fn get_media(
+        &self,
+        url: Url,
+        resume_from: u64,
+        limits: MediaLimits,
+        cancelled: &AtomicBool,
+    ) -> Result<MediaFetch, WebError> {
+        self.policy.check(&url)?;
+        if limits.max_bytes == 0 {
+            return Ok(MediaFetch::TooLarge {
+                url,
+                limit: 0,
+                observed: 0,
+            });
+        }
+
+        let request = self
+            .client
+            .get(url.clone())
+            .header(
+                ACCEPT,
+                "video/mp4,video/*;q=0.9,application/octet-stream;q=0.8,*/*;q=0.5",
+            )
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        let request = if resume_from > 0 {
+            request.header(RANGE, format!("bytes={resume_from}-"))
+        } else {
+            request
+        };
+
+        let mut response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                return Ok(MediaFetch::NetworkError {
+                    url,
+                    message: network_message(&error),
+                });
+            }
+        };
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let content_type = headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or(value).trim().to_owned());
+
+        let mut body = Vec::new();
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(MediaFetch::Cancelled {
+                    url,
+                    bytes: body.len(),
+                });
+            }
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let observed = body.len().saturating_add(chunk.len());
+                    if observed > limits.max_bytes {
+                        return Ok(MediaFetch::TooLarge {
+                            url,
+                            limit: limits.max_bytes,
+                            observed,
+                        });
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let resumed = status == 206
+                        && resume_from > 0
+                        && range_start(&headers) == Some(resume_from);
+                    return Ok(MediaFetch::Interrupted {
+                        url,
+                        status,
+                        bytes: body,
+                        resumed,
+                        message: network_message(&error),
+                    });
+                }
+            }
+        }
+
+        Ok(classify_media(
+            &url,
+            status,
+            &headers,
+            content_type,
+            body,
+            resume_from,
+        ))
+    }
+}
+
+/// The classified outcome of one bounded media GET.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaFetch {
+    Ok {
+        url: Url,
+        status: u16,
+        content_type: Option<String>,
+        bytes: Vec<u8>,
+        /// True only when a `206` continued exactly at the requested offset.
+        resumed: bool,
+        /// Total file size when the server disclosed it.
+        total: Option<u64>,
+    },
+    /// The stream broke after some bytes arrived; those bytes are retained so
+    /// the caller can resume with a `Range` request instead of restarting.
+    Interrupted {
+        url: Url,
+        status: u16,
+        bytes: Vec<u8>,
+        resumed: bool,
+        message: &'static str,
+    },
+    /// The caller's cancellation flag was set; no further bytes were read.
+    Cancelled {
+        url: Url,
+        bytes: usize,
+    },
+    Challenge {
+        url: Url,
+        bytes: usize,
+    },
+    RateLimited {
+        url: Url,
+        status: u16,
+        retry_after: Option<u64>,
+    },
+    Http {
+        url: Url,
+        status: u16,
+    },
+    Redirect {
+        url: Url,
+        status: u16,
+        location: Option<String>,
+    },
+    Empty {
+        url: Url,
+        status: u16,
+    },
+    TooLarge {
+        url: Url,
+        limit: usize,
+        observed: usize,
+    },
+    NetworkError {
+        url: Url,
+        message: &'static str,
+    },
+}
+
+impl MediaFetch {
+    pub fn url(&self) -> &Url {
+        match self {
+            MediaFetch::Ok { url, .. }
+            | MediaFetch::Interrupted { url, .. }
+            | MediaFetch::Cancelled { url, .. }
+            | MediaFetch::Challenge { url, .. }
+            | MediaFetch::RateLimited { url, .. }
+            | MediaFetch::Http { url, .. }
+            | MediaFetch::Redirect { url, .. }
+            | MediaFetch::Empty { url, .. }
+            | MediaFetch::TooLarge { url, .. }
+            | MediaFetch::NetworkError { url, .. } => url,
+        }
+    }
+}
+
+fn classify_media(
+    url: &Url,
+    status: u16,
+    headers: &HeaderMap,
+    content_type: Option<String>,
+    body: Vec<u8>,
+    resume_from: u64,
+) -> MediaFetch {
+    if is_waf_challenge(&body) {
+        return MediaFetch::Challenge {
+            url: url.clone(),
+            bytes: body.len(),
+        };
+    }
+    if (300..400).contains(&status) {
+        let location = headers
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        return MediaFetch::Redirect {
+            url: url.clone(),
+            status,
+            location,
+        };
+    }
+    if status == 429 {
+        return MediaFetch::RateLimited {
+            url: url.clone(),
+            status,
+            retry_after: retry_after(headers),
+        };
+    }
+    if !(200..300).contains(&status) {
+        // 403, 404, 416: the caller decides between restart and fallback.
+        return MediaFetch::Http {
+            url: url.clone(),
+            status,
+        };
+    }
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return MediaFetch::Empty {
+            url: url.clone(),
+            status,
+        };
+    }
+    let resumed = status == 206 && resume_from > 0 && range_start(headers) == Some(resume_from);
+    let total = if status == 206 {
+        content_range_total(headers)
+    } else {
+        content_length(headers)
+    };
+    MediaFetch::Ok {
+        url: url.clone(),
+        status,
+        content_type,
+        bytes: body,
+        resumed,
+        total,
+    }
+}
+
+/// Parse `Content-Range: bytes <start>-<end>/<total>` into `(start, total)`.
+/// `*` for the total is reported as `None`.
+fn parse_content_range(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
+    let value = headers.get(CONTENT_RANGE)?.to_str().ok()?.trim();
+    let rest = value.strip_prefix("bytes")?.trim_start();
+    let (range, total) = rest.split_once('/')?;
+    let (start, _end) = range.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let total = total.trim();
+    let total = if total == "*" {
+        None
+    } else {
+        Some(total.parse::<u64>().ok()?)
+    };
+    Some((start, total))
+}
+
+fn range_start(headers: &HeaderMap) -> Option<u64> {
+    parse_content_range(headers).map(|(start, _)| start)
+}
+
+fn content_range_total(headers: &HeaderMap) -> Option<u64> {
+    parse_content_range(headers).and_then(|(_, total)| total)
+}
+
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 /// The classified outcome of one media GET.
@@ -1246,5 +1547,220 @@ mod tests {
             .await
             .expect("fetch");
         assert!(matches!(outcome, Fetch::Ok { .. }));
+    }
+
+    #[tokio::test]
+    async fn media_range_resume_uses_206_and_reports_the_total() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v.mp4"))
+            .and(wiremock::matchers::header("range", "bytes=100-"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-type", "video/mp4")
+                    .insert_header("content-range", "bytes 100-199/200")
+                    .set_body_bytes(vec![7_u8; 100]),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WebClient::for_tests().expect("client");
+        let outcome = client
+            .get_media(
+                url(&format!("{}/v.mp4", server.uri())),
+                100,
+                MediaLimits::DEFAULT,
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("media");
+        match outcome {
+            MediaFetch::Ok {
+                status,
+                bytes,
+                resumed,
+                total,
+                content_type,
+                ..
+            } => {
+                assert_eq!(status, 206);
+                assert_eq!(bytes.len(), 100);
+                assert_eq!(bytes, vec![7_u8; 100]);
+                assert!(resumed);
+                assert_eq!(total, Some(200));
+                assert_eq!(content_type.as_deref(), Some("video/mp4"));
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn media_range_ignored_by_the_server_restarts_from_zero() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/full.mp4"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "video/mp4")
+                    .set_body_bytes(vec![b'A'; 50]),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WebClient::for_tests().expect("client");
+        let outcome = client
+            .get_media(
+                url(&format!("{}/full.mp4", server.uri())),
+                10,
+                MediaLimits::DEFAULT,
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("media");
+        match outcome {
+            MediaFetch::Ok {
+                bytes,
+                resumed,
+                total,
+                ..
+            } => {
+                assert_eq!(bytes.len(), 50);
+                assert!(!resumed, "a 200 is a full replacement, not a resume");
+                assert_eq!(total, Some(50));
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn media_403_and_416_are_http_states() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/expired.mp4"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("expired"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/satisfied.mp4"))
+            .respond_with(ResponseTemplate::new(416))
+            .mount(&server)
+            .await;
+
+        let client = WebClient::for_tests().expect("client");
+        for (path, expected) in [("/expired.mp4", 403_u16), ("/satisfied.mp4", 416)] {
+            let outcome = client
+                .get_media(
+                    url(&format!("{}{path}", server.uri())),
+                    5,
+                    MediaLimits::DEFAULT,
+                    &AtomicBool::new(false),
+                )
+                .await
+                .expect("media");
+            assert!(
+                matches!(outcome, MediaFetch::Http { status, .. } if status == expected),
+                "{path}: {outcome:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn media_challenge_is_classified_even_with_http_200() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/challenge.mp4"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(fixture("root_browser.body.txt")),
+            )
+            .mount(&server)
+            .await;
+        let client = WebClient::for_tests().expect("client");
+        let outcome = client
+            .get_media(
+                url(&format!("{}/challenge.mp4", server.uri())),
+                0,
+                MediaLimits::DEFAULT,
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("media");
+        assert!(
+            matches!(outcome, MediaFetch::Challenge { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn media_cancellation_stops_before_reading_the_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v.mp4"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![1_u8; 1_000]))
+            .mount(&server)
+            .await;
+        let client = WebClient::for_tests().expect("client");
+        let cancelled = AtomicBool::new(true);
+        let outcome = client
+            .get_media(
+                url(&format!("{}/v.mp4", server.uri())),
+                0,
+                MediaLimits::DEFAULT,
+                &cancelled,
+            )
+            .await
+            .expect("media");
+        assert!(
+            matches!(outcome, MediaFetch::Cancelled { bytes: 0, .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn media_body_is_capped_before_buffering() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/huge.mp4"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![3_u8; 64]))
+            .mount(&server)
+            .await;
+        let client = WebClient::for_tests().expect("client");
+        let outcome = client
+            .get_media(
+                url(&format!("{}/huge.mp4", server.uri())),
+                0,
+                MediaLimits::with_max_bytes(16),
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("media");
+        assert!(
+            matches!(
+                outcome,
+                MediaFetch::TooLarge {
+                    limit: 16,
+                    observed: 64,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn content_range_parser_accepts_only_bytes_ranges() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_RANGE, "bytes 0-9/100".parse().expect("header"));
+        assert_eq!(range_start(&headers), Some(0));
+        assert_eq!(content_range_total(&headers), Some(100));
+
+        headers.insert(CONTENT_RANGE, "bytes 5-9/*".parse().expect("header"));
+        assert_eq!(range_start(&headers), Some(5));
+        assert_eq!(content_range_total(&headers), None);
+
+        headers.insert(CONTENT_RANGE, "items 0-1/2".parse().expect("header"));
+        assert_eq!(range_start(&headers), None);
+
+        headers.insert(CONTENT_RANGE, "bytes nonsense".parse().expect("header"));
+        assert_eq!(range_start(&headers), None);
     }
 }

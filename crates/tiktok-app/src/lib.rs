@@ -13,21 +13,31 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use tiktok_core::{Availability, Barrier, Capability, CapabilityMap};
+use tiktok_media::Movie;
 use tiktok_parser::{
     CommentPage, FeedPage, OEmbed, ParseError, ProfileHeader, SuggestionPage, parse_comments,
     parse_foryou_html, parse_oembed, parse_profile_html, parse_suggestions,
 };
 use tiktok_web::{
-    AssetFetch, Fetch, HostPolicy, WebClient, comments_url, foryou_url, oembed_url, profile_url,
-    replies_url, suggestions_url, web_origin,
+    AssetFetch, Fetch, HostPolicy, MediaFetch, MediaLimits, WebClient, comments_url, foryou_url,
+    oembed_url, profile_url, replies_url, suggestions_url, web_origin,
 };
 
-pub use tiktok_store::{AssetRecord, Store, StoreError};
+pub use tiktok_store::{
+    AssetRecord, CachedMedia, MediaCache, MediaCacheUsage, MediaEntryRecord, MediaWrite, Store,
+    StoreError,
+};
 pub use tiktok_web::Url;
+
+/// Media fetches are retried at most this many times, and only to resume an
+/// interrupted stream with `Range`. A challenge, 403 or invalid container is
+/// terminal and never retried.
+pub const MAX_MEDIA_ATTEMPTS: u32 = 3;
 
 /// Meta key used to persist the anonymous identity the edge issued.
 pub const ANONYMOUS_IDENTITY_META: &str = "anonymous-identity";
@@ -69,6 +79,12 @@ pub enum AppError {
     Empty,
     #[error("response too large: {observed} bytes > {limit}")]
     TooLarge { observed: usize, limit: usize },
+    #[error("media is not a playable container: {0}")]
+    Media(String),
+    #[error("media cache failed: {0}")]
+    Cache(String),
+    #[error("media request was cancelled")]
+    Cancelled,
 }
 
 /// Open a persistent store at `path`.
@@ -226,6 +242,21 @@ impl AnonymousClient {
     pub async fn get_asset(&self, url: Url) -> Result<AssetFetch, AppError> {
         self.web
             .get_asset(url)
+            .await
+            .map_err(|error| AppError::Policy(error.to_string()))
+    }
+
+    /// Bounded media GET with `Range` resume and cooperative cancellation.
+    /// Like [`Self::get_asset`], it never carries the page identity.
+    pub async fn get_media(
+        &self,
+        url: Url,
+        resume_from: u64,
+        limits: MediaLimits,
+        cancelled: &AtomicBool,
+    ) -> Result<MediaFetch, AppError> {
+        self.web
+            .get_media(url, resume_from, limits, cancelled)
             .await
             .map_err(|error| AppError::Policy(error.to_string()))
     }
@@ -503,6 +534,300 @@ impl ThumbnailService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key, poster);
+    }
+}
+
+/// Where the active clip's bytes came from. The UI renders a localized chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaSource {
+    /// Fetched from the allow-listed CDN during this session.
+    Streaming,
+    /// Read from the bounded on-disk cache.
+    Cached,
+    /// The local fixture/poster stood in because streaming was unavailable.
+    LocalFallback,
+}
+
+impl MediaSource {
+    pub fn tag(self) -> &'static str {
+        match self {
+            MediaSource::Streaming => "streaming",
+            MediaSource::Cached => "cached",
+            MediaSource::LocalFallback => "local-fallback",
+        }
+    }
+}
+
+/// One resolved media payload for a feed item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaPayload {
+    pub item_id: String,
+    pub source: MediaSource,
+    pub bytes: Vec<u8>,
+    /// Set when the bytes were also written to the disk cache.
+    pub cache_path: Option<PathBuf>,
+}
+
+impl MediaPayload {
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
+/// Cache key: SHA-256 of item id + CDN host + path. The query string carries
+/// expiring signatures and is deliberately excluded, so a refreshed URL for the
+/// same clip still hits the same entry.
+pub fn media_cache_key(item_id: &str, url: &str) -> Option<String> {
+    let item_id = item_id.trim();
+    if item_id.is_empty() || item_id.len() > 128 {
+        return None;
+    }
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some(sha256_hex(&format!(
+        "{}\n{}\n{}",
+        item_id,
+        host,
+        parsed.path()
+    )))
+}
+
+fn media_error(fetch: MediaFetch) -> AppError {
+    match fetch {
+        MediaFetch::Challenge { .. } => AppError::Blocked {
+            barrier: Barrier::WafChallenge,
+            note: "the CDN edge returned the JavaScript challenge; the client does not solve it",
+        },
+        MediaFetch::RateLimited { retry_after, .. } => AppError::RateLimited { retry_after },
+        MediaFetch::NetworkError { message, .. } => AppError::Network { message },
+        MediaFetch::Http { status, .. } => AppError::Transport { status },
+        MediaFetch::Redirect { status, .. } => AppError::Transport { status },
+        MediaFetch::Empty { .. } => AppError::Empty,
+        MediaFetch::TooLarge {
+            observed, limit, ..
+        } => AppError::TooLarge { observed, limit },
+        MediaFetch::Cancelled { .. } => AppError::Cancelled,
+        MediaFetch::Interrupted { message, .. } => AppError::Network { message },
+        MediaFetch::Ok { .. } => AppError::Media("unexpected media classification".to_owned()),
+    }
+}
+
+/// Bounded CDN media loader: cache first, then a capped HTTP GET with `Range`
+/// resume, container validation and an atomic cache write.
+#[derive(Clone)]
+pub struct MediaService {
+    client: Option<AnonymousClient>,
+    cache: Option<Arc<Mutex<MediaCache>>>,
+    limits: MediaLimits,
+}
+
+impl MediaService {
+    pub fn new(client: AnonymousClient, cache: Option<Arc<Mutex<MediaCache>>>) -> Self {
+        Self {
+            client: Some(client),
+            cache,
+            limits: MediaLimits::DEFAULT,
+        }
+    }
+
+    /// Cache read/write only. `--offline` uses this so a clip cached in an
+    /// earlier session still plays without opening a socket.
+    pub fn cache_only(cache: Option<Arc<Mutex<MediaCache>>>) -> Self {
+        Self {
+            client: None,
+            cache,
+            limits: MediaLimits::DEFAULT,
+        }
+    }
+
+    /// True when this service may open a socket.
+    pub fn online(&self) -> bool {
+        self.client.is_some()
+    }
+
+    pub fn with_limits(mut self, limits: MediaLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> MediaLimits {
+        self.limits
+    }
+
+    pub fn cache(&self) -> Option<Arc<Mutex<MediaCache>>> {
+        self.cache.clone()
+    }
+
+    /// Cache hit without touching the network. A row whose file is missing,
+    /// truncated or not a playable container is evicted and treated as a miss.
+    pub fn cached(&self, item_id: &str, url: &str, now: u64) -> Option<MediaPayload> {
+        let key = media_cache_key(item_id, url)?;
+        let cache = self.cache.as_ref()?;
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.get(&key, now).ok().flatten()?;
+        let bytes = std::fs::read(&entry.path).ok()?;
+        if bytes.len() as u64 != entry.bytes || Movie::parse(&bytes).is_err() {
+            let _ = guard.remove(&key);
+            return None;
+        }
+        Some(MediaPayload {
+            item_id: item_id.to_owned(),
+            source: MediaSource::Cached,
+            bytes,
+            cache_path: Some(entry.path),
+        })
+    }
+
+    /// Load one item's media. Cache first; otherwise stream with a byte cap,
+    /// resume an interrupted stream with `Range`, validate the container, then
+    /// write the file to the cache. Cancellation is cooperative and checked
+    /// between chunks.
+    pub async fn load(
+        &self,
+        item_id: &str,
+        url: &str,
+        now: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<MediaPayload, AppError> {
+        let parsed = Url::parse(url).map_err(|_| policy_error())?;
+        let key = media_cache_key(item_id, url).ok_or_else(policy_error)?;
+        if let Some(payload) = self.cached(item_id, url, now) {
+            return Ok(payload);
+        }
+        let Some(client) = &self.client else {
+            return Err(AppError::Network {
+                message: "offline mode",
+            });
+        };
+
+        let mut assembled: Vec<u8> = Vec::new();
+        let mut attempts = 0u32;
+        loop {
+            attempts += 1;
+            let resume_from = assembled.len() as u64;
+            let fetch = client
+                .get_media(parsed.clone(), resume_from, self.limits, cancelled)
+                .await?;
+            match fetch {
+                MediaFetch::Ok {
+                    bytes,
+                    resumed,
+                    total,
+                    ..
+                } => {
+                    if resumed && !assembled.is_empty() {
+                        assembled.extend_from_slice(&bytes);
+                    } else {
+                        assembled = bytes;
+                    }
+                    let complete = total.is_none_or(|total| assembled.len() as u64 >= total);
+                    if complete || attempts >= MAX_MEDIA_ATTEMPTS || assembled.is_empty() {
+                        break;
+                    }
+                }
+                MediaFetch::Interrupted { bytes, resumed, .. } => {
+                    if resumed && !assembled.is_empty() {
+                        assembled.extend_from_slice(&bytes);
+                    } else {
+                        assembled = bytes;
+                    }
+                    if assembled.is_empty() {
+                        return Err(AppError::Network {
+                            message: "media stream interrupted",
+                        });
+                    }
+                    if attempts >= MAX_MEDIA_ATTEMPTS {
+                        return Err(AppError::Network {
+                            message: "media stream interrupted",
+                        });
+                    }
+                }
+                MediaFetch::Cancelled { .. } => return Err(AppError::Cancelled),
+                other => return Err(media_error(other)),
+            }
+        }
+
+        if assembled.is_empty() {
+            return Err(AppError::Empty);
+        }
+        if let Err(error) = Movie::parse(&assembled) {
+            return Err(AppError::Media(error.to_string()));
+        }
+
+        let mut cache_path = None;
+        if let Some(cache) = &self.cache {
+            let host = parsed.host_str().unwrap_or_default().to_owned();
+            let path = parsed.path().to_owned();
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.put(
+                MediaWrite {
+                    key: &key,
+                    item_id,
+                    url_host: &host,
+                    url_path: &path,
+                    fetched_at: now,
+                    last_used_at: now,
+                },
+                &assembled,
+            ) {
+                Ok(entry) => cache_path = Some(entry.path),
+                // A clip larger than the whole budget, or an empty/invalid key,
+                // is still playable from memory; it just is not cached.
+                Err(StoreError::MediaTooLarge { .. })
+                | Err(StoreError::EmptyMedia)
+                | Err(StoreError::InvalidCacheKey) => {}
+                Err(_) => {}
+            }
+        }
+
+        Ok(MediaPayload {
+            item_id: item_id.to_owned(),
+            source: MediaSource::Streaming,
+            bytes: assembled,
+            cache_path,
+        })
+    }
+
+    /// Fetch and decode one cover through the same identity-free client.
+    /// Used by the bounded N+1 prefetch; errors are not interesting to it.
+    pub async fn cover(&self, url: &str, fetched_at: u64) -> Option<DecodedPoster> {
+        let client = self.client.as_ref()?.clone();
+        ThumbnailService::new(client)
+            .fetch_cover(url, fetched_at)
+            .await
+            .ok()
+    }
+
+    pub fn cache_usage(&self) -> Option<MediaCacheUsage> {
+        let cache = self.cache.as_ref()?;
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .usage()
+            .ok()
+    }
+
+    /// Remove every media-cache row and file. Returns the row count.
+    pub fn clear_cache(&self) -> Result<u64, AppError> {
+        let Some(cache) = &self.cache else {
+            return Ok(0);
+        };
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear()
+            .map_err(|error| AppError::Cache(error.to_string()))
     }
 }
 
@@ -796,5 +1121,324 @@ mod tests {
             sha256_hex("abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    fn media_fixture() -> Vec<u8> {
+        std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/media/testh264_3s.mp4"),
+        )
+        .expect("mp4 fixture")
+    }
+
+    fn media_temp_root(name: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "tiktok-app-media-{name}-{}-{unique}",
+            std::process::id()
+        ))
+    }
+
+    fn media_cache(root: &Path, budget: u64) -> Arc<Mutex<MediaCache>> {
+        Arc::new(Mutex::new(
+            MediaCache::open_in_memory(root, budget).expect("media cache"),
+        ))
+    }
+
+    #[test]
+    fn media_cache_key_ignores_expiring_query_and_separates_items() {
+        let first = "https://v19.tiktokcdn.com/video/tos/clip.mp4?expire=1&sig=abc";
+        let refreshed = "https://v19.tiktokcdn.com/video/tos/clip.mp4?expire=2&sig=def";
+        let a = media_cache_key("7697248772358769938", first).expect("key");
+        let b = media_cache_key("7697248772358769938", refreshed).expect("key");
+        assert_eq!(a, b, "the expiring query must not change the key");
+        assert_eq!(a.len(), 64);
+
+        let other_item = media_cache_key("7697248772358769939", first).expect("key");
+        assert_ne!(a, other_item);
+        let other_host = media_cache_key(
+            "7697248772358769938",
+            "https://v16m.tiktokv.com/video/tos/clip.mp4",
+        )
+        .expect("key");
+        assert_ne!(a, other_host);
+
+        assert_eq!(media_cache_key("", first), None);
+        assert_eq!(media_cache_key("id", "not a url"), None);
+        assert_eq!(media_cache_key("id", "file:///tmp/clip.mp4"), None);
+    }
+
+    #[tokio::test]
+    async fn cached_media_is_served_without_a_socket() {
+        let root = media_temp_root("cached");
+        let cache = media_cache(&root, 16 * 1024 * 1024);
+        let bytes = media_fixture();
+        let url = "https://v19.tiktokcdn.com/video/tos/clip.mp4?expire=1";
+        let key = media_cache_key("item-1", url).expect("key");
+        cache
+            .lock()
+            .expect("cache")
+            .put(
+                MediaWrite {
+                    key: &key,
+                    item_id: "item-1",
+                    url_host: "v19.tiktokcdn.com",
+                    url_path: "/video/tos/clip.mp4",
+                    fetched_at: 1,
+                    last_used_at: 1,
+                },
+                &bytes,
+            )
+            .expect("put");
+
+        // Port 9 is closed: any network attempt would fail.
+        let client = AnonymousClient::for_tests("http://127.0.0.1:9".parse().expect("base"), None)
+            .expect("client");
+        let service = MediaService::new(client, Some(Arc::clone(&cache)));
+
+        let cached = service.cached("item-1", url, 2).expect("cache hit");
+        assert_eq!(cached.source, MediaSource::Cached);
+        assert_eq!(cached.bytes, bytes);
+
+        let cancelled = AtomicBool::new(false);
+        let loaded = service
+            .load("item-1", url, 3, &cancelled)
+            .await
+            .expect("load");
+        assert_eq!(loaded.source, MediaSource::Cached);
+        assert_eq!(loaded.bytes.len(), bytes.len());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cache_only_service_replays_a_hit_and_never_streams_a_miss() {
+        let root = media_temp_root("cache-only");
+        let cache = media_cache(&root, 16 * 1024 * 1024);
+        let bytes = media_fixture();
+        let url = "https://v19.tiktokcdn.com/video/tos/offline.mp4";
+        let key = media_cache_key("item-offline", url).expect("key");
+        cache
+            .lock()
+            .expect("cache")
+            .put(
+                MediaWrite {
+                    key: &key,
+                    item_id: "item-offline",
+                    url_host: "v19.tiktokcdn.com",
+                    url_path: "/video/tos/offline.mp4",
+                    fetched_at: 1,
+                    last_used_at: 1,
+                },
+                &bytes,
+            )
+            .expect("put");
+
+        let service = MediaService::cache_only(Some(Arc::clone(&cache)));
+        assert!(!service.online());
+        let payload = service
+            .load("item-offline", url, 2, &AtomicBool::new(false))
+            .await
+            .expect("cached");
+        assert_eq!(payload.source, MediaSource::Cached);
+        assert_eq!(payload.bytes.len(), bytes.len());
+
+        let missing = service
+            .load(
+                "other",
+                "https://v19.tiktokcdn.com/video/tos/missing.mp4",
+                2,
+                &AtomicBool::new(false),
+            )
+            .await;
+        assert!(
+            matches!(missing, Err(AppError::Network { .. })),
+            "{missing:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn streaming_media_is_validated_cached_and_reused() {
+        let server = wiremock::MockServer::start().await;
+        let bytes = media_fixture();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/video.mp4"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", "video/mp4")
+                    .set_body_bytes(bytes.clone()),
+            )
+            .mount(&server)
+            .await;
+
+        let root = media_temp_root("stream");
+        let cache = media_cache(&root, 16 * 1024 * 1024);
+        let client =
+            AnonymousClient::for_tests(server.uri().parse().expect("base"), None).expect("client");
+        let service = MediaService::new(client, Some(Arc::clone(&cache)));
+        let url = format!("{}/video.mp4?expire=1", server.uri());
+
+        let cancelled = AtomicBool::new(false);
+        let loaded = service
+            .load("item-1", &url, 10, &cancelled)
+            .await
+            .expect("stream");
+        assert_eq!(loaded.source, MediaSource::Streaming);
+        assert_eq!(loaded.bytes.len(), bytes.len());
+        let path = loaded.cache_path.expect("cached path");
+        assert!(path.is_file());
+        assert_eq!(std::fs::read(&path).expect("read"), bytes);
+
+        let usage = service.cache_usage().expect("usage");
+        assert_eq!(usage.entries, 1);
+        assert_eq!(usage.bytes, bytes.len() as u64);
+
+        // A refreshed URL with a different expiry is the same cache key.
+        let refreshed = format!("{}/video.mp4?expire=2", server.uri());
+        let again = service
+            .load("item-1", &refreshed, 11, &cancelled)
+            .await
+            .expect("cached");
+        assert_eq!(again.source, MediaSource::Cached);
+        assert_eq!(
+            server.received_requests().await.expect("requests").len(),
+            1,
+            "the second load must not touch the network"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn expired_url_403_falls_back_without_caching() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/expired.mp4"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_string("expired"))
+            .mount(&server)
+            .await;
+
+        let root = media_temp_root("403");
+        let cache = media_cache(&root, 16 * 1024 * 1024);
+        let client =
+            AnonymousClient::for_tests(server.uri().parse().expect("base"), None).expect("client");
+        let service = MediaService::new(client, Some(Arc::clone(&cache)));
+        let outcome = service
+            .load(
+                "item-1",
+                &format!("{}/expired.mp4", server.uri()),
+                1,
+                &AtomicBool::new(false),
+            )
+            .await;
+        assert!(
+            matches!(outcome, Err(AppError::Transport { status: 403 })),
+            "{outcome:?}"
+        );
+        assert_eq!(service.cache_usage().expect("usage").entries, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn invalid_container_is_rejected_and_not_cached() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/broken.mp4"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_bytes(b"not an mp4".to_vec()),
+            )
+            .mount(&server)
+            .await;
+
+        let root = media_temp_root("invalid");
+        let cache = media_cache(&root, 16 * 1024 * 1024);
+        let client =
+            AnonymousClient::for_tests(server.uri().parse().expect("base"), None).expect("client");
+        let service = MediaService::new(client, Some(Arc::clone(&cache)));
+        let outcome = service
+            .load(
+                "item-1",
+                &format!("{}/broken.mp4", server.uri()),
+                1,
+                &AtomicBool::new(false),
+            )
+            .await;
+        assert!(matches!(outcome, Err(AppError::Media(_))), "{outcome:?}");
+        assert_eq!(service.cache_usage().expect("usage").entries, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cancelled_media_request_is_its_own_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/video.mp4"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(media_fixture()))
+            .mount(&server)
+            .await;
+
+        let root = media_temp_root("cancel");
+        let cache = media_cache(&root, 16 * 1024 * 1024);
+        let client =
+            AnonymousClient::for_tests(server.uri().parse().expect("base"), None).expect("client");
+        let service = MediaService::new(client, Some(Arc::clone(&cache)));
+        let cancelled = AtomicBool::new(true);
+        let outcome = service
+            .load(
+                "item-1",
+                &format!("{}/video.mp4", server.uri()),
+                1,
+                &cancelled,
+            )
+            .await;
+        assert!(matches!(outcome, Err(AppError::Cancelled)), "{outcome:?}");
+        assert_eq!(service.cache_usage().expect("usage").entries, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn oversized_media_is_capped_before_validation() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/big.mp4"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![b'A'; 100]))
+            .mount(&server)
+            .await;
+
+        let root = media_temp_root("cap");
+        let cache = media_cache(&root, 16 * 1024 * 1024);
+        let client =
+            AnonymousClient::for_tests(server.uri().parse().expect("base"), None).expect("client");
+        let service = MediaService::new(client, Some(Arc::clone(&cache)))
+            .with_limits(MediaLimits::with_max_bytes(16));
+        let outcome = service
+            .load(
+                "item-1",
+                &format!("{}/big.mp4", server.uri()),
+                1,
+                &AtomicBool::new(false),
+            )
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(AppError::TooLarge {
+                    limit: 16,
+                    observed: 100
+                })
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(service.cache_usage().expect("usage").entries, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

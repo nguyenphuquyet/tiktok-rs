@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 tiktok-core = { workspace = true }
+tiktok-media = { workspace = true }
 tiktok-parser = { workspace = true }
 tiktok-store = { workspace = true }
 tiktok-web = { workspace = true }
