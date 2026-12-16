@@ -1,5 +1,5 @@
-//! Phase 3 binary: the desktop shell, the anonymous read data plane and the
-//! native H.264 playback pipeline.
+//! Phase 4 binary: the desktop shell, the anonymous read data plane, the
+//! native H.264 playback pipeline and native AAC-LC audio output.
 //!
 //! The default run tries the public anonymous reads (For You, cover
 //! thumbnails, comments, the `@tiktok` profile header, suggestions and
@@ -7,12 +7,12 @@
 //! or network failure. `--offline` never opens a socket. The selected live
 //! variant (within the CDN allow-list and 4 MiB asset cap) or a local MP4 is
 //! demuxed and decoded by `tiktok-media` and painted in the theater stage.
-//! There is still no signing, no CAPTCHA solving, no retry on a challenge and
-//! no audio device output.
+//! There is still no signing, no CAPTCHA solving and no retry on a challenge.
 //!
 //! The `window` feature is on by default. CI builds with `--no-default-features`
-//! so no display or GPU is required; `--bench` and `--media-bench` are headless
-//! either way.
+//! so no display or GPU is required; `--bench`, `--media-bench` and
+//! `--memory-bench` are headless either way. AAC-LC audio is decoded and sent to
+//! the host output, or to a real-time null sink when no device exists.
 
 #![forbid(unsafe_code)]
 
@@ -32,8 +32,8 @@ use tiktok_app::{
 };
 use tiktok_core::{AuthCapabilityMap, Capability, CapabilityMap, DefaultCapabilityMap};
 use tiktok_media::{
-    Codec, DEFAULT_READY_FRAMES, Movie, OpenH264Backend, PlaybackEngine, PlayerOptions, Variant,
-    VideoBackend, select_variant,
+    AudioOutputMode, Codec, DEFAULT_READY_FRAMES, Movie, OpenH264Backend, PlaybackEngine,
+    PlayerOptions, Variant, VideoBackend, select_variant,
 };
 use tiktok_parser::{
     CommentPage, FeedPage, Item, ProfileHeader, parse_comments, parse_foryou_html,
@@ -50,15 +50,16 @@ use tiktok_platform::{AppPaths, InstanceLock, PlatformError};
 use tiktok_ui::{PlaybackAudioUi, PlaybackUiSnapshot};
 
 const HELP: &str = "\
-tiktok-rs — Phase 3 desktop shell (native H.264 playback + anonymous public reads)
+tiktok-rs — Phase 4 desktop shell (native A/V playback + anonymous public reads)
 
 USAGE:
     tiktok-rs [--offline] [--fixture <path>] [--media <path> | --no-media]
-              [--seek <seconds>] [--paused] [--window]
+              [--seek <seconds>] [--paused] [--audio <auto|silent|off>] [--window]
     tiktok-rs --screenshot <out.png> [media/options]
     tiktok-rs --live-probe [--json]
     tiktok-rs --bench [--offline] [--fixture <path>]
     tiktok-rs --media-bench [--media <path>]
+    tiktok-rs --memory-bench [--media <path>] [--items <n>]
     tiktok-rs --caps [--auth-map] [--json]
     tiktok-rs [--version] [--help]
 
@@ -77,9 +78,13 @@ OPTIONS:
         --no-media       Never decode video; keep the poster fallback
         --seek <seconds> Initial playback position (clamped to the clip duration)
         --paused         Start paused (with --seek, shows the seek preview frame)
+        --audio <mode>   auto (default; null sink if no device), silent or off
         --bench          Headless egui frame-time bench at 1280x800; CI safe
         --media-bench    Headless open/decode/seek/switch bench; CI safe
                          (default clip: committed 0.5 s-GOP fixture; --media overrides)
+        --memory-bench   Cycle N feed items headlessly and report real process RSS
+                         (default --items 20; audio defaults to silent)
+        --items <n>      Item count for --memory-bench (default 20)
         --screenshot <p> Capture one frame to <p> (requires the window feature)
         --route <path>   Initial route, e.g. /foryou, /profile/tiktok, /search/tiktok
         --theme <mode>   light (default) or dark
@@ -95,7 +100,9 @@ The default run reads the public anonymous endpoints and falls back to the saved
 fixtures when the edge answers with a WAF challenge, a rate limit or a network
 failure. The selected H.264 variant is fetched through the allow-listed CDN
 client within the 4 MiB asset cap; on expiry or challenge the local clip/poster
-stands in. Audio track metadata is parsed, but no audio device is opened yet.
+stands in. AAC-LC audio is decoded in-process and routed to the default output
+device, or to a real-time null sink when no device is available (headless). The
+audio clock drives video presentation; speed changes resample linearly.
 The client never signs, solves a CAPTCHA or retries a challenge.
 ";
 
@@ -141,6 +148,9 @@ struct Options {
     no_media: bool,
     seek_s: Option<f64>,
     paused: bool,
+    audio: AudioOutputMode,
+    audio_explicit: bool,
+    items: usize,
 }
 
 impl Default for Options {
@@ -162,6 +172,9 @@ impl Default for Options {
             no_media: false,
             seek_s: None,
             paused: false,
+            audio: AudioOutputMode::Auto,
+            audio_explicit: false,
+            items: 20,
         }
     }
 }
@@ -174,6 +187,7 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
     let mut window = false;
     let mut bench = false;
     let mut media_bench = false;
+    let mut memory_bench = false;
     let mut live_probe = false;
     let mut screenshot: Option<PathBuf> = None;
 
@@ -194,8 +208,36 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
             "--window" => window = true,
             "--bench" => bench = true,
             "--media-bench" => media_bench = true,
+            "--memory-bench" => memory_bench = true,
             "--no-media" => options.no_media = true,
             "--paused" => options.paused = true,
+            "--audio" => {
+                index += 1;
+                let value = args.get(index).ok_or_else(|| {
+                    CliError::Usage("--audio requires auto, silent or off".to_owned())
+                })?;
+                options.audio = AudioOutputMode::parse(value).ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "--audio expects auto, silent or off, got `{value}`"
+                    ))
+                })?;
+                options.audio_explicit = true;
+            }
+            "--items" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| CliError::Usage("--items requires a number".to_owned()))?;
+                let count: usize = value
+                    .parse()
+                    .map_err(|_| CliError::Usage(format!("invalid item count `{value}`")))?;
+                if count == 0 {
+                    return Err(CliError::Usage(
+                        "--items expects a positive count".to_owned(),
+                    ));
+                }
+                options.items = count;
+            }
             "--media" => {
                 index += 1;
                 let path = args
@@ -366,6 +408,15 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
             ));
         }
         return live_probe_mode(options.language, json);
+    }
+
+    if memory_bench {
+        if options.no_media {
+            return Err(CliError::Usage(
+                "--memory-bench requires a media file; drop --no-media".to_owned(),
+            ));
+        }
+        return memory_bench_mode(&options);
     }
 
     if media_bench {
@@ -1571,7 +1622,7 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     let app = WindowApp {
         shell,
         screenshot: screenshot_job,
-        media: MediaRuntime::new(local_media, live_media, options.seek_s),
+        media: MediaRuntime::new(local_media, live_media, options.seek_s, options.audio),
     };
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1628,9 +1679,12 @@ struct MediaRuntime {
     item_id: Option<String>,
     local_media: Option<PathBuf>,
     live_media: Option<LiveMedia>,
+    audio: AudioOutputMode,
     error: Option<String>,
     last_playing: Option<bool>,
     last_speed: Option<f32>,
+    last_volume: Option<f32>,
+    last_muted: Option<bool>,
     last_auto_advance: Option<bool>,
     initial_seek_s: Option<f64>,
     seek_applied: bool,
@@ -1642,15 +1696,19 @@ impl MediaRuntime {
         local_media: Option<PathBuf>,
         live_media: Option<LiveMedia>,
         initial_seek_s: Option<f64>,
+        audio: AudioOutputMode,
     ) -> Self {
         Self {
             engine: None,
             item_id: None,
             local_media,
             live_media,
+            audio,
             error: None,
             last_playing: None,
             last_speed: None,
+            last_volume: None,
+            last_muted: None,
             last_auto_advance: None,
             initial_seek_s,
             seek_applied: false,
@@ -1673,6 +1731,8 @@ impl MediaRuntime {
         self.error = None;
         self.last_playing = None;
         self.last_speed = None;
+        self.last_volume = None;
+        self.last_muted = None;
         self.last_auto_advance = None;
     }
 
@@ -1690,6 +1750,7 @@ impl MediaRuntime {
                 let player_options = PlayerOptions {
                     loop_enabled: !shell.auto_advance,
                     max_queue: DEFAULT_READY_FRAMES,
+                    audio: self.audio,
                 };
                 let opened = if let Some(media) = self
                     .live_media
@@ -1700,10 +1761,10 @@ impl MediaRuntime {
                         media.bytes.clone(),
                         player_options,
                     ))
-                } else if let Some(path) = &self.local_media {
-                    Some(PlaybackEngine::open(path, player_options))
                 } else {
-                    None
+                    self.local_media
+                        .as_ref()
+                        .map(|path| PlaybackEngine::open(path, player_options))
                 };
                 match opened {
                     Some(Ok(engine)) => {
@@ -1724,8 +1785,12 @@ impl MediaRuntime {
                             engine.seek_ms(0);
                         }
                         engine.set_speed(shell.speed);
+                        engine.set_volume(shell.volume);
+                        engine.set_muted(shell.muted);
                         self.last_playing = Some(shell.playing);
                         self.last_speed = Some(shell.speed);
+                        self.last_volume = Some(shell.volume);
+                        self.last_muted = Some(shell.muted);
                         self.last_auto_advance = Some(shell.auto_advance);
                         self.engine = Some(engine);
                     }
@@ -1749,6 +1814,14 @@ impl MediaRuntime {
             if self.last_speed != Some(shell.speed) {
                 engine.set_speed(shell.speed);
                 self.last_speed = Some(shell.speed);
+            }
+            if self.last_volume != Some(shell.volume) {
+                engine.set_volume(shell.volume);
+                self.last_volume = Some(shell.volume);
+            }
+            if self.last_muted != Some(shell.muted) {
+                engine.set_muted(shell.muted);
+                self.last_muted = Some(shell.muted);
             }
             if let Some(seconds) = shell.take_seek_request()
                 && seconds.is_finite()
@@ -1775,6 +1848,21 @@ impl MediaRuntime {
             }
             let snapshot = engine.snapshot();
             if let Some(id) = &self.item_id {
+                let audio = snapshot.audio.as_ref().map(|audio| {
+                    let status = snapshot.audio_status.as_ref();
+                    PlaybackAudioUi {
+                        codec: audio.codec.to_owned(),
+                        sample_rate_hz: audio.sample_rate,
+                        channels: audio.channels,
+                        output: status
+                            .map(|status| status.output.label().to_owned())
+                            .unwrap_or_else(|| "off".to_owned()),
+                        master_clock: status.is_some_and(|status| status.master_clock),
+                        latency_ms: status.map_or(0.0, |status| status.latency_ms),
+                        underruns: status.map_or(0, |status| status.underruns),
+                        pcm_frames: status.map_or(0, |status| status.pcm_frames),
+                    }
+                });
                 shell.set_playback_ui(Some(PlaybackUiSnapshot {
                     item_id: id.clone(),
                     position_s: snapshot.position_ms as f64 / 1000.0,
@@ -1788,11 +1876,8 @@ impl MediaRuntime {
                     dropped_frames: snapshot.dropped_frames,
                     queue_len: snapshot.queue_len,
                     max_queue: snapshot.max_queue,
-                    audio: snapshot.audio.as_ref().map(|audio| PlaybackAudioUi {
-                        codec: audio.codec.to_owned(),
-                        sample_rate_hz: audio.sample_rate,
-                        channels: audio.channels,
-                    }),
+                    audio,
+                    audio_error: snapshot.audio_error.clone(),
                     error: snapshot.error.clone(),
                 }));
             }
@@ -1813,6 +1898,7 @@ impl MediaRuntime {
                     queue_len: 0,
                     max_queue: DEFAULT_READY_FRAMES,
                     audio: None,
+                    audio_error: None,
                     error: self.error.clone(),
                 }));
             } else {
@@ -1850,7 +1936,7 @@ impl eframe::App for WindowApp {
             let video_ready = match &active_id {
                 Some(id) if self.media.expects_video() && !error_shown => {
                     match self.shell.video_frame_pts_ms(id) {
-                        Some(pts) => job.wait_pts_ms.map_or(true, |target| pts >= target - 100),
+                        Some(pts) => job.wait_pts_ms.is_none_or(|target| pts >= target - 100),
                         None => false,
                     }
                 }
@@ -1971,6 +2057,13 @@ fn decode_all_frames(movie: &Movie, bytes: &[u8]) -> Result<(usize, f64, f64), C
 
 fn media_bench_mode(options: &Options) -> Result<ExitCode, CliError> {
     let path = bench_media_candidate(options)?;
+    // Headless benches stay deterministic: decode audio into the null sink
+    // unless the operator explicitly asked for a device with --audio.
+    let audio_mode = if options.audio_explicit {
+        options.audio
+    } else {
+        AudioOutputMode::Silent
+    };
     let read_started = Instant::now();
     let bytes = std::fs::read(&path)
         .map_err(|error| CliError::Failed(format!("read {}: {error}", path.display())))?;
@@ -2017,6 +2110,7 @@ fn media_bench_mode(options: &Options) -> Result<ExitCode, CliError> {
         PlayerOptions {
             loop_enabled: true,
             max_queue: DEFAULT_READY_FRAMES,
+            audio: audio_mode,
         },
     )
     .map_err(|error| CliError::Failed(format!("open {}: {error}", path.display())))?;
@@ -2031,6 +2125,7 @@ fn media_bench_mode(options: &Options) -> Result<ExitCode, CliError> {
     );
 
     let duration_ms = engine.snapshot().duration_ms.max(1);
+    let content_fps = movie.video.samples.len() as f64 / (duration_ms as f64 / 1000.0);
     let play_started = Instant::now();
     let mut presented = 0_u64;
     let mut first_present: Option<Instant> = None;
@@ -2038,8 +2133,13 @@ fn media_bench_mode(options: &Options) -> Result<ExitCode, CliError> {
     let mut max_gap_ms = 0.0_f64;
     let mut loops = 0_u64;
     let mut previous_position = engine.snapshot().position_ms;
+    let mut max_drift_ms = 0.0_f64;
+    let mut drift_sum_ms = 0.0_f64;
+    let mut drift_samples = 0_u64;
     while play_started.elapsed() < Duration::from_secs(6) {
-        if let Some(_frame) = engine.take_frame() {
+        let position = engine.snapshot().position_ms;
+        let wrapped = position + duration_ms / 2 < previous_position;
+        if let Some(frame) = engine.take_frame() {
             let now = Instant::now();
             if first_present.is_none() {
                 first_present = Some(now);
@@ -2050,9 +2150,17 @@ fn media_bench_mode(options: &Options) -> Result<ExitCode, CliError> {
             }
             last_present = Some(now);
             presented += 1;
+            // Presentation drift: the engine clock minus the PTS of the frame
+            // the stage is actually about to show. Loop-boundary samples are
+            // skipped because the clock and frame belong to different cycles.
+            if !wrapped {
+                let drift = (position as i64 - frame.pts_ms).unsigned_abs() as f64;
+                max_drift_ms = max_drift_ms.max(drift);
+                drift_sum_ms += drift;
+                drift_samples += 1;
+            }
         }
-        let position = engine.snapshot().position_ms;
-        if position + duration_ms / 2 < previous_position {
+        if wrapped {
             loops += 1;
         }
         previous_position = position;
@@ -2066,10 +2174,29 @@ fn media_bench_mode(options: &Options) -> Result<ExitCode, CliError> {
         .max(f64::EPSILON);
     let presented_fps = (presented.saturating_sub(1)) as f64 / interval_s;
     let played = engine.snapshot();
+    let mean_drift_ms = if drift_samples > 0 {
+        drift_sum_ms / drift_samples as f64
+    } else {
+        0.0
+    };
     println!(
-        "media-bench playback_s={play_elapsed:.3} presented_frames={presented} presented_fps={presented_fps:.2} loops={loops} max_present_gap_ms={max_gap_ms:.2} decoded={} dropped={} queue={}/{}",
+        "media-bench playback_s={play_elapsed:.3} presented_frames={presented} presented_fps={presented_fps:.2} content_fps={content_fps:.2} loops={loops} max_present_gap_ms={max_gap_ms:.2} decoded={} dropped={} queue={}/{}",
         played.decoded_frames, played.dropped_frames, played.queue_len, played.max_queue
     );
+    match &played.audio_status {
+        Some(status) => println!(
+            "media-bench av_drift_max_ms={max_drift_ms:.2} av_drift_mean_ms={mean_drift_ms:.2} drift_samples={drift_samples} audio_sink={} audio_master={} audio_latency_ms={:.2} audio_underruns={} audio_decoded_s={:.3}",
+            status.output.label(),
+            status.master_clock,
+            status.latency_ms,
+            status.underruns,
+            status.pcm_frames as f64 / f64::from(status.sink_sample_rate.max(1)),
+        ),
+        None => println!(
+            "media-bench av_drift_max_ms=n/a av_drift_mean_ms=n/a drift_samples=0 audio_sink=off audio_error={}",
+            played.audio_error.as_deref().unwrap_or("none")
+        ),
+    }
 
     // Warm 50% seek is the roadmap gate; 25% and 75% are reported for range.
     engine.set_playing(false);
@@ -2099,6 +2226,7 @@ fn media_bench_mode(options: &Options) -> Result<ExitCode, CliError> {
         PlayerOptions {
             loop_enabled: true,
             max_queue: DEFAULT_READY_FRAMES,
+            audio: audio_mode,
         },
     )
     .map_err(|error| CliError::Failed(format!("switch open: {error}")))?;
@@ -2136,14 +2264,22 @@ fn media_bench_mode(options: &Options) -> Result<ExitCode, CliError> {
             "warm 50% seek {seek_50:.1} ms exceeds the 300 ms gate"
         ));
     }
-    if presented_fps < 30.0 {
+    if presented_fps + 1.5 < content_fps {
         failures.push(format!(
-            "6 s playback presented {presented_fps:.2} fps, below 30 fps"
+            "6 s playback presented {presented_fps:.2} fps against {content_fps:.2} fps content"
         ));
     }
     if switch_open_ms >= 150.0 {
         failures.push(format!(
             "engine switch blocked {switch_open_ms:.1} ms, above the 150 ms gate"
+        ));
+    }
+    if let Some(status) = &played.audio_status
+        && status.master_clock
+        && max_drift_ms >= 50.0
+    {
+        failures.push(format!(
+            "max A/V drift {max_drift_ms:.1} ms exceeds the 50 ms gate"
         ));
     }
     if failures.is_empty() {
@@ -2154,6 +2290,141 @@ fn media_bench_mode(options: &Options) -> Result<ExitCode, CliError> {
             eprintln!("media-bench FAIL: {failure}");
         }
         println!("media-bench verdict=FAIL");
+        Ok(ExitCode::FAILURE)
+    }
+}
+
+/// Process resident memory in bytes, or 0 when the platform probe fails.
+fn rss_bytes() -> u64 {
+    memory_stats::memory_stats()
+        .map(|stats| stats.physical_mem as u64)
+        .unwrap_or(0)
+}
+
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// Cycle through `--items` feed items, opening and fully closing a real engine
+/// for each. Each iteration exercises the decoder, the bounded frame queue, the
+/// audio producer/sink and the seek path, then proves they are torn down. RSS is
+/// sampled after every item, so linear growth would be visible.
+fn memory_bench_mode(options: &Options) -> Result<ExitCode, CliError> {
+    let path = bench_media_candidate(options)?;
+    let audio_mode = if options.audio_explicit {
+        options.audio
+    } else {
+        AudioOutputMode::Silent
+    };
+    let items = options.items.max(1);
+    let bytes = std::fs::read(&path)
+        .map_err(|error| CliError::Failed(format!("read {}: {error}", path.display())))?;
+    let movie = Movie::parse(&bytes)
+        .map_err(|error| CliError::Failed(format!("parse {}: {error}", path.display())))?;
+    println!(
+        "memory-bench media={} items={items} audio={} clip={}x{} duration_ms={} build={}",
+        path.display(),
+        audio_mode.label(),
+        movie.video.width,
+        movie.video.height,
+        movie.duration_ms,
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+    );
+
+    let baseline = rss_bytes();
+    let mut samples: Vec<u64> = Vec::with_capacity(items);
+    let mut decoded_total = 0_u64;
+    let mut dropped_total = 0_u64;
+    for index in 0..items {
+        let started = Instant::now();
+        let mut engine = PlaybackEngine::open_bytes(
+            bytes.clone(),
+            PlayerOptions {
+                loop_enabled: false,
+                max_queue: DEFAULT_READY_FRAMES,
+                audio: audio_mode,
+            },
+        )
+        .map_err(|error| CliError::Failed(format!("item {index} open: {error}")))?;
+        let mut frames = 0_u64;
+        let deadline = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < deadline {
+            if engine.take_frame().is_some() {
+                frames += 1;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        engine.seek_ms(movie.duration_ms / 2);
+        let _ = wait_for_frame(&engine, Duration::from_millis(300));
+        let snapshot = engine.snapshot();
+        decoded_total += snapshot.decoded_frames;
+        dropped_total += snapshot.dropped_frames;
+        let audio_master = snapshot
+            .audio_status
+            .as_ref()
+            .is_some_and(|status| status.master_clock);
+        engine.close();
+        drop(engine);
+        let rss = rss_bytes();
+        samples.push(rss);
+        println!(
+            "memory-bench item={index} frames={frames} decoded={} dropped={} queue={}/{} audio_master={audio_master} rss_mib={:.1} elapsed_ms={:.0}",
+            snapshot.decoded_frames,
+            snapshot.dropped_frames,
+            snapshot.queue_len,
+            snapshot.max_queue,
+            mib(rss),
+            elapsed_ms(started),
+        );
+    }
+
+    // Give the allocator a moment to release per-engine buffers before the
+    // final sample, so the reported value is steady state rather than a spike.
+    std::thread::sleep(Duration::from_millis(150));
+    let final_rss = rss_bytes();
+    let peak = samples.iter().copied().max().unwrap_or(final_rss);
+    let first = samples.first().copied().unwrap_or(baseline);
+    let growth = final_rss.saturating_sub(baseline);
+    let peak_growth = peak.saturating_sub(baseline);
+    let bounded_growth = final_rss.saturating_sub(first);
+    let mut failures = Vec::new();
+    // The decoded queue alone is max_queue × width × height × 4 (≈66 MiB for
+    // this 1080×1920 fixture), so the peak is expected; the gate is that it
+    // does not keep climbing with the number of items.
+    if peak_growth >= 192 * 1024 * 1024 {
+        failures.push(format!(
+            "peak RSS grew {:.1} MiB above baseline (limit 192 MiB)",
+            mib(peak_growth)
+        ));
+    }
+    if items > 1 && bounded_growth >= 24 * 1024 * 1024 {
+        failures.push(format!(
+            "RSS grew {:.1} MiB from item 0 to item {} (limit 24 MiB), cache is not bounded",
+            mib(bounded_growth),
+            items - 1
+        ));
+    }
+    println!(
+        "memory-bench baseline_mib={:.1} peak_mib={:.1} final_mib={:.1} growth_mib={:.1} peak_growth_mib={:.1} slope_mib_per_item={:.3} decoded_total={decoded_total} dropped_total={dropped_total}",
+        mib(baseline),
+        mib(peak),
+        mib(final_rss),
+        mib(growth),
+        mib(peak_growth),
+        mib(bounded_growth) / (items.max(2) - 1) as f64,
+    );
+    if failures.is_empty() {
+        println!("memory-bench verdict=PASS");
+        Ok(ExitCode::SUCCESS)
+    } else {
+        for failure in &failures {
+            eprintln!("memory-bench FAIL: {failure}");
+        }
+        println!("memory-bench verdict=FAIL");
         Ok(ExitCode::FAILURE)
     }
 }

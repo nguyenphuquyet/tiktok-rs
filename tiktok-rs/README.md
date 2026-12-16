@@ -1,10 +1,12 @@
 # TikTok-RS workspace
 
 A native Rust client for TikTok Web, built from the V2 research package in
-`../research/`. Phases 0–3 are implemented: foundations and fixtures (Phase 0),
+`../research/`. Phases 0–4 are implemented: foundations and fixtures (Phase 0),
 the native egui shell and theater stage (Phase 1), the anonymous public read
-data plane with fixture fallback (Phase 2), and native MP4/H.264 playback with
-real transport controls (Phase 3). Later roadmap phases are not implemented.
+data plane with fixture fallback (Phase 2), native MP4/H.264 playback with
+real transport controls (Phase 3), and native AAC-LC audio output with an
+audio-master clock plus bounded-feed memory verification (Phase 4). Later
+roadmap phases are not implemented.
 
 ## Layout
 
@@ -39,10 +41,16 @@ cargo run -p tiktok-rs -- --fixture tests/fixtures/web/foryou.body.txt
 # Playback (window feature; --offline keeps the run socket-free).
 cargo run -p tiktok-rs --features window -- --offline --media tests/fixtures/media/testh264_3s.mp4
 cargo run -p tiktok-rs --features window -- --offline --media tests/fixtures/media/testh264_3s.mp4 --paused --seek 1.5
+# Audio routes to the default output device; `--audio silent` uses a real-time
+# null sink (headless) and `--audio off` keeps the wall clock.
 
-# Headless media bench: open/decode/playback/seek/switch (PASS/FAIL).
+# Headless media bench: open/decode/playback/seek/switch + A/V drift (PASS/FAIL).
 cargo run -p tiktok-rs --no-default-features -- --media-bench
 cargo build --release -p tiktok-rs --no-default-features && target/release/tiktok-rs --media-bench
+
+# 20-item feed memory bench: opens/closes a real engine per item and reports RSS.
+cargo run -p tiktok-rs --no-default-features -- --memory-bench --items 20 \
+  --media tests/fixtures/media/testh264_3s.mp4 --audio silent
 
 # Spikes (built explicitly; they are not part of the default members).
 # Reports cite release numbers, so run them with --release.
@@ -70,6 +78,7 @@ sh scripts/check-no-bypass.sh
 - `../implementation/PHASE0_TEST_RESULTS.md` — commands, exit codes, counts.
 - `../implementation/PHASE2_REPORT.md` — anonymous public read data plane.
 - `../implementation/PHASE3_REPORT.md` — native playback, benchmarks and screenshots.
+- `../implementation/PHASE4_REPORT.md` — native AAC audio, A/V drift and feed memory evidence.
 - `../implementation/spikes/` — spike reports with measurements.
 
 ## Non-negotiable rules

@@ -60,6 +60,8 @@ pub struct AudioTrack {
     pub sample_rate: u32,
     pub channels: u16,
     pub samples: Vec<Sample>,
+    /// Raw AAC AudioSpecificConfig from `esds`, needed by the decoder.
+    pub config: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -816,6 +818,7 @@ fn parse_audio_track(
     let mut sample_rate =
         be_u32(bytes, entry_start + 32).ok_or(MediaError::Malformed("mp4a sample rate"))? >> 16;
     let mut codec = "AAC";
+    let mut config = Vec::new();
     let entry_children = child_boxes(bytes, entry_start + 36, entry_end, 6)?;
     if let Some(esds) = entry_children.iter().find(|header| &header.kind == b"esds")
         && let Some(asc) = parse_esds_asc(&bytes[esds.payload_start..esds.end])
@@ -831,6 +834,7 @@ fn parse_audio_track(
         if object_type == 2 {
             codec = "AAC-LC";
         }
+        config.extend_from_slice(asc);
     }
     let tables = parse_sample_tables(bytes, children, timescale)?;
     let samples = build_samples(&tables)?;
@@ -844,6 +848,7 @@ fn parse_audio_track(
         sample_rate,
         channels,
         samples,
+        config,
     }))
 }
 
@@ -1002,6 +1007,8 @@ mod tests {
         assert_eq!(audio.channels, 2);
         assert_eq!(audio.timescale, 44100);
         assert_eq!(audio.samples.len(), 131);
+        assert!(!audio.config.is_empty());
+        assert!(movie.audio_sample(&bytes, 0).is_ok());
         assert!(movie.audio_pts_ms(&audio.samples[5]).is_some());
         assert_eq!(
             movie.video_pts_ms(&movie.video.samples[0]),

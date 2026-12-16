@@ -112,6 +112,51 @@ fn help_documents_offline_live_probe_and_media_flags() {
     assert!(text.contains("--seek <seconds>"));
     assert!(text.contains("--paused"));
     assert!(text.contains("--media-bench"));
+    assert!(text.contains("--memory-bench"));
+    assert!(text.contains("--audio <mode>"));
+    assert!(text.contains("--items <n>"));
+}
+
+#[test]
+fn audio_and_memory_flag_validation_is_explicit() {
+    let output = run(&["--audio", "loud"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--audio expects"));
+
+    let output = run(&["--memory-bench", "--no-media"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--no-media"));
+
+    let output = run(&["--memory-bench", "--items", "0"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("positive count"));
+}
+
+#[test]
+fn memory_bench_cycles_items_and_reports_bounded_rss() {
+    let media = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/media/testh264_3s.mp4")
+        .to_string_lossy()
+        .into_owned();
+    let output = run(&[
+        "--memory-bench",
+        "--items",
+        "2",
+        "--media",
+        &media,
+        "--audio",
+        "silent",
+        "--offline",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert!(text.contains("items=2"), "{text}");
+    assert!(text.contains("memory-bench item=1"), "{text}");
+    assert!(text.contains("verdict=PASS"), "{text}");
 }
 
 #[test]

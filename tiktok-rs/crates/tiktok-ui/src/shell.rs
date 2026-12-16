@@ -245,13 +245,21 @@ struct CardArt {
     accent: Color32,
 }
 
-/// Audio track metadata reported by the media container. No device output is
-/// implied: Phase 3 decodes video and exposes mute as UI state only.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Audio state reported by the media engine: the container track plus the sink
+/// that is actually driving the master playback clock.
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackAudioUi {
     pub codec: String,
     pub sample_rate_hz: u32,
     pub channels: u16,
+    /// `device`, `silent` (null sink) or `silent (device unavailable)`.
+    pub output: String,
+    /// True while consumed audio frames own the playback clock.
+    pub master_clock: bool,
+    /// Predicted device output latency (0 for the null sink).
+    pub latency_ms: f32,
+    pub underruns: u64,
+    pub pcm_frames: u64,
 }
 
 /// Read-only playback state pushed by the binary's real media engine. When
@@ -272,7 +280,42 @@ pub struct PlaybackUiSnapshot {
     pub queue_len: usize,
     pub max_queue: usize,
     pub audio: Option<PlaybackAudioUi>,
+    /// Why audio was disabled while video still plays, if it was.
+    pub audio_error: Option<String>,
     pub error: Option<String>,
+}
+
+/// Human-readable sink/clock diagnostics for the control-bar tooltip.
+fn audio_tooltip(language: Language, snapshot: &PlaybackUiSnapshot) -> String {
+    if let Some(error) = &snapshot.audio_error {
+        return format!(
+            "{}: {error}",
+            language.pick("Âm thanh bị tắt", "Audio disabled")
+        );
+    }
+    let Some(audio) = &snapshot.audio else {
+        return language
+            .pick("Không có track âm thanh", "No audio track")
+            .to_owned();
+    };
+    let clock = if audio.master_clock {
+        language.pick("đồng hồ âm thanh", "audio clock")
+    } else {
+        language.pick("đồng hồ thời gian", "wall clock")
+    };
+    format!(
+        "{}: {} · {} Hz · {} ch · {} {} · {} · {:.0} ms · {} {:.1} s",
+        language.pick("Âm thanh", "Audio"),
+        audio.codec,
+        audio.sample_rate_hz,
+        audio.channels,
+        language.pick("xuất", "output"),
+        audio.output,
+        clock,
+        audio.latency_ms,
+        language.pick("đã giải mã", "decoded"),
+        audio.pcm_frames as f64 / f64::from(audio.sample_rate_hz.max(1)),
+    )
 }
 
 /// One decoded RGBA frame delivered by the binary. The shell uploads it to an
@@ -361,7 +404,9 @@ pub struct Shell {
     pub hide_captions: bool,
     /// Playback speed multiplier.
     pub speed: f32,
-    /// Mute intent (audio device output is deferred; state only in Phase 3).
+    /// Output gain 0.0–1.0, mapped to the engine's sink.
+    pub volume: f32,
+    /// Mute intent, mapped to the engine's sink (the clock keeps running).
     pub muted: bool,
     /// Whether the viewport is in fullscreen.
     pub fullscreen: bool,
@@ -479,6 +524,7 @@ impl Shell {
             auto_advance: false,
             hide_captions: false,
             speed: 1.0,
+            volume: 1.0,
             muted: false,
             fullscreen: false,
             liked: HashSet::new(),
@@ -1543,9 +1589,9 @@ impl Shell {
                     if expanded {
                         let version = match l {
                             Language::Vi => {
-                                format!("v{} · giai đoạn 3", self.environment.version)
+                                format!("v{} · giai đoạn 4", self.environment.version)
                             }
-                            Language::En => format!("v{} · phase 3", self.environment.version),
+                            Language::En => format!("v{} · phase 4", self.environment.version),
                         };
                         let session = l.pick("Phiên ẩn danh", "Anonymous session");
                         ui.add(
@@ -1651,9 +1697,9 @@ impl Shell {
                 ui.label(
                     RichText::new(match l {
                         Language::Vi => {
-                            format!("v{} · giai đoạn 3", self.environment.version)
+                            format!("v{} · giai đoạn 4", self.environment.version)
                         }
-                        Language::En => format!("v{} · phase 3", self.environment.version),
+                        Language::En => format!("v{} · phase 4", self.environment.version),
                     })
                     .size(12.0)
                     .color(theme.colours.text_secondary),
@@ -2485,36 +2531,28 @@ impl Shell {
                         ui.ctx()
                             .send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
                     }
-                    let volume = if self.muted {
-                        format!("{}: {}", l.pick("Âm lượng", "Volume"), l.pick("tắt", "off"))
+                    let mute_label = if self.muted {
+                        l.pick("Tắt tiếng", "Muted").to_owned()
                     } else {
-                        l.pick("Âm lượng", "Volume").to_owned()
+                        l.pick("Tiếng", "Sound").to_owned()
                     };
-                    let volume_response = chip(ui, volume, self.muted);
-                    if volume_response.clicked() {
+                    let mute_response = chip(ui, mute_label, self.muted);
+                    if mute_response.clicked() {
                         self.muted = !self.muted;
                     }
                     let audio_note = match &external {
-                        Some(snapshot) => match &snapshot.audio {
-                            Some(audio) => format!(
-                                "{}: {} {} Hz · {} ch · {}",
-                                l.pick("Track âm thanh", "Audio track"),
-                                audio.codec,
-                                audio.sample_rate_hz,
-                                audio.channels,
-                                l.pick(
-                                    "chưa có thiết bị xuất; đây chỉ là trạng thái tắt tiếng",
-                                    "no device output yet; this is mute state only",
-                                )
-                            ),
-                            None => l
-                                .pick("Không có track âm thanh", "No audio track")
-                                .to_owned(),
-                        },
+                        Some(snapshot) => audio_tooltip(l, snapshot),
                         None => l
                             .pick("Chưa nối engine media", "No media engine attached")
                             .to_owned(),
                     };
+                    mute_response.on_hover_text(audio_note.clone());
+                    ui.spacing_mut().slider_width = 72.0;
+                    let volume_response = ui.add(
+                        egui::Slider::new(&mut self.volume, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    );
                     volume_response.on_hover_text(audio_note);
                     let speed = match self.speed {
                         value if (value - 1.25).abs() < f32::EPSILON => "1.25×",
@@ -3182,8 +3220,8 @@ impl Shell {
                         "Native video playback (H.264 MP4)",
                     ),
                     l.pick(
-                        "MP4 cục bộ hoặc biến thể H.264 được chọn sẽ được giải mã bằng OpenH264; khung hình hiển thị trên sân khấu. Track âm thanh chỉ có metadata, chưa có thiết bị xuất.",
-                        "A local MP4 or the selected H.264 variant decodes with OpenH264 and paints onto the stage. The audio track is metadata only; no device output yet.",
+                        "MP4 cục bộ hoặc biến thể H.264 được chọn sẽ được giải mã bằng OpenH264; khung hình hiển thị trên sân khấu. AAC-LC được giải mã và đưa tới thiết bị xuất mặc định (hoặc null sink khi không có thiết bị); đồng hồ âm thanh điều khiển việc trình chiếu video.",
+                        "A local MP4 or the selected H.264 variant decodes with OpenH264 and paints onto the stage. AAC-LC is decoded and routed to the default output device (or a null sink when headless); the audio clock drives video presentation.",
                     ),
                 );
                 ui.add_space(theme.space.s2);
@@ -3553,8 +3591,8 @@ impl Shell {
                         self.state(Capability::Playback),
                         l.pick("Khung video gốc", "Native video frames"),
                         l.pick(
-                            "OpenH264 giải mã H.264 trong tiến trình; khung hình thật thay poster khi có luồng. Âm thanh là metadata, chưa phát ra thiết bị.",
-                            "OpenH264 decodes H.264 in-process and real frames replace the poster when a stream is available. Audio is metadata only, not device output.",
+                            "OpenH264 giải mã H.264 trong tiến trình; khung hình thật thay poster khi có luồng. AAC-LC được giải mã và phát ra thiết bị xuất, với null sink làm phương án dự phòng.",
+                            "OpenH264 decodes H.264 in-process and real frames replace the poster when a stream is available. AAC-LC is decoded and sent to the host output, with a null sink as the fallback.",
                         ),
                     ),
                     (
@@ -3910,7 +3948,13 @@ mod tests {
                 codec: "AAC-LC".to_owned(),
                 sample_rate_hz: 44_100,
                 channels: 2,
+                output: "device".to_owned(),
+                master_clock: true,
+                latency_ms: 12.0,
+                underruns: 0,
+                pcm_frames: 132_300,
             }),
+            audio_error: None,
             error: None,
         }
     }
@@ -4037,7 +4081,8 @@ mod tests {
 
         shell.muted = true;
         let text = frame_text(&context, &mut shell, 0.01);
-        assert!(text.contains("Volume: off"), "{text}");
+        assert!(text.contains("Muted"), "{text}");
+        assert_eq!(shell.volume, 1.0);
         assert_eq!(
             shell
                 .playback_ui()
