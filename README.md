@@ -39,7 +39,7 @@ Phần lớn ứng dụng TikTok trên desktop thực chất là trang web chạ
 | Bộ nhớ đệm media | LRU có giới hạn trên đĩa | cache của trình duyệt | cache của trình duyệt |
 | Đăng nhập | **không hỗ trợ** | có | có |
 
-Sự đánh đổi này là có chủ đích: tiktok-rs chỉ đọc những gì các endpoint công khai, ẩn danh trả về. Khi edge trả về thử thách WAF, giới hạn tần suất hoặc URL hết hạn, ứng dụng quay về fixture đã lưu, clip cục bộ hoặc ảnh bìa thay vì tìm cách vượt rào.
+Sự đánh đổi này là có chủ đích: tiktok-rs chỉ đọc những gì các endpoint công khai, ẩn danh trả về. Khi không có kết nối mạng hoặc edge trả về thử thách WAF hay giới hạn tần suất, ứng dụng báo lỗi rõ ràng thay vì tìm cách vượt rào hay tự ý phát clip cục bộ; chỉ khi chạy `--offline`/`--fixture` hoặc truyền `--media` thì fixture/clip cục bộ mới được dùng.
 
 ## Mục lục
 
@@ -62,7 +62,7 @@ Sự đánh đổi này là có chủ đích: tiktok-rs chỉ đọc những gì
 **Feed và dữ liệu đọc**
 - **For You:** feed For You ẩn danh, hiển thị dưới dạng pager dọc với ảnh bìa, tác giả, chú thích, âm thanh và các chỉ số. Điều hướng bằng bàn phím và con lăn, có chế độ danh sách và lưới.
 - **Bình luận, hồ sơ và tìm kiếm:** ngăn bình luận, header hồ sơ `@tiktok` và danh sách gợi ý, tất cả đọc qua cùng một client không danh tính.
-- **Dự phòng bằng fixture:** mọi bề mặt đọc đều quay về fixture đã lưu khi câu trả lời live là thử thách, giới hạn tần suất hoặc lỗi mạng, và Settings hiển thị lý do đã được lược bỏ thông tin.
+- **Lỗi mạng rõ ràng:** lần chạy mặc định đọc trực tiếp các endpoint công khai và hiển thị thông báo lỗi kết nối đã bản địa hóa khi không có mạng hoặc edge từ chối, không tự chuyển sang fixture hay clip cục bộ. `--offline` và `--fixture` là cách tường minh để đọc fixture đã lưu, và Settings hiển thị lý do đã được lược bỏ thông tin.
 - **Ảnh bìa:** ảnh JPEG/PNG/WebP được giải mã trong tiến trình và lưu đệm, nên cuộn feed không tải lại thứ đã có trên màn hình.
 
 **Phát lại**
@@ -74,8 +74,8 @@ Sự đánh đổi này là có chủ đích: tiktok-rs chỉ đọc những gì
 - **Streaming có giới hạn:** clip đang phát đi qua client CDN nằm trong allow-list với GET có thể nối tiếp bằng `Range`, trần 64 MiB. `200` khi đang nối tiếp sẽ thay toàn bộ buffer; `206` chỉ được tin khi `Content-Range` bắt đầu đúng vị trí yêu cầu.
 - **Bộ nhớ đệm LRU trên đĩa:** clip được ghi nguyên tử (`.part` + rename) vào cache 384 MiB, khóa bằng SHA-256 của item id, host và path, và bị loại theo `last_used_at`. Hạn mức chỉnh được từ 16 đến 4096 MiB.
 - **Chỉ trước một item:** ảnh bìa và media của item kế tiếp được prefetch đúng một lần (N+1). Cuộn hoặc bỏ qua sẽ hủy job đang chạy một cách hợp tác, nên vuốt nhanh không tạo ra hàng đợi fetch.
-- **Dự phòng trung thực:** URL hết hạn (`403`), thử thách hoặc container hỏng sẽ lần lượt quay về clip đã đệm, clip cục bộ, rồi ảnh bìa. Nhãn trên sân khấu ghi rõ **streaming**, **cached** hay **local**, nên UI không giả vờ clip đang live khi không phải.
-- **Phát lại offline:** `--offline` không mở socket, nhưng clip đã đệm từ phiên trước vẫn phát được.
+- **Dự phòng trung thực:** URL hết hạn (`403`), thử thách hoặc container hỏng sẽ phát lại clip đã đệm nếu có, nếu không thì báo lỗi media và hiển thị ảnh bìa; không tự mở clip cục bộ. Nhãn trên sân khấu ghi rõ **streaming**, **cached** hoặc **Tệp cục bộ/Local file** (chỉ khi người dùng truyền `--media`), nên UI không giả vờ clip đang live khi không phải.
+- **Phát lại offline:** `--offline` không mở socket, nhưng clip đã đệm từ phiên trước vẫn phát được; không có cache thì hiển thị ảnh bìa. `--offline --media <path>` phát tệp cục bộ được chỉ định.
 - **Quản lý cache:** Settings › Dữ liệu và nền tảng hiển thị số mục, số byte và hạn mức, kèm nút xóa cache.
 
 **Thư viện cục bộ và phím tắt**
@@ -114,16 +114,16 @@ Trong lúc chưa có bản phát hành, hãy [tự build từ mã nguồn](#tự
 
 ## Cách dùng
 
-Chạy binary không kèm tham số sẽ mở cửa sổ desktop và thử đọc dữ liệu công khai ẩn danh trước.
+Chạy binary không kèm tham số sẽ mở cửa sổ desktop và thử đọc dữ liệu công khai ẩn danh trực tiếp từ edge. Khi không có mạng, ứng dụng hiển thị lỗi kết nối kèm gợi ý kiểm tra mạng hoặc dùng `--offline`; ứng dụng không tự mở video cục bộ.
 
 ```sh
-# Ứng dụng desktop (mặc định). Đọc live với dự phòng fixture, media streaming.
+# Ứng dụng desktop (mặc định). Đọc trực tiếp từ edge, không tự dùng fixture/clip cục bộ.
 cargo run -p tiktok-rs --features window
 
-# Không mở socket. Clip đã đệm từ trước vẫn phát được.
+# Không mở socket: đọc fixture đã lưu; clip đã đệm từ trước vẫn phát được.
 cargo run -p tiktok-rs --features window -- --offline
 
-# Ép dùng clip cục bộ, dừng ở khung hình 1,5 giây.
+# Phát tệp MP4 cục bộ tường minh, dừng ở khung hình 1,5 giây.
 cargo run -p tiktok-rs --features window -- \
   --offline --media tests/fixtures/media/testh264_3s.mp4 --paused --seek 1.5
 
@@ -133,9 +133,9 @@ cargo run -p tiktok-rs --features window -- --cache-budget-mib 256
 
 | Tham số | Ý nghĩa |
 | --- | --- |
-| `--offline` | Đọc fixture đã lưu và không mở socket. |
+| `--offline` | Đọc fixture đã lưu và không mở socket; chỉ phát lại media đã đệm nếu có. |
 | `--fixture <path>` | Đọc trang For You từ file fixture. |
-| `--media <path>` / `--no-media` | Ép dùng MP4 cục bộ, hoặc tắt video. |
+| `--media <path>` / `--no-media` | Phát tệp MP4 cục bộ được chỉ định (nhãn Tệp cục bộ/Local file), hoặc tắt video. |
 | `--seek <s>`, `--paused` | Vị trí bắt đầu và khung hình xem trước khi dừng. |
 | `--audio <auto\|silent\|off>` | Thiết bị xuất, null sink thời gian thực, hoặc đồng hồ tường. |
 | `--cache-budget-mib <n>` | Hạn mức bộ nhớ đệm media trên đĩa, tính bằng MiB. |

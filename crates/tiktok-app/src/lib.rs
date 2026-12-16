@@ -604,8 +604,6 @@ pub enum MediaSource {
     Streaming,
     /// Read from the bounded on-disk cache.
     Cached,
-    /// The local fixture/poster stood in because streaming was unavailable.
-    LocalFallback,
 }
 
 impl MediaSource {
@@ -613,7 +611,6 @@ impl MediaSource {
         match self {
             MediaSource::Streaming => "streaming",
             MediaSource::Cached => "cached",
-            MediaSource::LocalFallback => "local-fallback",
         }
     }
 }

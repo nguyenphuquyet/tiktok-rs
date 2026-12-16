@@ -319,8 +319,8 @@ pub enum PlaybackSourceUi {
     Streaming,
     /// Read from the bounded disk cache.
     Cached,
-    /// The local fixture/poster stood in because streaming was unavailable.
-    LocalFallback,
+    /// Explicit `--media` local file opened by the user.
+    LocalFile,
 }
 
 fn source_label(language: Language, source: PlaybackSourceUi) -> &'static str {
@@ -329,8 +329,8 @@ fn source_label(language: Language, source: PlaybackSourceUi) -> &'static str {
         (Language::En, PlaybackSourceUi::Streaming) => "Streaming",
         (Language::Vi, PlaybackSourceUi::Cached) => "Đã lưu",
         (Language::En, PlaybackSourceUi::Cached) => "Cached",
-        (Language::Vi, PlaybackSourceUi::LocalFallback) => "Cục bộ",
-        (Language::En, PlaybackSourceUi::LocalFallback) => "Local fallback",
+        (Language::Vi, PlaybackSourceUi::LocalFile) => "Tệp cục bộ",
+        (Language::En, PlaybackSourceUi::LocalFile) => "Local file",
     }
 }
 
@@ -1330,7 +1330,7 @@ impl Shell {
     }
 
     /// Record why the comment thread could not be loaded (gated, challenge,
-    /// rate limit, or offline fallback). The drawer shows this honestly.
+    /// rate limit, or no connection). The drawer shows this honestly.
     pub fn set_comments_error(&mut self, message: impl Into<String>) {
         self.comments_error = Some(message.into());
     }
@@ -2391,6 +2391,23 @@ impl Shell {
 
         if self.feed.is_empty() {
             ui.add_space(theme.space.s6);
+            if let Some(error) = self.feed_error.as_deref() {
+                widgets::empty_state(
+                    ui,
+                    &theme,
+                    l.pick("Không tải được feed", "Could not load the feed"),
+                    error,
+                );
+                widgets::hint(
+                    ui,
+                    &theme,
+                    l.pick(
+                        "Hãy kiểm tra kết nối mạng rồi mở lại ứng dụng, hoặc chạy với --offline để đọc fixture đã lưu.",
+                        "Check your network connection and reopen the app, or run with --offline to read saved fixtures.",
+                    ),
+                );
+                return;
+            }
             widgets::empty_state(
                 ui,
                 &theme,
@@ -2406,10 +2423,10 @@ impl Shell {
                 l,
                 self.feed_state,
                 l.pick("Dành cho bạn", "For You"),
-                self.feed_error.as_deref().unwrap_or(l.pick(
+                l.pick(
                     "Chưa nạp được feed trực tuyến hay fixture. Hãy kiểm tra kết nối hoặc dùng --offline.",
                     "No live or fixture feed was loaded. Check the network or use --offline.",
-                )),
+                ),
             );
             return;
         }
@@ -4591,8 +4608,8 @@ impl Shell {
                         self.state(Capability::FeedSample),
                         l.pick("Đọc công khai + fixture", "Public reads + fixtures"),
                         l.pick(
-                            "Mặc định đọc các endpoint công khai ẩn danh và tự lùi về fixture khi edge chặn; không ký và không có phiên.",
-                            "By default the client reads public anonymous endpoints and falls back to fixtures when the edge blocks; no signing, no session.",
+                            "Mặc định đọc trực tiếp các endpoint công khai ẩn danh và báo lỗi kết nối khi không có mạng hoặc edge chặn; --offline/--fixture là cách tường minh để đọc fixture. Không ký và không có phiên.",
+                            "By default the client reads public anonymous endpoints live and reports a connection error when offline or the edge blocks; --offline/--fixture explicitly read fixtures. No signing, no session.",
                         ),
                     ),
                     (
@@ -5142,7 +5159,7 @@ mod tests {
         for (source, expected) in [
             (PlaybackSourceUi::Streaming, "Streaming"),
             (PlaybackSourceUi::Cached, "Cached"),
-            (PlaybackSourceUi::LocalFallback, "Local fallback"),
+            (PlaybackSourceUi::LocalFile, "Local file"),
         ] {
             let mut snapshot = playback_snapshot(id, 1.0, 3.0, true);
             snapshot.source = Some(source);
@@ -5153,6 +5170,11 @@ mod tests {
 
         shell.set_language(Language::Vi);
         let mut snapshot = playback_snapshot(id, 1.0, 3.0, true);
+        snapshot.source = Some(PlaybackSourceUi::LocalFile);
+        shell.set_playback_ui(Some(snapshot.clone()));
+        let text = frame_text(&context, &mut shell, 0.05);
+        assert!(text.contains("Tệp cục bộ"), "{text}");
+        assert!(!text.contains("Local fallback"), "{text}");
         snapshot.source = Some(PlaybackSourceUi::Cached);
         shell.set_playback_ui(Some(snapshot));
         let text = frame_text(&context, &mut shell, 0.1);
@@ -5166,6 +5188,38 @@ mod tests {
         shell.set_language(Language::En);
         let text = frame_text(&context, &mut shell, 0.2);
         assert!(text.contains("Loading video · Streaming"), "{text}");
+    }
+
+    #[test]
+    fn empty_feed_with_error_shows_connection_state_not_fixture_pipeline() {
+        let context = egui::Context::default();
+        for (language, title, hint) in [
+            (Language::Vi, "Không tải được feed", "kiểm tra kết nối mạng"),
+            (
+                Language::En,
+                "Could not load the feed",
+                "Check your network connection",
+            ),
+        ] {
+            let error = match language {
+                Language::Vi => {
+                    "Không có kết nối mạng: không tải được feed trực tuyến. Hãy kiểm tra kết nối rồi mở lại ứng dụng."
+                }
+                Language::En => {
+                    "No network connection: the live feed could not be loaded. Check your connection and reopen the app."
+                }
+            };
+            let mut shell = Shell::new(Vec::new());
+            shell.set_language(language);
+            shell.feed_error = Some(error.to_owned());
+            let text = frame_text(&context, &mut shell, 0.0);
+            assert!(text.contains(title), "{text}");
+            assert!(text.contains(error), "{text}");
+            assert!(text.contains(hint), "{text}");
+            assert!(text.contains("--offline"), "{text}");
+            assert!(!text.contains("Pipeline fixture"), "{text}");
+            assert!(!text.contains("fixture pipeline"), "{text}");
+        }
     }
 
     #[test]

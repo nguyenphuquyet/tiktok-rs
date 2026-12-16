@@ -6,15 +6,20 @@
 //! workers and the shell stops repainting until input or background work wakes
 //! it.
 //!
-//! The default run tries the public anonymous reads (For You, cover
+//! The default run reads the public anonymous reads (For You, cover
 //! thumbnails, comments, the `@tiktok` profile header, suggestions and
-//! oEmbed) and falls back to the saved fixtures on a WAF challenge, rate limit
-//! or network failure. The active clip streams from the allow-listed CDN with a
-//! Range-resumable, 64 MiB-capped GET and is written atomically to a bounded
-//! LRU cache; the next item's cover and media are prefetched once. On an
-//! expired URL, challenge or malformed container the local MP4/poster stands
-//! in. `--offline` opens no socket (a cache hit may still replay). There is
-//! still no signing, no CAPTCHA solving and no retry on a challenge.
+//! oEmbed) directly from the live edge. When the connection fails or the edge
+//! refuses, the app shows a localized error instead of silently substituting
+//! saved fixtures or a local clip; `--offline` and `--fixture` remain explicit
+//! ways to read saved fixture data. The active clip streams from the
+//! allow-listed CDN with a Range-resumable, 64 MiB-capped GET and is written
+//! atomically to a bounded LRU cache; the next item's cover and media are
+//! prefetched once. On an expired URL, challenge or malformed container the
+//! app replays the cached clip if one exists, otherwise it shows a localized
+//! media error and the poster; no automatic local clip is opened. `--offline`
+//! opens no socket (a cache hit may still replay), and `--media` explicitly
+//! opens a local MP4. There is still no signing, no CAPTCHA solving and no
+//! retry on a challenge.
 //!
 //! The `window` feature is on by default. CI builds with `--no-default-features`
 //! so no display or GPU is required; `--bench`, `--media-bench` and
@@ -92,8 +97,9 @@ OPTIONS:
         --caps           Print the compiled-in capability table
         --auth-map       Describe the opt-in auth-webview map (design only)
         --json           Print the capability table or probe report as JSON
-        --offline        Never open a socket; use saved fixtures and identity-free cache
-        --fixture <path> Saved /foryou HTML (default: tests/fixtures/web/foryou.body.txt)
+        --offline        Never open a socket; read saved fixtures and replay cached media
+        --fixture <path> Read /foryou HTML from a file instead of the live edge
+                         (default fixture path: tests/fixtures/web/foryou.body.txt)
         --live-probe     Bounded anonymous public read probe; prints redacted states
         --open-comments  Start with the read-only comment drawer open
         --window         Run the real desktop window (default when no action is given)
@@ -121,18 +127,21 @@ OPTIONS:
         --frames <n>     Frames to wait before a screenshot (default 16)
         --size <WxH>     Window/screenshot size (default 1280x800, min 960x640)
 
-The default run reads the public anonymous endpoints and falls back to the saved
-fixtures when the edge answers with a WAF challenge, a rate limit or a network
-failure. The active clip is streamed with a Range-resumable, byte-capped GET
-through the allow-listed CDN client (64 MiB ceiling) and written atomically to a
-bounded least-recently-used disk cache; the next item's cover and media are
-prefetched once. An expired URL (403), challenge or malformed container falls
-back to the local clip/poster. `--offline` plays the local clip (or a cached
-clip) and never opens a socket. AAC-LC audio is decoded in-process and routed to
-the default output device, or to a real-time null sink when no device is
-available (headless). The audio clock drives video presentation; speed changes
-resample linearly. The client never signs, solves a CAPTCHA or retries a
-challenge.
+The default run reads the public anonymous endpoints live and shows a localized
+error when there is no network connection or the edge refuses the read; it does
+not silently substitute saved fixtures or a local clip. Use --offline or
+--fixture to read saved fixture data explicitly. The active clip is streamed
+with a Range-resumable, byte-capped GET through the allow-listed CDN client
+(64 MiB ceiling) and written atomically to a bounded least-recently-used disk
+cache; the next item's cover and media are prefetched once. An expired URL
+(403), challenge or malformed container replays the cached clip when available,
+otherwise it shows a localized media error and the poster. `--offline` opens no
+socket and can replay a cached clip; without a cached clip it shows the poster.
+`--media <path>` explicitly plays a local MP4, labeled as a local file.
+AAC-LC audio is decoded in-process and routed to the default output device, or
+to a real-time null sink when no device is available (headless). The audio
+clock drives video presentation; speed changes resample linearly. The client
+never signs, solves a CAPTCHA or retries a challenge.
 ";
 
 fn main() -> ExitCode {
@@ -505,10 +514,10 @@ fn fixture_path(options: &Options) -> PathBuf {
     options.fixture.clone().unwrap_or_else(default_fixture)
 }
 
-/// Resolve the local MP4 used when no live variant is available (or when the
-/// user asked for a local file). An explicit `--media` path must exist; the
-/// default candidates are the authorized source clip and then the committed
-/// 3-second derived fixture. `--no-media` disables video entirely.
+/// Resolve an explicitly requested local MP4 (`--media`). Without `--media`
+/// there is no automatic local clip: live streaming or replaying cached media
+/// is used, and the poster stands in when neither is available. `--no-media`
+/// disables video entirely, and an explicit `--media` path must exist.
 fn local_media_candidate(options: &Options) -> Result<Option<PathBuf>, CliError> {
     if options.no_media {
         return Ok(None);
@@ -521,15 +530,6 @@ fn local_media_candidate(options: &Options) -> Result<Option<PathBuf>, CliError>
             )));
         }
         return Ok(Some(path.clone()));
-    }
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for candidate in [
-        manifest.join("../../../../testh264.mp4"),
-        manifest.join("../../tests/fixtures/media/testh264_3s.mp4"),
-    ] {
-        if candidate.is_file() {
-            return Ok(Some(candidate));
-        }
     }
     Ok(None)
 }
@@ -552,8 +552,9 @@ fn bench_media_candidate(options: &Options) -> Result<PathBuf, CliError> {
     if bench_fixture.is_file() {
         return Ok(bench_fixture);
     }
-    local_media_candidate(options)?
-        .ok_or_else(|| CliError::Failed("no media file found for --media-bench".to_owned()))
+    Err(CliError::Failed(
+        "no media file found for --media-bench".to_owned(),
+    ))
 }
 
 /// Inter (bundled in `tiktok-ui`) covers Latin, Greek, Cyrillic and Vietnamese.
@@ -943,9 +944,9 @@ fn describe_error(error: &AppError, language: Language) -> String {
         }
         AppError::Network { .. } => {
             if vi {
-                "Lỗi mạng khi tải dữ liệu công khai (không thử lại).".to_owned()
+                "Lỗi kết nối mạng khi tải dữ liệu công khai (không thử lại).".to_owned()
             } else {
-                "Network error while loading public data (no retry).".to_owned()
+                "Network error: could not connect while loading public data (no retry).".to_owned()
             }
         }
         other => {
@@ -957,6 +958,34 @@ fn describe_error(error: &AppError, language: Language) -> String {
             } else {
                 format!("Could not load public data ({category}). Use --offline for fixtures.")
             }
+        }
+    }
+}
+
+/// Localized explanation for a failed live feed load. Network failures say so
+/// directly and tell the user to check the connection and reopen the app.
+fn describe_feed_error(error: &AppError, language: Language) -> String {
+    match error {
+        AppError::Network { .. } => match language {
+            Language::Vi => {
+                "Không có kết nối mạng: không tải được feed trực tuyến. Hãy kiểm tra kết nối rồi mở lại ứng dụng.".to_owned()
+            }
+            Language::En => {
+                "No network connection: the live feed could not be loaded. Check your connection and reopen the app.".to_owned()
+            }
+        },
+        other => describe_error(other, language),
+    }
+}
+
+fn describe_empty_feed_error(language: Language) -> String {
+    match language {
+        Language::Vi => {
+            "Feed trực tuyến không trả về mục nào. Hãy kiểm tra kết nối rồi mở lại ứng dụng."
+                .to_owned()
+        }
+        Language::En => {
+            "The live feed returned no items. Check your connection and reopen the app.".to_owned()
         }
     }
 }
@@ -1242,93 +1271,90 @@ fn open_media_cache(budget_mib: u64) -> Option<Arc<Mutex<MediaCache>>> {
     }
 }
 
-/// Load the default anonymous session from the live edge. Every surface falls
-/// back to the saved fixture when the edge refuses; the note records redacted
-/// per-surface categories and is shown in Settings.
+/// Load the default anonymous session from the live edge. A connection or edge
+/// failure returns an empty session with a localized feed error; it never
+/// substitutes saved fixtures. The note records redacted per-surface
+/// categories and is shown in Settings.
 #[cfg(feature = "window")]
 async fn load_live_data(options: &Options) -> Loaded {
+    let (store, _) = open_client_store();
+    match AnonymousClient::new(store) {
+        Ok(client) => load_live_data_with_client(client, options).await,
+        Err(error) => {
+            let mut loaded = Loaded {
+                source_note: Some(format!(
+                    "live read: client=error({}); no fixture fallback",
+                    error_category(&error)
+                )),
+                ..Default::default()
+            };
+            loaded.feed_error = Some(describe_error(&error, options.language));
+            loaded
+        }
+    }
+}
+
+/// Live read with an injected client, so tests can verify offline behavior
+/// against a closed loopback port without touching the external network.
+#[cfg(feature = "window")]
+async fn load_live_data_with_client(client: AnonymousClient, options: &Options) -> Loaded {
     let mut loaded = Loaded::default();
     let mut notes: Vec<String> = Vec::new();
-    let (store, _) = open_client_store();
-    let client = match AnonymousClient::new(store) {
-        Ok(client) => client,
-        Err(error) => {
-            notes.push(format!("client=error({})", error_category(&error)));
-            let mut offline = load_offline_data(options);
-            offline.source_note = Some(format!("live fallback ({}); fixtures", notes.join(", ")));
-            return offline;
-        }
-    };
     let map = || Box::new(DefaultCapabilityMap) as Box<dyn CapabilityMap>;
 
-    let live_page = match LiveFeedService::new(client.clone(), map()).load().await {
+    let page = match LiveFeedService::new(client.clone(), map()).load().await {
         Ok(page) if !page.items.is_empty() => {
             notes.push("feed=live".to_owned());
-            Some(page)
+            page
         }
         Ok(_) => {
-            notes.push("feed=live-empty".to_owned());
-            None
+            loaded.feed_error = Some(describe_empty_feed_error(options.language));
+            loaded.source_note = Some("live read: feed=empty-live; no fixture fallback".to_owned());
+            return loaded;
         }
         Err(error) => {
-            notes.push(format!("feed=fallback({})", error_category(&error)));
-            None
+            loaded.feed_error = Some(describe_feed_error(&error, options.language));
+            loaded.source_note = Some(format!(
+                "live read: feed=error({}); no fixture fallback",
+                error_category(&error)
+            ));
+            return loaded;
         }
-    };
-    let live_feed = live_page.is_some();
-    let page = match live_page {
-        Some(page) => page,
-        None => match load_fixture_page(&fixture_path(options)) {
-            Ok(page) => page,
-            Err(error) => {
-                loaded.feed_error = Some(error.to_string());
-                FeedPage::default()
-            }
-        },
     };
     loaded.cards = page.items.iter().map(card_from_item).collect();
     loaded.media = Some(LoadedMedia {
         client: Some(client.clone()),
         urls: media_urls(&page),
         covers: cover_urls(&page),
-        allow_streaming: live_feed && !options.no_media && options.media.is_none(),
+        allow_streaming: !options.no_media && options.media.is_none(),
     });
 
-    if live_feed {
-        let thumbnails = ThumbnailService::new(client.clone());
-        let now = unix_now();
-        let mut ok = 0usize;
-        let mut attempted = 0usize;
-        for item in page.items.iter().take(2) {
-            let Some(url) = cover_url(item) else {
-                continue;
-            };
-            attempted += 1;
-            match thumbnails.fetch_cover(url, now).await {
-                Ok(poster) => {
-                    loaded.posters.push((item.id.clone(), poster));
-                    ok += 1;
-                }
-                Err(error) => {
-                    notes.push(format!("cover=error({})", error_category(&error)));
-                }
+    let thumbnails = ThumbnailService::new(client.clone());
+    let now = unix_now();
+    let mut ok = 0usize;
+    let mut attempted = 0usize;
+    for item in page.items.iter().take(2) {
+        let Some(url) = cover_url(item) else {
+            continue;
+        };
+        attempted += 1;
+        match thumbnails.fetch_cover(url, now).await {
+            Ok(poster) => {
+                loaded.posters.push((item.id.clone(), poster));
+                ok += 1;
+            }
+            Err(error) => {
+                notes.push(format!("cover=error({})", error_category(&error)));
             }
         }
-        notes.push(format!("covers={ok}/{attempted}"));
-        if options.no_media {
-            notes.push("media=fallback(disabled)".to_owned());
-        } else if options.media.is_some() {
-            notes.push("media=fallback(explicit-local)".to_owned());
-        } else if !page.items.is_empty() {
-            notes.push("media=runtime".to_owned());
-        } else {
-            notes.push("media=fallback(no-variant)".to_owned());
-        }
-    } else if let Some(first) = page.items.first() {
-        if let Some(poster) = load_offline_poster() {
-            loaded.posters.push((first.id.clone(), poster));
-        }
-        notes.push("covers=fixture-sample".to_owned());
+    }
+    notes.push(format!("covers={ok}/{attempted}"));
+    if options.no_media {
+        notes.push("media=disabled".to_owned());
+    } else if options.media.is_some() {
+        notes.push("media=explicit-local".to_owned());
+    } else {
+        notes.push("media=runtime".to_owned());
     }
 
     if let Some(item) = page.items.first() {
@@ -1961,7 +1987,13 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     let mut app = WindowApp {
         shell,
         screenshot: screenshot_job,
-        media: MediaRuntime::new(local_media, media_setup, options.seek_s, options.audio),
+        media: MediaRuntime::new(
+            local_media,
+            media_setup,
+            options.seek_s,
+            options.audio,
+            options.language,
+        ),
         library,
         last_search_query: None,
         marked_cached: HashSet::new(),
@@ -2169,8 +2201,10 @@ struct MediaSetup {
 ///
 /// Media is cached-first; on a miss the active clip streams in the background
 /// while the next item's cover and media are prefetched. A 403, challenge,
-/// malformed container or a disabled/cancelled fetch falls back to the local
-/// clip, and the stage badge says which source is playing.
+/// malformed container or disabled/cancelled fetch replays the cached clip
+/// when one exists, otherwise it reports a localized media error and shows the
+/// poster (no automatic local clip). Only an explicit `--media` opens a local
+/// MP4, labeled as a local file.
 #[cfg(feature = "window")]
 struct MediaRuntime {
     engine: Option<PlaybackEngine>,
@@ -2182,6 +2216,7 @@ struct MediaRuntime {
     allow_streaming: bool,
     allow_cached: bool,
     audio: AudioOutputMode,
+    language: Language,
     error: Option<String>,
     source: Option<PlaybackSourceUi>,
     last_playing: Option<bool>,
@@ -2205,6 +2240,7 @@ impl MediaRuntime {
         setup: MediaSetup,
         initial_seek_s: Option<f64>,
         audio: AudioOutputMode,
+        language: Language,
     ) -> Self {
         Self {
             engine: None,
@@ -2216,6 +2252,7 @@ impl MediaRuntime {
             allow_streaming: setup.allow_streaming,
             allow_cached: setup.allow_cached,
             audio,
+            language,
             error: None,
             source: None,
             last_playing: None,
@@ -2304,13 +2341,14 @@ impl MediaRuntime {
         }
     }
 
-    /// Open the local clip. Returns false when no clip exists or it fails to
-    /// open; the caller then shows the poster instead of a false "local" chip.
+    /// Open the explicitly requested local clip (`--media`). Returns false when
+    /// no clip was requested or it fails to open; the caller then shows the
+    /// poster instead of a false source chip.
     fn open_local(&mut self, shell: &mut Shell) -> bool {
         let Some(path) = self.local_media.clone() else {
             return false;
         };
-        self.source = Some(PlaybackSourceUi::LocalFallback);
+        self.source = Some(PlaybackSourceUi::LocalFile);
         let options = self.player_options(shell);
         match PlaybackEngine::open(&path, options) {
             Ok(engine) => {
@@ -2329,7 +2367,14 @@ impl MediaRuntime {
         match source {
             MediaSource::Streaming => PlaybackSourceUi::Streaming,
             MediaSource::Cached => PlaybackSourceUi::Cached,
-            MediaSource::LocalFallback => PlaybackSourceUi::LocalFallback,
+        }
+    }
+
+    /// Localized error when media cannot be streamed and no cached copy exists.
+    fn media_unavailable(&self, detail: &str) -> String {
+        match self.language {
+            Language::Vi => format!("Không tải được media: {detail}"),
+            Language::En => format!("Media unavailable: {detail}"),
         }
     }
 
@@ -2366,6 +2411,8 @@ impl MediaRuntime {
             self.error = None;
             return;
         }
+        // Only an explicit `--media` opens a local clip here. Without one,
+        // there is nothing to play yet; the poster stands in.
         if !self.open_local(shell) {
             self.source = None;
         }
@@ -2469,7 +2516,7 @@ impl MediaRuntime {
                     {
                         self.jobs.active = None;
                         if self.item_id.as_deref() == Some(item_id.as_str()) {
-                            println!("media=fallback({error}) ms={elapsed_ms:.1}");
+                            println!("media=unavailable({error}) ms={elapsed_ms:.1}");
                             // The key ignores the expiring query, so a refreshed
                             // URL may still hit an entry written earlier.
                             let cached = self
@@ -2479,9 +2526,9 @@ impl MediaRuntime {
                             if let Some(payload) = cached {
                                 self.pending_cached.push(item_id.clone());
                                 self.open_bytes(shell, payload.bytes, PlaybackSourceUi::Cached);
-                            } else if !self.open_local(shell) {
+                            } else {
                                 self.source = None;
-                                self.error = Some(format!("media unavailable: {error}"));
+                                self.error = Some(self.media_unavailable(&error));
                             }
                         }
                     } else if self
@@ -3524,7 +3571,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_media_must_exist_and_no_media_disables_the_fallback() {
+    fn explicit_media_must_exist_and_default_has_no_local_clip() {
         let explicit = local_media_candidate(&Options {
             media: Some(media_fixture()),
             ..Default::default()
@@ -3545,16 +3592,43 @@ mod tests {
         .expect("no media is not an error");
         assert!(disabled.is_none());
 
-        let fallback = local_media_candidate(&Options::default()).expect("default candidate");
-        let name = fallback
-            .as_deref()
-            .and_then(Path::file_name)
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or("");
+        let default = local_media_candidate(&Options::default()).expect("default is not an error");
         assert!(
-            matches!(name, "testh264.mp4" | "testh264_3s.mp4"),
-            "{fallback:?}"
+            default.is_none(),
+            "default run must not select a local clip: {default:?}"
         );
+    }
+
+    #[cfg(feature = "window")]
+    #[tokio::test]
+    async fn offline_live_load_reports_connection_error_without_fixture_fallback() {
+        for (language, expected) in [
+            (Language::Vi, "kết nối mạng"),
+            (Language::En, "No network connection"),
+        ] {
+            let base = Url::parse("http://127.0.0.1:9").expect("loopback url");
+            let client = AnonymousClient::for_tests(base, None).expect("loopback client");
+            let loaded = load_live_data_with_client(
+                client,
+                &Options {
+                    language,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(loaded.cards.is_empty());
+            assert!(loaded.posters.is_empty());
+            assert!(loaded.comment_thread.is_none());
+            assert!(loaded.comments_error.is_none());
+            assert!(loaded.profile.is_none());
+            assert!(loaded.suggestions.is_empty());
+            assert!(loaded.media.is_none());
+            let error = loaded.feed_error.expect("feed error");
+            assert!(error.contains(expected), "{error}");
+            let note = loaded.source_note.expect("source note");
+            assert!(note.contains("feed=error"), "{note}");
+            assert!(note.contains("no fixture fallback"), "{note}");
+        }
     }
 
     #[cfg(feature = "window")]
