@@ -470,6 +470,8 @@ pub struct Shell {
     pending_seek_s: Option<f64>,
     /// Progress-bar scrub fraction while the pointer is down, if any.
     scrub: Option<f32>,
+    /// Embedded brand artwork, uploaded once to the egui context on first paint.
+    brand_icon: Option<egui::TextureHandle>,
     budget: GlassBudget,
     ambient: color::TintTransition,
     map: Box<dyn CapabilityMap>,
@@ -486,6 +488,31 @@ pub struct Shell {
 /// `mm:ss` for the mocked playback clock.
 fn clock(seconds: u32) -> String {
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// Decode the embedded brand artwork into RGBA pixels for egui. No file I/O:
+/// the PNG bytes are compiled into the crate.
+fn brand_icon_image() -> Option<egui::ColorImage> {
+    let bytes = include_bytes!("../../../assets/icon/icon-256.png");
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    let pixels = &buffer[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => pixels.to_vec(),
+        png::ColorType::Rgb => pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+            .collect(),
+        _ => return None,
+    };
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [info.width as usize, info.height as usize],
+        &rgba,
+    ))
 }
 
 /// Fill the four corner notches of a rounded rect with a flat colour.
@@ -580,6 +607,7 @@ impl Shell {
             cache_clear_requested: false,
             pending_seek_s: None,
             scrub: None,
+            brand_icon: None,
             budget: GlassBudget::new(4),
             ambient,
             map,
@@ -1140,6 +1168,13 @@ impl Shell {
         );
 
         // Left: brand mark, name and history.
+        if self.brand_icon.is_none() {
+            self.brand_icon = brand_icon_image().map(|image| {
+                ui.ctx()
+                    .load_texture("brand-icon", image, egui::TextureOptions::LINEAR)
+            });
+        }
+        let brand_icon = self.brand_icon.clone();
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(left_rect)
@@ -1147,21 +1182,30 @@ impl Shell {
             |ui| {
                 ui.set_clip_rect(left_rect);
                 let (mark, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                ui.painter().rect_filled(
-                    mark,
-                    egui::CornerRadius::same(7),
-                    theme.colours.accent_brand,
-                );
-                ui.painter().line_segment(
-                    [
-                        mark.left_bottom() + Vec2::new(6.0, -6.0),
-                        mark.right_top() + Vec2::new(-6.0, 6.0),
-                    ],
-                    Stroke::new(2.2, theme.colours.accent_secondary),
-                );
+                if let Some(icon) = &brand_icon {
+                    ui.painter().image(
+                        icon.id(),
+                        mark,
+                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    ui.painter().rect_filled(
+                        mark,
+                        egui::CornerRadius::same(7),
+                        theme.colours.accent_brand,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            mark.left_bottom() + Vec2::new(6.0, -6.0),
+                            mark.right_top() + Vec2::new(-6.0, 6.0),
+                        ],
+                        Stroke::new(2.2, theme.colours.accent_secondary),
+                    );
+                }
                 ui.add_space(9.0);
                 ui.label(
-                    RichText::new("tiktok-rs")
+                    RichText::new("TikTok")
                         .font(crate::theme::bold(16.0))
                         .color(theme.colours.text_primary),
                 );
@@ -2045,33 +2089,8 @@ impl Shell {
         let bar_top = stage.bottom() - bar_height;
         let bar = Rect::from_min_max(egui::pos2(stage.left(), bar_top), stage.max);
 
-        // Bottom scrim from the caption up to the control bar; a small top
-        // scrim keeps the item counter legible.
-        let gradient_top = (bar_top - 240.0).max(stage.top());
-        let mut bottom_mesh = egui::Mesh::default();
-        bottom_mesh.vertices.push(egui::epaint::Vertex {
-            pos: egui::pos2(stage.left(), gradient_top),
-            uv: egui::Pos2::ZERO,
-            color: Color32::TRANSPARENT,
-        });
-        bottom_mesh.vertices.push(egui::epaint::Vertex {
-            pos: egui::pos2(stage.right(), gradient_top),
-            uv: egui::Pos2::ZERO,
-            color: Color32::TRANSPARENT,
-        });
-        bottom_mesh.vertices.push(egui::epaint::Vertex {
-            pos: egui::pos2(stage.left(), bar_top),
-            uv: egui::Pos2::ZERO,
-            color: Color32::from_black_alpha(190),
-        });
-        bottom_mesh.vertices.push(egui::epaint::Vertex {
-            pos: egui::pos2(stage.right(), bar_top),
-            uv: egui::Pos2::ZERO,
-            color: Color32::from_black_alpha(190),
-        });
-        bottom_mesh.add_triangle(0, 1, 2);
-        bottom_mesh.add_triangle(2, 1, 3);
-        stage_painter.add(egui::Shape::mesh(bottom_mesh));
+        // No bottom scrim: the caption sits directly over the video/poster.
+        // A small top scrim keeps the item counter legible.
 
         // Top scrim: the same fade, but tessellated along the stage's rounded
         // top corners. A plain quad would paint black into the corner notches,

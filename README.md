@@ -23,7 +23,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/readme/hero.png" alt="tiktok-rs đang phát một clip For You trong sân khấu, kèm feed, thanh điều khiển và nhãn nguồn phát" width="100%">
+  <img src="docs/readme/playing-light.png" alt="tiktok-rs ở chế độ sáng đang phát một clip For You trong sân khấu, kèm feed, thanh điều khiển và nhãn nguồn phát" width="100%">
 </p>
 
 ## Vì sao chọn tiktok-rs
@@ -86,12 +86,12 @@ Sự đánh đổi này là có chủ đích: tiktok-rs chỉ đọc những gì
 ## Ảnh chụp
 
 <p align="center">
-  <img src="docs/readme/playing-light.png" alt="tiktok-rs ở chế độ sáng với một clip đang phát trong sân khấu" width="100%">
+  <img src="docs/readme/streaming-dark.png" alt="tiktok-rs ở chế độ tối, clip đang phát trực tiếp qua CDN với nhãn Phát trực tuyến" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/readme/settings.png" alt="Settings của tiktok-rs hiển thị ranh giới phiên ẩn danh và mục dữ liệu, nền tảng" width="49%">
-  <img src="docs/readme/foryou-dark.png" alt="Feed For You dạng danh sách ở chế độ tối" width="49%">
+  <img src="docs/readme/streaming-cached.png" alt="Cùng clip ở chế độ tối nhưng phát từ bộ nhớ đệm LRU trên đĩa với nhãn Đã lưu" width="49%">
+  <img src="docs/readme/cache-settings.png" alt="Settings của tiktok-rs hiển thị mục Dữ liệu và nền tảng cùng bộ nhớ đệm media" width="49%">
 </p>
 
 ## Cài đặt

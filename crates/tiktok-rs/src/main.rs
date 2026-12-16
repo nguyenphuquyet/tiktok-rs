@@ -2490,14 +2490,21 @@ impl eframe::App for WindowApp {
                 .playback_ui()
                 .and_then(|snapshot| snapshot.error.as_ref())
                 .is_some();
-            let video_ready = match &active_id {
-                Some(id) if self.media.expects_video() && !error_shown => {
-                    match self.shell.video_frame_pts_ms(id) {
-                        Some(pts) => job.wait_pts_ms.is_none_or(|target| pts >= target - 100),
-                        None => false,
+            // Only the For You route paints the video stage; on Settings and
+            // other routes a missing frame must not hold the capture until the
+            // timeout.
+            let video_ready = if self.shell.route != Route::ForYou {
+                true
+            } else {
+                match &active_id {
+                    Some(id) if self.media.expects_video() && !error_shown => {
+                        match self.shell.video_frame_pts_ms(id) {
+                            Some(pts) => job.wait_pts_ms.is_none_or(|target| pts >= target - 100),
+                            None => false,
+                        }
                     }
+                    _ => true,
                 }
-                _ => true,
             };
             if !job.requested && job.frames >= job.warmup && video_ready {
                 job.requested = true;
