@@ -11,3 +11,5 @@ publish.workspace = true
 openh264.workspace = true
 thiserror.workspace = true
 wide.workspace = true
+symphonia.workspace = true
+cpal.workspace = true

@@ -3,16 +3,20 @@
 //!
 //! Phase 3 uses in-process H.264 (`openh264`) with software conversion and
 //! `egui` texture upload, as accepted in `ADR-0013` after Spike 1 confirmed a
-//! real 1080×1920 GOP decode. The crate owns no network I/O and constructs no
-//! TikTok URL; callers supply a local file or fetched bytes.
+//! real 1080×1920 GOP decode. Phase 4 adds AAC-LC decode (`symphonia`), a
+//! `cpal`/null audio sink and the audio-master clock. The crate owns no network
+//! I/O and constructs no TikTok URL; callers supply a local file or fetched
+//! bytes.
 
 #![forbid(unsafe_code)]
 
+pub mod audio;
 pub mod color;
 pub mod decode;
 pub mod mp4;
 pub mod player;
 
+pub use audio::{AudioControl, AudioOutput, AudioOutputMode, AudioPipeline, AudioStatus};
 pub use color::{ColorInfo, Matrix, SpsInfo, parse_sps, yuv420_to_rgba};
 pub use decode::OpenH264Backend;
 pub use mp4::{AudioTrack, AvcConfig, Movie, Sample, VideoTrack, open_movie};

@@ -1,4 +1,4 @@
-//! Worker-thread playback engine: bounded frame queue, wall-clock timeline,
+//! Worker-thread playback engine: bounded frame queue, audio-master timeline,
 //! seek-to-keyframe, play/pause/speed/loop and clean teardown.
 //!
 //! The UI thread never decodes. It reads a [`PlaybackSnapshot`], applies user
@@ -6,6 +6,13 @@
 //! decodes access units in container decode order, maps decoded pictures to
 //! display-order PTS values, drops frames before a seek target, and stops
 //! decoding when the bounded queue is full or playback is paused.
+//!
+//! When an audio track is decoded the clock is the number of frames the output
+//! sink has actually consumed, corrected for the device's predicted latency.
+//! The video presenter then compares each frame PTS against that clock, keeping
+//! A/V drift bounded. If audio is off, unavailable, or has drained past the end
+//! of its (usually slightly shorter) track, the engine hands the clock back to
+//! a monotonic wall clock anchored at the last audio position.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -13,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::audio::{AudioControl, AudioOutputMode, AudioPipeline, AudioStatus};
 use crate::decode::{OpenH264Backend, yuv_to_frame};
 use crate::mp4::{Movie, open_movie};
 use crate::{Frame, MediaError, VideoBackend};
@@ -26,7 +34,7 @@ pub const MAX_READY_FRAMES: usize = 32;
 /// Tolerance in milliseconds when selecting a frame to present.
 const PRESENT_TOLERANCE_MS: i64 = 18;
 
-/// Audio track metadata parsed from the container. No audio device is opened.
+/// Audio track metadata parsed from the container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioInfo {
     pub codec: &'static str,
@@ -38,6 +46,10 @@ pub struct AudioInfo {
 pub struct PlayerOptions {
     pub loop_enabled: bool,
     pub max_queue: usize,
+    /// Where decoded audio goes. [`AudioOutputMode::Silent`] still decodes the
+    /// real track and drives the master clock without touching a device, which
+    /// keeps unit tests and headless runs deterministic.
+    pub audio: AudioOutputMode,
 }
 
 impl Default for PlayerOptions {
@@ -45,6 +57,7 @@ impl Default for PlayerOptions {
         Self {
             loop_enabled: false,
             max_queue: DEFAULT_READY_FRAMES,
+            audio: AudioOutputMode::Silent,
         }
     }
 }
@@ -64,6 +77,10 @@ pub struct PlaybackSnapshot {
     pub width: u32,
     pub height: u32,
     pub audio: Option<AudioInfo>,
+    /// Real-time state of the audio sink that is driving the clock, if any.
+    pub audio_status: Option<AudioStatus>,
+    /// Why audio decoding/output was disabled, if it was (video still plays).
+    pub audio_error: Option<String>,
     pub generation: u64,
     pub error: Option<String>,
 }
@@ -86,6 +103,9 @@ struct State {
     width: u32,
     height: u32,
     audio: Option<AudioInfo>,
+    audio_clock: Option<AudioControl>,
+    audio_master: bool,
+    audio_error: Option<String>,
     decoded_frames: u64,
     dropped_frames: u64,
     error: Option<String>,
@@ -104,6 +124,12 @@ impl Shared {
 }
 
 fn current_position(state: &State, now: Instant) -> u64 {
+    if state.audio_master
+        && let Some(control) = &state.audio_clock
+        && let Some(position) = control.position_ms()
+    {
+        return position.clamp(0.0, state.duration_ms as f64) as u64;
+    }
     let raw = if state.playing {
         let elapsed_ms = state
             .anchor
@@ -116,7 +142,31 @@ fn current_position(state: &State, now: Instant) -> u64 {
     raw.clamp(0.0, state.duration_ms as f64) as u64
 }
 
+/// Hand the clock back to the wall clock once the audio sink drains or fails.
+/// The handover is anchored at the last audible position so video ends at the
+/// container duration even when the AAC track is a few milliseconds shorter.
+fn sync_audio(state: &mut State, now: Instant) {
+    if !state.audio_master {
+        return;
+    }
+    let Some(control) = &state.audio_clock else {
+        state.audio_master = false;
+        return;
+    };
+    if control.master_clock() {
+        return;
+    }
+    let last = control
+        .last_position_ms()
+        .unwrap_or(state.base_ms as f64)
+        .clamp(0.0, state.duration_ms as f64);
+    state.base_ms = last as u64;
+    state.anchor = if state.playing { Some(now) } else { None };
+    state.audio_master = false;
+}
+
 fn sync_clock(state: &mut State, now: Instant) {
+    sync_audio(state, now);
     let position = current_position(state, now);
     if state.playing && state.duration_ms > 0 && position >= state.duration_ms {
         state.base_ms = state.duration_ms;
@@ -132,6 +182,7 @@ fn sync_clock(state: &mut State, now: Instant) {
 }
 
 fn rebase_clock(state: &mut State, now: Instant) {
+    sync_audio(state, now);
     let position = current_position(state, now);
     state.base_ms = position;
     state.anchor = if state.playing && position < state.duration_ms {
@@ -281,6 +332,7 @@ impl Cursor {
 pub struct PlaybackEngine {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
+    audio: Option<AudioPipeline>,
 }
 
 impl PlaybackEngine {
@@ -304,6 +356,22 @@ impl PlaybackEngine {
             sample_rate: track.sample_rate,
             channels: track.channels,
         });
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        // Start audio before the video worker so the clock is already running
+        // when the first frame is presented. A decode/output failure degrades
+        // to the wall clock rather than failing video playback.
+        let (audio_pipeline, audio_clock, audio_error) = match options.audio {
+            AudioOutputMode::Off => (None, None, None),
+            mode => match AudioPipeline::start(&movie, Arc::clone(&bytes), mode) {
+                Ok(Some(pipeline)) => {
+                    let control = pipeline.control();
+                    control.set_playing(true);
+                    (Some(pipeline), Some(control), None)
+                }
+                Ok(None) => (None, None, None),
+                Err(error) => (None, None, Some(error.to_string())),
+            },
+        };
         let max_queue = options.max_queue.clamp(MIN_READY_FRAMES, MAX_READY_FRAMES);
         let state = State {
             playing: true,
@@ -323,6 +391,9 @@ impl PlaybackEngine {
             width: movie.video.width,
             height: movie.video.height,
             audio,
+            audio_master: audio_clock.is_some(),
+            audio_clock,
+            audio_error,
             decoded_frames: 0,
             dropped_frames: 0,
             error: None,
@@ -338,6 +409,7 @@ impl PlaybackEngine {
         Ok(Self {
             shared,
             worker: Some(worker),
+            audio: audio_pipeline,
         })
     }
 
@@ -345,6 +417,7 @@ impl PlaybackEngine {
         let now = Instant::now();
         let mut state = self.shared.lock();
         sync_clock(&mut state, now);
+        let audio_status = state.audio_clock.as_ref().map(AudioControl::status);
         PlaybackSnapshot {
             position_ms: current_position(&state, now),
             duration_ms: state.duration_ms,
@@ -358,6 +431,8 @@ impl PlaybackEngine {
             width: state.width,
             height: state.height,
             audio: state.audio.clone(),
+            audio_status,
+            audio_error: state.audio_error.clone(),
             generation: state.generation,
             error: state.error.clone(),
         }
@@ -382,6 +457,12 @@ impl PlaybackEngine {
                 let cleared = state.queue.len() as u64;
                 state.dropped_frames += cleared;
                 state.queue.clear();
+                if let Some(control) = &state.audio_clock
+                    && !control.failed()
+                {
+                    control.seek_ms(0);
+                    state.audio_master = true;
+                }
             } else {
                 let position = current_position(&state, now);
                 state.playing = true;
@@ -392,12 +473,18 @@ impl PlaybackEngine {
                     None
                 };
             }
+            if let Some(control) = &state.audio_clock {
+                control.set_playing(true);
+            }
         } else {
             let position = current_position(&state, now);
             state.base_ms = position;
             state.anchor = None;
             state.playing = false;
             state.preview_decode = false;
+            if let Some(control) = &state.audio_clock {
+                control.set_playing(false);
+            }
         }
     }
 
@@ -422,6 +509,12 @@ impl PlaybackEngine {
         let cleared = state.queue.len() as u64;
         state.dropped_frames += cleared;
         state.queue.clear();
+        if let Some(control) = &state.audio_clock
+            && !control.failed()
+        {
+            control.seek_ms(target);
+            state.audio_master = true;
+        }
     }
 
     pub fn seek_fraction(&self, fraction: f32) {
@@ -434,8 +527,27 @@ impl PlaybackEngine {
         let speed = speed.clamp(0.25, 4.0);
         let now = Instant::now();
         let mut state = self.shared.lock();
+        if let Some(control) = &state.audio_clock
+            && !control.failed()
+        {
+            control.set_speed(speed);
+        }
         rebase_clock(&mut state, now);
         state.speed = speed;
+    }
+
+    /// Set the output gain (0.0–1.0). Applied with a short ramp by the sink.
+    pub fn set_volume(&self, volume: f32) {
+        if let Some(control) = &self.shared.lock().audio_clock {
+            control.set_volume(volume);
+        }
+    }
+
+    /// Mute/unmute output while the clock keeps running (audio is not paused).
+    pub fn set_muted(&self, muted: bool) {
+        if let Some(control) = &self.shared.lock().audio_clock {
+            control.set_muted(muted);
+        }
     }
 
     pub fn set_loop(&self, enabled: bool) {
@@ -491,9 +603,15 @@ impl PlaybackEngine {
         {
             let mut state = self.shared.lock();
             state.closed = true;
+            if let Some(control) = &state.audio_clock {
+                control.set_playing(false);
+            }
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        if let Some(mut audio) = self.audio.take() {
+            audio.close();
         }
     }
 }
@@ -504,7 +622,7 @@ impl Drop for PlaybackEngine {
     }
 }
 
-fn worker_loop(movie: Movie, bytes: Vec<u8>, shared: Arc<Shared>) {
+fn worker_loop(movie: Movie, bytes: Arc<[u8]>, shared: Arc<Shared>) {
     let mut cursor: Option<Cursor> = None;
     let mut current_generation = 0_u64;
     loop {
@@ -543,6 +661,12 @@ fn worker_loop(movie: Movie, bytes: Vec<u8>, shared: Arc<Shared>) {
                     let cleared = state.queue.len() as u64;
                     state.dropped_frames += cleared;
                     state.queue.clear();
+                    if let Some(control) = &state.audio_clock
+                        && !control.failed()
+                    {
+                        control.seek_ms(0);
+                        state.audio_master = true;
+                    }
                     Action::Reset(0)
                 } else if state.error.is_some() {
                     Action::Wait
@@ -690,6 +814,7 @@ mod tests {
             PlayerOptions {
                 loop_enabled: false,
                 max_queue: 2,
+                ..PlayerOptions::default()
             },
         )
         .expect("engine");
@@ -765,12 +890,57 @@ mod tests {
     }
 
     #[test]
+    fn audio_clock_drives_position_and_off_falls_back() {
+        let engine = PlaybackEngine::open(&fixture(), PlayerOptions::default()).expect("engine");
+        let status = engine.snapshot().audio_status.expect("audio status");
+        assert_eq!(status.output, crate::audio::AudioOutput::Silent);
+        assert!(status.master_clock);
+        assert_eq!(status.sink_sample_rate, 44_100);
+        assert_eq!(status.sink_channels, 2);
+        engine.set_volume(0.5);
+        engine.set_muted(true);
+        engine.set_muted(false);
+        engine.set_playing(false);
+        engine.seek_ms(2000);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut preview = None;
+        while Instant::now() < deadline {
+            if let Some(frame) = engine.take_frame() {
+                preview = Some(frame);
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let preview = preview.expect("paused seek preview drives video from the audio clock");
+        assert!(
+            (1950..=2100).contains(&preview.pts_ms),
+            "pts {}",
+            preview.pts_ms
+        );
+        // Paused: the audio clock is frozen exactly at the seek target.
+        assert_eq!(engine.snapshot().position_ms, 2000);
+
+        let off = PlaybackEngine::open(
+            &fixture(),
+            PlayerOptions {
+                audio: AudioOutputMode::Off,
+                ..PlayerOptions::default()
+            },
+        )
+        .expect("engine");
+        assert!(off.snapshot().audio_status.is_none());
+        thread::sleep(Duration::from_millis(40));
+        assert!(off.snapshot().position_ms >= 20);
+    }
+
+    #[test]
     fn loop_restarts_without_ending() {
         let engine = PlaybackEngine::open(
             &fixture(),
             PlayerOptions {
                 loop_enabled: true,
                 max_queue: 4,
+                ..PlayerOptions::default()
             },
         )
         .expect("engine");
