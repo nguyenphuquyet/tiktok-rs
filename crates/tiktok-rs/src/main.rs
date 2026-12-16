@@ -1661,6 +1661,32 @@ fn screenshot_mode(_options: &Options, _path: &Path) -> Result<ExitCode, CliErro
     Ok(ExitCode::from(2))
 }
 
+/// Window icon embedded at build time. The artwork is downscaled to 256 px so
+/// the binary keeps a small frame; a decode failure simply leaves the platform
+/// default icon in place.
+#[cfg(feature = "window")]
+fn app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../../../assets/icon/icon-256.png");
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    let pixels = &buffer[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => pixels.to_vec(),
+        png::ColorType::Rgb => pixels
+            .chunks_exact(3)
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+            .collect(),
+        _ => return None,
+    };
+    Some(egui::IconData {
+        rgba,
+        width: info.width,
+        height: info.height,
+    })
+}
+
 #[cfg(feature = "window")]
 fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode, CliError> {
     let local_media = local_media_candidate(options)?;
@@ -1770,12 +1796,16 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
         screenshot: screenshot_job,
         media: MediaRuntime::new(local_media, media_setup, options.seek_s, options.audio),
     };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("tiktok-rs — Phase 5")
+        .with_inner_size([options.size.0 as f32, options.size.1 as f32])
+        .with_min_inner_size([960.0, 640.0])
+        .with_decorations(false);
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("tiktok-rs — Phase 5")
-            .with_inner_size([options.size.0 as f32, options.size.1 as f32])
-            .with_min_inner_size([960.0, 640.0])
-            .with_decorations(false),
+        viewport,
         ..Default::default()
     };
     let result = eframe::run_native(
