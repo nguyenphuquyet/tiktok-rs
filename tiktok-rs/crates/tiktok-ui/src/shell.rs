@@ -262,6 +262,41 @@ pub struct PlaybackAudioUi {
     pub pcm_frames: u64,
 }
 
+/// Where the bytes behind the active clip came from. The binary pushes this;
+/// the shell only renders the localized chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackSourceUi {
+    /// Fetched from the allow-listed CDN in this session.
+    Streaming,
+    /// Read from the bounded disk cache.
+    Cached,
+    /// The local fixture/poster stood in because streaming was unavailable.
+    LocalFallback,
+}
+
+fn source_label(language: Language, source: PlaybackSourceUi) -> &'static str {
+    match (language, source) {
+        (Language::Vi, PlaybackSourceUi::Streaming) => "Phát trực tuyến",
+        (Language::En, PlaybackSourceUi::Streaming) => "Streaming",
+        (Language::Vi, PlaybackSourceUi::Cached) => "Đã lưu",
+        (Language::En, PlaybackSourceUi::Cached) => "Cached",
+        (Language::Vi, PlaybackSourceUi::LocalFallback) => "Cục bộ",
+        (Language::En, PlaybackSourceUi::LocalFallback) => "Local fallback",
+    }
+}
+
+/// Media-cache occupancy supplied by the binary for the Settings panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStatusUi {
+    pub entries: u64,
+    pub bytes: u64,
+    pub budget: u64,
+}
+
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
 /// Read-only playback state pushed by the binary's real media engine. When
 /// installed for the active item the shell renders the engine's clock instead
 /// of its fixture clock.
@@ -280,6 +315,8 @@ pub struct PlaybackUiSnapshot {
     pub queue_len: usize,
     pub max_queue: usize,
     pub audio: Option<PlaybackAudioUi>,
+    /// Where the active clip's bytes came from, when known.
+    pub source: Option<PlaybackSourceUi>,
     /// Why audio was disabled while video still plays, if it was.
     pub audio_error: Option<String>,
     pub error: Option<String>,
@@ -424,6 +461,11 @@ pub struct Shell {
     video_frames: HashMap<String, VideoFrameArt>,
     /// Real playback state supplied by the binary's media engine, if any.
     playback_ui: Option<PlaybackUiSnapshot>,
+    /// Bounded media-cache occupancy supplied by the binary, if any.
+    pub cache_status: Option<CacheStatusUi>,
+    /// Raised by the Settings "clear media cache" action; the binary consumes
+    /// it and refreshes [`Self::cache_status`].
+    cache_clear_requested: bool,
     /// Pending seek request (seconds) raised by the progress scrub bar.
     pending_seek_s: Option<f64>,
     /// Progress-bar scrub fraction while the pointer is down, if any.
@@ -534,6 +576,8 @@ impl Shell {
             video_pending: HashMap::new(),
             video_frames: HashMap::new(),
             playback_ui: None,
+            cache_status: None,
+            cache_clear_requested: false,
             pending_seek_s: None,
             scrub: None,
             budget: GlassBudget::new(4),
@@ -744,6 +788,20 @@ impl Shell {
     /// Consume the latest seek request raised by the scrub bar, in seconds.
     pub fn take_seek_request(&mut self) -> Option<f64> {
         self.pending_seek_s.take()
+    }
+
+    /// Install the media-cache occupancy shown in Settings.
+    pub fn set_cache_status(&mut self, status: Option<CacheStatusUi>) {
+        self.cache_status = status;
+    }
+
+    /// Consume the Settings "clear media cache" request.
+    pub fn take_cache_clear_request(&mut self) -> bool {
+        std::mem::take(&mut self.cache_clear_requested)
+    }
+
+    pub fn request_cache_clear(&mut self) {
+        self.cache_clear_requested = true;
     }
 
     /// Request a seek to `seconds` (clamped at zero). The binary consumes this
@@ -2069,9 +2127,15 @@ impl Shell {
                 }
                 Some(format!("{}: {message}", l.pick("Lỗi media", "Media error")))
             } else if waiting_for_frame {
-                Some(l.pick("Đang tải video", "Loading video").to_owned())
+                let loading = l.pick("Đang tải video", "Loading video");
+                Some(match snapshot.source {
+                    Some(source) => format!("{loading} · {}", source_label(l, source)),
+                    None => loading.to_owned(),
+                })
             } else {
-                None
+                snapshot
+                    .source
+                    .map(|source| source_label(l, source).to_owned())
             };
             if let Some(label) = badge {
                 let galley =
@@ -3560,6 +3624,57 @@ impl Shell {
                         .color(theme.colours.text_secondary),
                     );
                 }
+                ui.add_space(theme.space.s4);
+                widgets::section_title(ui, &theme, l.pick("Bộ nhớ đệm media", "Media cache"));
+                match self.cache_status {
+                    Some(status) => {
+                        ui.label(
+                            RichText::new(match l {
+                                Language::Vi => format!(
+                                    "{} mục · {:.1} / {:.0} MiB",
+                                    status.entries,
+                                    mib(status.bytes),
+                                    mib(status.budget)
+                                ),
+                                Language::En => format!(
+                                    "{} items · {:.1} / {:.0} MiB",
+                                    status.entries,
+                                    mib(status.bytes),
+                                    mib(status.budget)
+                                ),
+                            })
+                            .size(12.0)
+                            .color(theme.colours.text_secondary),
+                        );
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new(l.pick(
+                                "Không có bộ nhớ đệm trên đĩa trong phiên này.",
+                                "No on-disk media cache in this session.",
+                            ))
+                            .size(12.0)
+                            .color(theme.colours.text_secondary),
+                        );
+                    }
+                }
+                if widgets::button(
+                    ui,
+                    &theme,
+                    l.pick("Xóa bộ nhớ đệm media", "Clear media cache"),
+                )
+                .clicked()
+                {
+                    self.request_cache_clear();
+                }
+                widgets::hint(
+                    ui,
+                    &theme,
+                    l.pick(
+                        "Clip đã tải nằm trong hạn mức đã đặt; mục cũ nhất bị xóa trước. Xóa sẽ gỡ cả tệp trên đĩa.",
+                        "Downloaded clips stay inside the configured budget and the oldest entries are evicted first. Clearing removes the files on disk.",
+                    ),
+                );
                 ui.add_space(theme.space.s2);
                 let response =
                     widgets::button(ui, &theme, l.pick("Mở trên tiktok.com", "Open on tiktok.com"));
@@ -3954,6 +4069,7 @@ mod tests {
                 underruns: 0,
                 pcm_frames: 132_300,
             }),
+            source: None,
             audio_error: None,
             error: None,
         }
@@ -4100,6 +4216,76 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Loading video"), "{text}");
+    }
+
+    #[test]
+    fn playback_source_chip_is_localized() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        let id = "7697248772358769938";
+
+        for (source, expected) in [
+            (PlaybackSourceUi::Streaming, "Streaming"),
+            (PlaybackSourceUi::Cached, "Cached"),
+            (PlaybackSourceUi::LocalFallback, "Local fallback"),
+        ] {
+            let mut snapshot = playback_snapshot(id, 1.0, 3.0, true);
+            snapshot.source = Some(source);
+            shell.set_playback_ui(Some(snapshot));
+            let text = frame_text(&context, &mut shell, 0.0);
+            assert!(text.contains(expected), "{source:?}: {text}");
+        }
+
+        shell.set_language(Language::Vi);
+        let mut snapshot = playback_snapshot(id, 1.0, 3.0, true);
+        snapshot.source = Some(PlaybackSourceUi::Cached);
+        shell.set_playback_ui(Some(snapshot));
+        let text = frame_text(&context, &mut shell, 0.1);
+        assert!(text.contains("Đã lưu"), "{text}");
+
+        // A loading frame carries the source alongside the loading hint.
+        let mut snapshot = playback_snapshot(id, 0.0, 3.0, true);
+        snapshot.buffering = true;
+        snapshot.source = Some(PlaybackSourceUi::Streaming);
+        shell.set_playback_ui(Some(snapshot));
+        shell.set_language(Language::En);
+        let text = frame_text(&context, &mut shell, 0.2);
+        assert!(text.contains("Loading video · Streaming"), "{text}");
+    }
+
+    #[test]
+    fn settings_shows_cache_usage_and_can_request_a_clear() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        shell.navigate(Route::Settings);
+        shell.set_cache_status(Some(CacheStatusUi {
+            entries: 2,
+            bytes: 1_572_864,
+            budget: 384 * 1024 * 1024,
+        }));
+
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("Media cache"), "{text}");
+        assert!(text.contains("2 items · 1.5 / 384 MiB"), "{text}");
+        assert!(text.contains("Clear media cache"), "{text}");
+
+        assert!(!shell.take_cache_clear_request());
+        shell.request_cache_clear();
+        assert!(shell.take_cache_clear_request());
+        assert!(!shell.take_cache_clear_request());
+
+        // A fresh context paints the whole settings page; a second frame on the
+        // same context clips content below the scroll fold.
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        shell.navigate(Route::Settings);
+        shell.set_cache_status(None);
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("Media cache"), "{text}");
+        assert!(text.contains("No on-disk media cache"), "{text}");
     }
 
     #[test]

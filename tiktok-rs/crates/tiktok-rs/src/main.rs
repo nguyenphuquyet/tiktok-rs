@@ -1,13 +1,15 @@
-//! Phase 4 binary: the desktop shell, the anonymous read data plane, the
-//! native H.264 playback pipeline and native AAC-LC audio output.
+//! Phase 5 binary: the desktop shell, the anonymous read data plane, streaming
+//! media through a bounded disk cache, and the native H.264/AAC-LC pipeline.
 //!
 //! The default run tries the public anonymous reads (For You, cover
 //! thumbnails, comments, the `@tiktok` profile header, suggestions and
 //! oEmbed) and falls back to the saved fixtures on a WAF challenge, rate limit
-//! or network failure. `--offline` never opens a socket. The selected live
-//! variant (within the CDN allow-list and 4 MiB asset cap) or a local MP4 is
-//! demuxed and decoded by `tiktok-media` and painted in the theater stage.
-//! There is still no signing, no CAPTCHA solving and no retry on a challenge.
+//! or network failure. The active clip streams from the allow-listed CDN with a
+//! Range-resumable, 64 MiB-capped GET and is written atomically to a bounded
+//! LRU cache; the next item's cover and media are prefetched once. On an
+//! expired URL, challenge or malformed container the local MP4/poster stands
+//! in. `--offline` opens no socket (a cache hit may still replay). There is
+//! still no signing, no CAPTCHA solving and no retry on a challenge.
 //!
 //! The `window` feature is on by default. CI builds with `--no-default-features`
 //! so no display or GPU is required; `--bench`, `--media-bench` and
@@ -18,18 +20,25 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "window")]
+use std::collections::HashMap;
+#[cfg(feature = "window")]
 use std::sync::Arc;
 #[cfg(feature = "window")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
+#[cfg(feature = "window")]
+use std::sync::{Mutex, mpsc};
 
 use tiktok_app::{
     AnonymousClient, AppError, CommentService, DecodedPoster, FeedService, FixtureFeed,
-    LiveFeedService, OEmbedService, ProfileService, SuggestService, ThumbnailService, Url,
-    decode_cover, open_memory_store,
+    LiveFeedService, MediaService, OEmbedService, ProfileService, SuggestService, ThumbnailService,
+    Url, decode_cover, open_memory_store,
 };
+#[cfg(feature = "window")]
+use tiktok_app::{MediaCache, MediaPayload, MediaSource};
 use tiktok_core::{AuthCapabilityMap, Capability, CapabilityMap, DefaultCapabilityMap};
 use tiktok_media::{
     AudioOutputMode, Codec, DEFAULT_READY_FRAMES, Movie, OpenH264Backend, PlaybackEngine,
@@ -47,14 +56,15 @@ use tiktok_ui::{
 #[cfg(feature = "window")]
 use tiktok_platform::{AppPaths, InstanceLock, PlatformError};
 #[cfg(feature = "window")]
-use tiktok_ui::{PlaybackAudioUi, PlaybackUiSnapshot};
+use tiktok_ui::{CacheStatusUi, PlaybackAudioUi, PlaybackSourceUi, PlaybackUiSnapshot};
 
 const HELP: &str = "\
-tiktok-rs — Phase 4 desktop shell (native A/V playback + anonymous public reads)
+tiktok-rs — Phase 5 desktop shell (streaming media cache + anonymous public reads)
 
 USAGE:
     tiktok-rs [--offline] [--fixture <path>] [--media <path> | --no-media]
               [--seek <seconds>] [--paused] [--audio <auto|silent|off>] [--window]
+              [--cache-budget-mib <n>]
     tiktok-rs --screenshot <out.png> [media/options]
     tiktok-rs --live-probe [--json]
     tiktok-rs --bench [--offline] [--fixture <path>]
@@ -79,6 +89,8 @@ OPTIONS:
         --seek <seconds> Initial playback position (clamped to the clip duration)
         --paused         Start paused (with --seek, shows the seek preview frame)
         --audio <mode>   auto (default; null sink if no device), silent or off
+        --cache-budget-mib <n>
+                         On-disk media-cache budget in MiB (default 384)
         --bench          Headless egui frame-time bench at 1280x800; CI safe
         --media-bench    Headless open/decode/seek/switch bench; CI safe
                          (default clip: committed 0.5 s-GOP fixture; --media overrides)
@@ -98,12 +110,16 @@ OPTIONS:
 
 The default run reads the public anonymous endpoints and falls back to the saved
 fixtures when the edge answers with a WAF challenge, a rate limit or a network
-failure. The selected H.264 variant is fetched through the allow-listed CDN
-client within the 4 MiB asset cap; on expiry or challenge the local clip/poster
-stands in. AAC-LC audio is decoded in-process and routed to the default output
-device, or to a real-time null sink when no device is available (headless). The
-audio clock drives video presentation; speed changes resample linearly.
-The client never signs, solves a CAPTCHA or retries a challenge.
+failure. The active clip is streamed with a Range-resumable, byte-capped GET
+through the allow-listed CDN client (64 MiB ceiling) and written atomically to a
+bounded least-recently-used disk cache; the next item's cover and media are
+prefetched once. An expired URL (403), challenge or malformed container falls
+back to the local clip/poster. `--offline` plays the local clip (or a cached
+clip) and never opens a socket. AAC-LC audio is decoded in-process and routed to
+the default output device, or to a real-time null sink when no device is
+available (headless). The audio clock drives video presentation; speed changes
+resample linearly. The client never signs, solves a CAPTCHA or retries a
+challenge.
 ";
 
 fn main() -> ExitCode {
@@ -150,6 +166,7 @@ struct Options {
     paused: bool,
     audio: AudioOutputMode,
     audio_explicit: bool,
+    cache_budget_mib: u64,
     items: usize,
 }
 
@@ -174,6 +191,7 @@ impl Default for Options {
             paused: false,
             audio: AudioOutputMode::Auto,
             audio_explicit: false,
+            cache_budget_mib: 384,
             items: 20,
         }
     }
@@ -237,6 +255,21 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
                     ));
                 }
                 options.items = count;
+            }
+            "--cache-budget-mib" => {
+                index += 1;
+                let value = args.get(index).ok_or_else(|| {
+                    CliError::Usage("--cache-budget-mib requires a number".to_owned())
+                })?;
+                let mib: u64 = value
+                    .parse()
+                    .map_err(|_| CliError::Usage(format!("invalid cache budget `{value}`")))?;
+                if !(16..=4096).contains(&mib) {
+                    return Err(CliError::Usage(format!(
+                        "--cache-budget-mib expects 16..=4096, got `{value}`"
+                    )));
+                }
+                options.cache_budget_mib = mib;
             }
             "--media" => {
                 index += 1;
@@ -701,11 +734,15 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// A live variant fetched during the read phase for the first feed item.
-#[cfg_attr(not(feature = "window"), allow(dead_code))]
-struct LiveMedia {
-    item_id: String,
-    bytes: Vec<u8>,
+/// The media service inputs collected during the read phase: an optional
+/// identity-free client (absent offline), the selected URL per item and the
+/// cover URL per item. The cache itself is opened once the window is created.
+#[cfg(feature = "window")]
+struct LoadedMedia {
+    client: Option<AnonymousClient>,
+    urls: HashMap<String, String>,
+    covers: HashMap<String, String>,
+    allow_streaming: bool,
 }
 
 #[derive(Default)]
@@ -718,8 +755,8 @@ struct Loaded {
     profile: Option<ProfileView>,
     suggestions: Vec<SuggestionView>,
     suggestions_error: Option<String>,
-    #[cfg_attr(not(feature = "window"), allow(dead_code))]
-    live_media: Option<LiveMedia>,
+    #[cfg(feature = "window")]
+    media: Option<LoadedMedia>,
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
     source_note: Option<String>,
 }
@@ -742,6 +779,9 @@ fn error_category(error: &AppError) -> String {
         AppError::Image(_) => "image-error".to_owned(),
         AppError::Empty => "empty".to_owned(),
         AppError::TooLarge { .. } => "too-large".to_owned(),
+        AppError::Media(_) => "media-error".to_owned(),
+        AppError::Cache(_) => "cache-error".to_owned(),
+        AppError::Cancelled => "cancelled".to_owned(),
     }
 }
 
@@ -890,7 +930,6 @@ fn cover_url(item: &Item) -> Option<&str> {
 /// Selected progressive media URL for one item: highest H.264 variant within
 /// the 1080 cap from `bitrateInfo`, else the item's `play_addr`. Returns none
 /// when the item carries no URL; never synthesizes or signs one.
-#[cfg(feature = "window")]
 fn selected_media_url(item: &Item) -> Option<String> {
     let variants: Vec<Variant> = item
         .video
@@ -921,6 +960,24 @@ fn selected_media_url(item: &Item) -> Option<String> {
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .map(str::to_owned)
+}
+
+/// Item id → selected progressive media URL for the whole page.
+#[cfg(feature = "window")]
+fn media_urls(page: &FeedPage) -> HashMap<String, String> {
+    page.items
+        .iter()
+        .filter_map(|item| selected_media_url(item).map(|url| (item.id.clone(), url)))
+        .collect()
+}
+
+/// Item id → cover URL for the whole page.
+#[cfg(feature = "window")]
+fn cover_urls(page: &FeedPage) -> HashMap<String, String> {
+    page.items
+        .iter()
+        .filter_map(|item| cover_url(item).map(|url| (item.id.clone(), url.to_owned())))
+        .collect()
 }
 
 /// Load the deterministic fixture session. This never opens a socket and
@@ -976,6 +1033,16 @@ fn load_offline_data(options: &Options) -> Loaded {
             loaded.suggestions_error = Some(describe_error(&error, options.language));
         }
     }
+    // The cache is opened by `run_window`; offline only ever reads from it.
+    #[cfg(feature = "window")]
+    {
+        loaded.media = Some(LoadedMedia {
+            client: None,
+            urls: media_urls(&page),
+            covers: cover_urls(&page),
+            allow_streaming: false,
+        });
+    }
     loaded
 }
 
@@ -1003,6 +1070,39 @@ fn open_client_store() -> (Option<tiktok_app::Store>, &'static str) {
                 error_category(&error)
             );
             (None, "none")
+        }
+    }
+}
+
+/// Open the bounded on-disk media cache on its own SQLite connection to the
+/// app-data database. A failure is not fatal: streaming still works uncached.
+#[cfg(feature = "window")]
+fn media_cache_budget_bytes(mib: u64) -> u64 {
+    mib.saturating_mul(1024 * 1024)
+}
+
+#[cfg(feature = "window")]
+fn open_media_cache(budget_mib: u64) -> Option<Arc<Mutex<MediaCache>>> {
+    let paths = match AppPaths::for_app("tiktok-rs") {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("warning: media cache paths unavailable: {error}");
+            return None;
+        }
+    };
+    if let Err(error) = paths.ensure_dirs() {
+        eprintln!("warning: cannot create app-data directories: {error}");
+    }
+    let root = paths.cache_dir.join("media");
+    match MediaCache::open(
+        paths.database(),
+        &root,
+        media_cache_budget_bytes(budget_mib),
+    ) {
+        Ok(cache) => Some(Arc::new(Mutex::new(cache))),
+        Err(error) => {
+            eprintln!("warning: media cache unavailable: {error}");
+            None
         }
     }
 }
@@ -1052,6 +1152,12 @@ async fn load_live_data(options: &Options) -> Loaded {
         },
     };
     loaded.cards = page.items.iter().map(card_from_item).collect();
+    loaded.media = Some(LoadedMedia {
+        client: Some(client.clone()),
+        urls: media_urls(&page),
+        covers: cover_urls(&page),
+        allow_streaming: live_feed && !options.no_media && options.media.is_none(),
+    });
 
     if live_feed {
         let thumbnails = ThumbnailService::new(client.clone());
@@ -1074,40 +1180,14 @@ async fn load_live_data(options: &Options) -> Loaded {
             }
         }
         notes.push(format!("covers={ok}/{attempted}"));
-        if let Some(first) = page.items.first() {
-            if options.no_media {
-                notes.push("media=fallback(disabled)".to_owned());
-            } else if options.media.is_some() {
-                notes.push("media=fallback(explicit-local)".to_owned());
-            } else {
-                match selected_media_url(first) {
-                    None => notes.push("media=fallback(no-variant)".to_owned()),
-                    Some(url) => match Url::parse(&url) {
-                        Err(_) => notes.push("media=fallback(bad-url)".to_owned()),
-                        Ok(url) => match client.get_asset(url).await {
-                            Ok(fetch) => match tiktok_app::asset_body(fetch) {
-                                Ok((_content_type, bytes)) => match Movie::parse(&bytes) {
-                                    Ok(_) => {
-                                        loaded.live_media = Some(LiveMedia {
-                                            item_id: first.id.clone(),
-                                            bytes,
-                                        });
-                                        notes.push("media=live".to_owned());
-                                    }
-                                    Err(_) => {
-                                        notes.push("media=fallback(malformed)".to_owned());
-                                    }
-                                },
-                                Err(error) => notes
-                                    .push(format!("media=fallback({})", error_category(&error))),
-                            },
-                            Err(error) => {
-                                notes.push(format!("media=fallback({})", error_category(&error)))
-                            }
-                        },
-                    },
-                }
-            }
+        if options.no_media {
+            notes.push("media=fallback(disabled)".to_owned());
+        } else if options.media.is_some() {
+            notes.push("media=fallback(explicit-local)".to_owned());
+        } else if !page.items.is_empty() {
+            notes.push("media=runtime".to_owned());
+        } else {
+            notes.push("media=fallback(no-variant)".to_owned());
         }
     } else if let Some(first) = page.items.first() {
         if let Some(poster) = load_offline_poster() {
@@ -1292,6 +1372,11 @@ async fn live_probe_report(options: &Options) -> serde_json::Value {
         }
 
         report.insert(
+            "media".to_owned(),
+            probe_media(&client, item, item_source).await,
+        );
+
+        report.insert(
             "comments".to_owned(),
             match CommentService::new(client.clone(), map())
                 .load_page(&item.id, None)
@@ -1386,6 +1471,38 @@ async fn live_probe_report(options: &Options) -> serde_json::Value {
     serde_json::Value::Object(report)
 }
 
+/// Bounded media probe: stream the first item's selected variant through the
+/// same allow-listed, byte-capped client the window uses. The report carries no
+/// URL, host or query, only state, origin, bytes and latency.
+async fn probe_media(
+    client: &AnonymousClient,
+    item: &Item,
+    item_source: &str,
+) -> serde_json::Value {
+    let Some(url) = selected_media_url(item) else {
+        return serde_json::json!({ "state": "no-media-url", "source": item_source });
+    };
+    let started = Instant::now();
+    let outcome = MediaService::new(client.clone(), None)
+        .load(&item.id, &url, unix_now(), &AtomicBool::new(false))
+        .await;
+    let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    match outcome {
+        Ok(payload) => serde_json::json!({
+            "state": "ok",
+            "source": item_source,
+            "origin": payload.source.tag(),
+            "bytes": payload.len(),
+            "ms": ms,
+        }),
+        Err(error) => serde_json::json!({
+            "state": error_category(&error),
+            "source": item_source,
+            "ms": ms,
+        }),
+    }
+}
+
 fn live_probe_mode(language: Language, json: bool) -> Result<ExitCode, CliError> {
     let options = Options {
         language,
@@ -1408,6 +1525,7 @@ fn live_probe_mode(language: Language, json: bool) -> Result<ExitCode, CliError>
             "feed",
             "identity",
             "thumbnail",
+            "media",
             "comments",
             "oembed",
             "profile",
@@ -1548,10 +1666,38 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     let local_media = local_media_candidate(options)?;
     let path = fixture_path(options);
     let loaded = load_data(options)?;
-    let live_media = if options.no_media {
-        None
-    } else {
-        loaded.live_media
+    let (media_service, media_urls, media_covers, allow_streaming) = match loaded.media {
+        Some(LoadedMedia {
+            client,
+            urls,
+            covers,
+            allow_streaming,
+        }) => {
+            let cache = open_media_cache(options.cache_budget_mib);
+            let service = match client {
+                Some(client) => MediaService::new(client, cache),
+                None => MediaService::cache_only(cache),
+            };
+            (service, urls, covers, allow_streaming)
+        }
+        None => {
+            let cache = open_media_cache(options.cache_budget_mib);
+            (
+                MediaService::cache_only(cache),
+                HashMap::new(),
+                HashMap::new(),
+                false,
+            )
+        }
+    };
+    let media_setup = MediaSetup {
+        service: media_service,
+        urls: media_urls,
+        covers: media_covers,
+        allow_streaming,
+        allow_cached: !options.no_media
+            && options.media.is_none()
+            && (options.offline || options.fixture.is_none()),
     };
     let mut shell = Shell::new(loaded.cards);
     shell.feed_error = loaded.feed_error;
@@ -1622,11 +1768,11 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     let app = WindowApp {
         shell,
         screenshot: screenshot_job,
-        media: MediaRuntime::new(local_media, live_media, options.seek_s, options.audio),
+        media: MediaRuntime::new(local_media, media_setup, options.seek_s, options.audio),
     };
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("tiktok-rs — Phase 3")
+            .with_title("tiktok-rs — Phase 5")
             .with_inner_size([options.size.0 as f32, options.size.1 as f32])
             .with_min_inner_size([960.0, 640.0])
             .with_decorations(false),
@@ -1669,18 +1815,174 @@ struct ScreenshotJob {
     failed: Arc<AtomicBool>,
 }
 
+/// One background fetch results, delivered to the UI thread over a channel.
+#[cfg(feature = "window")]
+enum MediaMessage {
+    Loaded {
+        item_id: String,
+        payload: MediaPayload,
+        elapsed_ms: f64,
+    },
+    Failed {
+        item_id: String,
+        error: String,
+        elapsed_ms: f64,
+    },
+    Cover {
+        item_id: String,
+        poster: DecodedPoster,
+    },
+}
+
+#[cfg(feature = "window")]
+struct MediaJob {
+    item_id: String,
+    cancel: Arc<AtomicBool>,
+}
+
+/// At most one active-item fetch and one N+1 prefetch run at a time. Both are
+/// cooperatively cancelled the moment the active item changes.
+#[cfg(feature = "window")]
+struct MediaJobs {
+    tx: mpsc::Sender<MediaMessage>,
+    rx: mpsc::Receiver<MediaMessage>,
+    active: Option<MediaJob>,
+    prefetch: Option<MediaJob>,
+}
+
+#[cfg(feature = "window")]
+impl MediaJobs {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            active: None,
+            prefetch: None,
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(job) = self.active.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(job) = self.prefetch.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(feature = "window")]
+impl Drop for MediaJobs {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Fetch one clip on a dedicated current-thread runtime, then optionally fetch
+/// the item's cover. Cancellation is checked before every network step.
+#[cfg(feature = "window")]
+fn spawn_media_job(
+    tx: mpsc::Sender<MediaMessage>,
+    service: MediaService,
+    item_id: String,
+    url: String,
+    cover: Option<String>,
+    cancel: Arc<AtomicBool>,
+) {
+    let fallback = tx.clone();
+    let fallback_item = item_id.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tiktok-media".to_owned())
+        .spawn(move || {
+            let started = Instant::now();
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = tx.send(MediaMessage::Failed {
+                        item_id,
+                        error: format!("runtime: {error}"),
+                        elapsed_ms: elapsed_ms(started),
+                    });
+                    return;
+                }
+            };
+            if let Some(cover) = cover
+                && !cancel.load(Ordering::Relaxed)
+                && let Some(poster) = runtime.block_on(service.cover(&cover, unix_now()))
+            {
+                let _ = tx.send(MediaMessage::Cover {
+                    item_id: item_id.clone(),
+                    poster,
+                });
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            match runtime.block_on(service.load(&item_id, &url, unix_now(), &cancel)) {
+                Ok(payload) => {
+                    let _ = tx.send(MediaMessage::Loaded {
+                        item_id,
+                        payload,
+                        elapsed_ms: elapsed_ms(started),
+                    });
+                }
+                Err(AppError::Cancelled) => {}
+                Err(error) => {
+                    let _ = tx.send(MediaMessage::Failed {
+                        item_id,
+                        error: error_category(&error),
+                        elapsed_ms: elapsed_ms(started),
+                    });
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        let _ = fallback.send(MediaMessage::Failed {
+            item_id: fallback_item,
+            error: format!("spawn: {error}"),
+            elapsed_ms: 0.0,
+        });
+    }
+}
+
+/// Everything the runtime needs to source media, resolved once the window
+/// exists. `allow_cached` is false for `--media`/`--no-media`/`--fixture` so an
+/// explicit local choice always wins over a stale cache entry.
+#[cfg(feature = "window")]
+struct MediaSetup {
+    service: MediaService,
+    urls: HashMap<String, String>,
+    covers: HashMap<String, String>,
+    allow_streaming: bool,
+    allow_cached: bool,
+}
+
 /// Owns the media engine for the active feed item and bridges it to the UI
 /// shell: shell controls drive the engine, the engine snapshot drives the
 /// progress/timestamps, and decoded RGBA frames are handed to the shell for
 /// texture upload. Torn down and rebuilt when the active item changes.
+///
+/// Media is cached-first; on a miss the active clip streams in the background
+/// while the next item's cover and media are prefetched. A 403, challenge,
+/// malformed container or a disabled/cancelled fetch falls back to the local
+/// clip, and the stage badge says which source is playing.
 #[cfg(feature = "window")]
 struct MediaRuntime {
     engine: Option<PlaybackEngine>,
     item_id: Option<String>,
     local_media: Option<PathBuf>,
-    live_media: Option<LiveMedia>,
+    service: MediaService,
+    urls: HashMap<String, String>,
+    covers: HashMap<String, String>,
+    allow_streaming: bool,
+    allow_cached: bool,
     audio: AudioOutputMode,
     error: Option<String>,
+    source: Option<PlaybackSourceUi>,
     last_playing: Option<bool>,
     last_speed: Option<f32>,
     last_volume: Option<f32>,
@@ -1688,13 +1990,15 @@ struct MediaRuntime {
     last_auto_advance: Option<bool>,
     initial_seek_s: Option<f64>,
     seek_applied: bool,
+    jobs: MediaJobs,
+    cache_checked: Option<Instant>,
 }
 
 #[cfg(feature = "window")]
 impl MediaRuntime {
     fn new(
         local_media: Option<PathBuf>,
-        live_media: Option<LiveMedia>,
+        setup: MediaSetup,
         initial_seek_s: Option<f64>,
         audio: AudioOutputMode,
     ) -> Self {
@@ -1702,9 +2006,14 @@ impl MediaRuntime {
             engine: None,
             item_id: None,
             local_media,
-            live_media,
+            service: setup.service,
+            urls: setup.urls,
+            covers: setup.covers,
+            allow_streaming: setup.allow_streaming,
+            allow_cached: setup.allow_cached,
             audio,
             error: None,
+            source: None,
             last_playing: None,
             last_speed: None,
             last_volume: None,
@@ -1712,12 +2021,22 @@ impl MediaRuntime {
             last_auto_advance: None,
             initial_seek_s,
             seek_applied: false,
+            jobs: MediaJobs::new(),
+            cache_checked: None,
         }
     }
 
     fn expects_video(&self) -> bool {
         self.engine.is_some()
-            || (self.error.is_none() && (self.local_media.is_some() || self.live_media.is_some()))
+            || (self.error.is_none() && (self.local_media.is_some() || self.allow_streaming))
+    }
+
+    fn player_options(&self, shell: &Shell) -> PlayerOptions {
+        PlayerOptions {
+            loop_enabled: !shell.auto_advance,
+            max_queue: DEFAULT_READY_FRAMES,
+            audio: self.audio,
+        }
     }
 
     fn teardown(&mut self, shell: &mut Shell) {
@@ -1729,11 +2048,250 @@ impl MediaRuntime {
         }
         shell.set_playback_ui(None);
         self.error = None;
+        self.source = None;
         self.last_playing = None;
         self.last_speed = None;
         self.last_volume = None;
         self.last_muted = None;
         self.last_auto_advance = None;
+    }
+
+    fn install_engine(&mut self, shell: &mut Shell, engine: PlaybackEngine) {
+        engine.set_playing(shell.playing);
+        if !self.seek_applied {
+            if let Some(seconds) = self.initial_seek_s {
+                engine.seek_ms((seconds.max(0.0) * 1000.0).round() as u64);
+            } else if !shell.playing {
+                // A paused engine decodes no frames on its own; request the
+                // position-0 preview so the stage shows a real frame instead of
+                // waiting on the poster.
+                engine.seek_ms(0);
+            }
+            self.seek_applied = true;
+        }
+        engine.set_speed(shell.speed);
+        engine.set_volume(shell.volume);
+        engine.set_muted(shell.muted);
+        self.last_playing = Some(shell.playing);
+        self.last_speed = Some(shell.speed);
+        self.last_volume = Some(shell.volume);
+        self.last_muted = Some(shell.muted);
+        self.last_auto_advance = Some(shell.auto_advance);
+        self.engine = Some(engine);
+    }
+
+    fn open_bytes(&mut self, shell: &mut Shell, bytes: Vec<u8>, source: PlaybackSourceUi) {
+        let options = self.player_options(shell);
+        match PlaybackEngine::open_bytes(bytes, options) {
+            Ok(engine) => {
+                self.install_engine(shell, engine);
+                self.error = None;
+                self.source = Some(source);
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                self.source = Some(source);
+            }
+        }
+    }
+
+    /// Open the local clip. Returns false when no clip exists or it fails to
+    /// open; the caller then shows the poster instead of a false "local" chip.
+    fn open_local(&mut self, shell: &mut Shell) -> bool {
+        let Some(path) = self.local_media.clone() else {
+            return false;
+        };
+        self.source = Some(PlaybackSourceUi::LocalFallback);
+        let options = self.player_options(shell);
+        match PlaybackEngine::open(&path, options) {
+            Ok(engine) => {
+                self.install_engine(shell, engine);
+                self.error = None;
+                true
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    fn source_ui(source: MediaSource) -> PlaybackSourceUi {
+        match source {
+            MediaSource::Streaming => PlaybackSourceUi::Streaming,
+            MediaSource::Cached => PlaybackSourceUi::Cached,
+            MediaSource::LocalFallback => PlaybackSourceUi::LocalFallback,
+        }
+    }
+
+    /// Cached-first start for the active item. A cache hit paints immediately;
+    /// otherwise the background fetch runs while the poster stands in.
+    fn start_active(&mut self, shell: &mut Shell, item_id: &str) {
+        let url = self.urls.get(item_id).cloned();
+        if self.allow_cached
+            && let Some(url) = &url
+            && let Some(payload) = self.service.cached(item_id, url, unix_now())
+        {
+            println!("media=cache-hit bytes={}", payload.len());
+            self.open_bytes(shell, payload.bytes, Self::source_ui(payload.source));
+            return;
+        }
+        if self.allow_streaming
+            && let Some(url) = url
+        {
+            let cancel = Arc::new(AtomicBool::new(false));
+            spawn_media_job(
+                self.jobs.tx.clone(),
+                self.service.clone(),
+                item_id.to_owned(),
+                url,
+                None,
+                Arc::clone(&cancel),
+            );
+            self.jobs.active = Some(MediaJob {
+                item_id: item_id.to_owned(),
+                cancel,
+            });
+            self.source = Some(PlaybackSourceUi::Streaming);
+            self.error = None;
+            return;
+        }
+        if !self.open_local(shell) {
+            self.source = None;
+        }
+    }
+
+    /// Bounded N+1 prefetch: only the very next item, never a whole page.
+    fn start_prefetch(&mut self, next: Option<(String, String)>) {
+        if !self.allow_streaming {
+            return;
+        }
+        let Some((item_id, url)) = next else {
+            return;
+        };
+        if self.item_id.as_deref() == Some(item_id.as_str())
+            || self
+                .jobs
+                .active
+                .as_ref()
+                .is_some_and(|job| job.item_id == item_id)
+            || self
+                .jobs
+                .prefetch
+                .as_ref()
+                .is_some_and(|job| job.item_id == item_id)
+        {
+            return;
+        }
+        let cover = self.covers.get(&item_id).cloned();
+        let cancel = Arc::new(AtomicBool::new(false));
+        spawn_media_job(
+            self.jobs.tx.clone(),
+            self.service.clone(),
+            item_id.clone(),
+            url,
+            cover,
+            Arc::clone(&cancel),
+        );
+        self.jobs.prefetch = Some(MediaJob { item_id, cancel });
+    }
+
+    fn next_item(&self, shell: &Shell) -> Option<(String, String)> {
+        let next = shell.feed.get(shell.pager.nearest_index() + 1)?;
+        let url = self.urls.get(&next.id)?.clone();
+        Some((next.id.clone(), url))
+    }
+
+    fn poll_messages(&mut self, shell: &mut Shell) {
+        while let Ok(message) = self.jobs.rx.try_recv() {
+            match message {
+                MediaMessage::Loaded {
+                    item_id,
+                    payload,
+                    elapsed_ms,
+                } => {
+                    if self
+                        .jobs
+                        .active
+                        .as_ref()
+                        .is_some_and(|job| job.item_id == item_id)
+                    {
+                        self.jobs.active = None;
+                        if self.item_id.as_deref() == Some(item_id.as_str()) {
+                            println!(
+                                "media=streamed bytes={} ms={elapsed_ms:.1} source={}",
+                                payload.len(),
+                                payload.source.tag()
+                            );
+                            let source = Self::source_ui(payload.source);
+                            self.open_bytes(shell, payload.bytes, source);
+                            self.cache_checked = None;
+                        }
+                    } else if self
+                        .jobs
+                        .prefetch
+                        .as_ref()
+                        .is_some_and(|job| job.item_id == item_id)
+                    {
+                        self.jobs.prefetch = None;
+                        println!(
+                            "media=prefetched bytes={} ms={elapsed_ms:.1}",
+                            payload.len()
+                        );
+                        self.cache_checked = None;
+                    }
+                }
+                MediaMessage::Failed {
+                    item_id,
+                    error,
+                    elapsed_ms,
+                } => {
+                    if self
+                        .jobs
+                        .active
+                        .as_ref()
+                        .is_some_and(|job| job.item_id == item_id)
+                    {
+                        self.jobs.active = None;
+                        if self.item_id.as_deref() == Some(item_id.as_str()) {
+                            println!("media=fallback({error}) ms={elapsed_ms:.1}");
+                            // The key ignores the expiring query, so a refreshed
+                            // URL may still hit an entry written earlier.
+                            let cached = self
+                                .urls
+                                .get(&item_id)
+                                .and_then(|url| self.service.cached(&item_id, url, unix_now()));
+                            if let Some(payload) = cached {
+                                self.open_bytes(shell, payload.bytes, PlaybackSourceUi::Cached);
+                            } else if !self.open_local(shell) {
+                                self.source = None;
+                                self.error = Some(format!("media unavailable: {error}"));
+                            }
+                        }
+                    } else if self
+                        .jobs
+                        .prefetch
+                        .as_ref()
+                        .is_some_and(|job| job.item_id == item_id)
+                    {
+                        self.jobs.prefetch = None;
+                        println!("media=prefetch-failed({error}) ms={elapsed_ms:.1}");
+                    }
+                }
+                MediaMessage::Cover { item_id, poster } => {
+                    shell.set_card_poster(&item_id, poster.width, poster.height, poster.rgba);
+                }
+            }
+        }
+    }
+
+    fn refresh_cache_status(&mut self, shell: &mut Shell) {
+        self.cache_checked = Some(Instant::now());
+        shell.set_cache_status(self.service.cache_usage().map(|usage| CacheStatusUi {
+            entries: usage.entries,
+            bytes: usage.bytes,
+            budget: usage.budget,
+        }));
     }
 
     fn update(&mut self, shell: &mut Shell) {
@@ -1745,62 +2303,16 @@ impl MediaRuntime {
 
         if active_id != self.item_id {
             self.teardown(shell);
+            self.jobs.cancel();
             self.item_id = active_id.clone();
-            if let Some(id) = &active_id {
-                let player_options = PlayerOptions {
-                    loop_enabled: !shell.auto_advance,
-                    max_queue: DEFAULT_READY_FRAMES,
-                    audio: self.audio,
-                };
-                let opened = if let Some(media) = self
-                    .live_media
-                    .as_ref()
-                    .filter(|media| &media.item_id == id)
-                {
-                    Some(PlaybackEngine::open_bytes(
-                        media.bytes.clone(),
-                        player_options,
-                    ))
-                } else {
-                    self.local_media
-                        .as_ref()
-                        .map(|path| PlaybackEngine::open(path, player_options))
-                };
-                match opened {
-                    Some(Ok(engine)) => {
-                        engine.set_playing(shell.playing);
-                        let mut seek_target = None;
-                        if !self.seek_applied {
-                            seek_target = self
-                                .initial_seek_s
-                                .map(|seconds| (seconds.max(0.0) * 1000.0).round() as u64);
-                            self.seek_applied = true;
-                        }
-                        if let Some(target) = seek_target {
-                            engine.seek_ms(target);
-                        } else if !shell.playing {
-                            // A paused engine decodes no frames on its own;
-                            // request the position-0 preview so the stage shows
-                            // a real frame instead of waiting on the poster.
-                            engine.seek_ms(0);
-                        }
-                        engine.set_speed(shell.speed);
-                        engine.set_volume(shell.volume);
-                        engine.set_muted(shell.muted);
-                        self.last_playing = Some(shell.playing);
-                        self.last_speed = Some(shell.speed);
-                        self.last_volume = Some(shell.volume);
-                        self.last_muted = Some(shell.muted);
-                        self.last_auto_advance = Some(shell.auto_advance);
-                        self.engine = Some(engine);
-                    }
-                    Some(Err(error)) => {
-                        self.error = Some(error.to_string());
-                    }
-                    None => {}
-                }
+            if let Some((id, ..)) = &active {
+                self.start_active(shell, id);
+                let next = self.next_item(shell);
+                self.start_prefetch(next);
             }
         }
+
+        self.poll_messages(shell);
 
         if let Some(engine) = &self.engine {
             if self.last_auto_advance != Some(shell.auto_advance) {
@@ -1877,6 +2389,7 @@ impl MediaRuntime {
                     queue_len: snapshot.queue_len,
                     max_queue: snapshot.max_queue,
                     audio,
+                    source: self.source,
                     audio_error: snapshot.audio_error.clone(),
                     error: snapshot.error.clone(),
                 }));
@@ -1890,7 +2403,7 @@ impl MediaRuntime {
                     duration_s: f64::from(duration_s.max(1)),
                     playing: false,
                     ended: false,
-                    buffering: false,
+                    buffering: self.jobs.active.is_some(),
                     width,
                     height,
                     decoded_frames: 0,
@@ -1898,12 +2411,26 @@ impl MediaRuntime {
                     queue_len: 0,
                     max_queue: DEFAULT_READY_FRAMES,
                     audio: None,
+                    source: self.source,
                     audio_error: None,
                     error: self.error.clone(),
                 }));
             } else {
                 shell.set_playback_ui(None);
             }
+        }
+
+        if shell.take_cache_clear_request() {
+            match self.service.clear_cache() {
+                Ok(rows) => println!("cache=cleared rows={rows}"),
+                Err(error) => println!("cache=clear-failed({})", error_category(&error)),
+            }
+            self.refresh_cache_status(shell);
+        } else if self
+            .cache_checked
+            .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(2))
+        {
+            self.refresh_cache_status(shell);
         }
     }
 }
@@ -2679,6 +3206,30 @@ mod tests {
     }
 
     #[cfg(feature = "window")]
+    #[test]
+    fn offline_media_maps_carry_urls_but_no_client() {
+        let options = Options {
+            offline: true,
+            fixture: Some(default_fixture()),
+            ..Default::default()
+        };
+        let loaded = load_offline_data(&options);
+        let media = loaded.media.expect("media maps");
+        assert!(media.client.is_none());
+        assert!(!media.allow_streaming);
+        assert!(!media.urls.is_empty());
+        assert!(!media.covers.is_empty());
+        assert!(media.urls.values().all(|url| url.starts_with("https://")));
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn media_cache_budget_is_mebibytes_and_saturates() {
+        assert_eq!(media_cache_budget_bytes(384), 384 * 1024 * 1024);
+        assert_eq!(media_cache_budget_bytes(0), 0);
+        assert_eq!(media_cache_budget_bytes(u64::MAX), u64::MAX);
+    }
+
     #[test]
     fn the_selected_variant_is_a_real_fixture_url() {
         let page = load_fixture_page(&default_fixture()).expect("fixture page");
