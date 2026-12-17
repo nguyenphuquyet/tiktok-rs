@@ -30,7 +30,7 @@ use tiktok_web::{
 
 pub mod stream;
 
-pub use stream::{MEDIA_BUFFER_AHEAD_MS, MEDIA_CHUNK_BYTES, MediaStream, StreamPump};
+pub use stream::{MEDIA_CHUNK_BYTES, MediaStream, StreamPump};
 pub use tiktok_store::{
     AssetRecord, CachedMedia, LibraryItemRecord, MediaCache, MediaCacheUsage, MediaEntryRecord,
     MediaWrite, Store, StoreError,

@@ -13,12 +13,14 @@
 //! saved fixtures or a local clip; `--offline` and `--fixture` remain explicit
 //! ways to read saved fixture data. The active clip streams progressively from
 //! the allow-listed CDN over HTTP Range requests: `ftyp`/`moov` metadata is
-//! parsed first (including a trailing `moov` fetched from the tail), samples
-//! decode from a shared growing buffer as 1.5-2 MiB chunks arrive while about
-//! 4 seconds stay buffered ahead, and an unbuffered seek jumps directly to the
-//! target timestamp's byte offset with a Range request. Up to five upcoming
-//! items prefetch covers and media in the background; switching items cancels
-//! the old stream immediately. A fully streamed clip is written atomically to
+//! parsed first (including a trailing `moov` fetched from the tail), the first
+//! 1.5-2 MiB chunk starts playback immediately from a shared growing buffer,
+//! and the worker keeps fetching sequential 1.5-2 MiB chunks until the whole
+//! file is buffered and cached; a seek to an unbuffered timestamp temporarily
+//! prioritizes the target keyframe chunk and then resumes filling the remaining
+//! gaps. Up to five upcoming items prefetch covers and media in the background;
+//! switching items cancels the old stream immediately via an `AtomicBool`. A
+//! fully streamed clip is written atomically to
 //! a bounded LRU cache. On an expired URL, challenge or malformed container
 //! the app replays the cached clip if one exists, otherwise it shows a
 //! localized media error and the poster; no automatic local clip is opened.
@@ -48,7 +50,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(feature = "window")]
 use std::sync::Arc;
 #[cfg(feature = "window")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 #[cfg(feature = "window")]
 use std::sync::{Mutex, mpsc};
 
@@ -138,10 +140,12 @@ error when there is no network connection or the edge refuses the read; it does
 not silently substitute saved fixtures or a local clip. Use --offline or
 --fixture to read saved fixture data explicitly. The active clip streams from
 the allow-listed CDN progressively over HTTP Range requests: `ftyp`/`moov`
-metadata is parsed first (a trailing `moov` is fetched from the tail), samples
-decode from the growing buffer as 1.5-2 MiB chunks arrive while about 4 seconds
-stay buffered ahead, and seeking outside the buffered window jumps directly to
-the target timestamp with a Range request. Up to five upcoming items prefetch
+metadata is parsed first (a trailing `moov` is fetched from the tail), the
+first 1.5-2 MiB chunk starts playback immediately, and the worker downloads
+sequential 1.5-2 MiB chunks continuously from start to end until the whole file
+is buffered and cached (no playback-buffer threshold). Seeking outside the
+buffered region temporarily prioritizes the target keyframe chunk and then
+resumes filling the remaining gaps. Up to five upcoming items prefetch
 covers and media in the background; switching items cancels the old stream
 immediately. A fully streamed clip is written atomically to a bounded
 least-recently-used disk cache. An expired URL (403), challenge or malformed
@@ -2124,8 +2128,8 @@ const PREFETCH_AHEAD: usize = 5;
 struct MediaJob {
     item_id: String,
     cancel: Arc<AtomicBool>,
-    /// Shared playback demand for the active progressive stream.
-    position_ms: Arc<AtomicU64>,
+    /// Latest seek target requested by the UI; the worker consumes it before
+    /// the next chunk fetch so the keyframe jump takes priority.
     pending_seek: Arc<Mutex<Option<u64>>>,
 }
 
@@ -2135,13 +2139,11 @@ impl MediaJob {
         Self {
             item_id,
             cancel: Arc::new(AtomicBool::new(false)),
-            position_ms: Arc::new(AtomicU64::new(0)),
             pending_seek: Arc::new(Mutex::new(None)),
         }
     }
 
     fn request_seek(&self, target_ms: u64) {
-        self.position_ms.store(target_ms, Ordering::Relaxed);
         *self
             .pending_seek
             .lock()
@@ -2277,10 +2279,12 @@ fn spawn_media_job(
     }
 }
 
-/// Open a progressive Range stream off the UI thread, then drive it from the
-/// shared playback demand: fetch ~1.5 MiB chunks while less than 4 s of video
-/// is buffered ahead, jump directly for unbuffered seeks, and stop as soon as
-/// the cancellation flag is set by an item switch.
+/// Open a progressive Range stream off the UI thread, then download it
+/// continuously: sequential 1.5–2 MiB chunks are fetched back-to-back from the
+/// first byte to the end of the file until the whole clip is buffered and
+/// cached, never waiting for a playback-buffer threshold. An unbuffered seek
+/// jumps directly to the target keyframe first and then resumes filling the
+/// remaining gaps; item switches stop the worker immediately via `cancel`.
 #[cfg(feature = "window")]
 fn spawn_stream_job(
     tx: mpsc::Sender<MediaMessage>,
@@ -2288,7 +2292,6 @@ fn spawn_stream_job(
     item_id: String,
     url: String,
     cancel: Arc<AtomicBool>,
-    position_ms: Arc<AtomicU64>,
     pending_seek: Arc<Mutex<Option<u64>>>,
 ) {
     let fallback = tx.clone();
@@ -2359,8 +2362,7 @@ fn spawn_stream_job(
                         }
                     }
                 }
-                let position = position_ms.load(Ordering::Relaxed);
-                match runtime.block_on(stream.pump(position, &cancel)) {
+                match runtime.block_on(stream.pump(&cancel)) {
                     Ok(StreamPump::Fetched) => continue,
                     Ok(StreamPump::Waiting) | Ok(StreamPump::EndOfStream) => {
                         for _ in 0..5 {
@@ -2492,14 +2494,15 @@ struct MediaSetup {
 /// texture upload. Torn down and rebuilt when the active item changes.
 ///
 /// Media is cached-first; on a miss the active clip streams progressively in
-/// the background (metadata first, then 1.5-2 MiB chunks kept about 4 seconds
-/// ahead of playback, with unbuffered seeks jumping directly by Range) while up
-/// to five upcoming items prefetch covers and media. Switching the active item
-/// cancels the previous stream immediately. A 403, challenge, malformed
-/// container or disabled/cancelled fetch replays the cached clip when one
-/// exists, otherwise it reports a localized media error and shows the poster
-/// (no automatic local clip). Only an explicit `--media` opens a local MP4,
-/// labeled as a local file.
+/// the background (metadata first, then continuous sequential 1.5-2 MiB chunks
+/// from start to end until the whole clip is cached, with unbuffered seeks
+/// prioritizing their keyframe chunk and then filling the remaining gaps)
+/// while up to five upcoming items prefetch covers and media. Switching the
+/// active item cancels the previous stream immediately. A 403, challenge,
+/// malformed container or disabled/cancelled fetch replays the cached clip
+/// when one exists, otherwise it reports a localized media error and shows the
+/// poster (no automatic local clip). Only an explicit `--media` opens a local
+/// MP4, labeled as a local file.
 #[cfg(feature = "window")]
 struct MediaRuntime {
     engine: Option<PlaybackEngine>,
@@ -2718,7 +2721,6 @@ impl MediaRuntime {
                 item_id.to_owned(),
                 url,
                 Arc::clone(&job.cancel),
-                Arc::clone(&job.position_ms),
                 Arc::clone(&job.pending_seek),
             );
             self.jobs.active = Some(job);
@@ -3095,10 +3097,6 @@ impl MediaRuntime {
                 );
             }
             let snapshot = engine.snapshot();
-            if let Some(job) = &self.jobs.active {
-                job.position_ms
-                    .store(snapshot.position_ms, Ordering::Relaxed);
-            }
             if let Some(id) = &self.item_id {
                 let audio = snapshot.audio.as_ref().map(|audio| {
                     let status = snapshot.audio_status.as_ref();
@@ -4395,7 +4393,6 @@ mod tests {
 
         let seek = MediaJob::new("seek".to_owned());
         seek.request_seek(2_500);
-        assert_eq!(seek.position_ms.load(Ordering::Relaxed), 2_500);
         assert_eq!(
             *seek
                 .pending_seek

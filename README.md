@@ -71,7 +71,7 @@ Sự đánh đổi này là có chủ đích: tiktok-rs chỉ đọc những gì
 - **Điều khiển:** play/pause, tua, tốc độ, âm lượng, tắt tiếng, lặp và tự chuyển bài, kèm thanh tiến trình, mốc thời gian và hàng đợi frame biết bỏ frame thay vì phình to.
 
 **Streaming và bộ nhớ đệm media**
-- **Streaming tiến dần:** clip đang phát đi qua client CDN nằm trong allow-list bằng các yêu cầu HTTP `Range`. Metadata `ftyp`/`moov` được phân tích trước (kể cả `moov` nằm ở cuối tệp), các mẫu giải mã ngay từ buffer đang lớn dần khi các khối 1,5-2 MiB về tới, và khoảng 4 giây video luôn được đệm trước. Tua ra ngoài vùng đã đệm sẽ nhảy thẳng bằng `Range` tới mốc thời gian đích. `200` khi đang nối tiếp sẽ thay toàn bộ buffer; `206` chỉ được tin khi `Content-Range` bắt đầu đúng vị trí yêu cầu; trần trong bộ nhớ là 64 MiB.
+- **Tải liên tục tiến dần:** clip đang phát đi qua client CDN nằm trong allow-list bằng các yêu cầu HTTP `Range`. Metadata `ftyp`/`moov` được phân tích trước (kể cả `moov` nằm ở cuối tệp), khối 1,5-2 MiB đầu tiên giúp phát ngay, rồi worker tải liên tục nối tiếp từng khối 1,5-2 MiB từ đầu đến cuối cho tới khi trọn 100% tệp vào bộ nhớ đệm và cache (không chờ ngưỡng đệm phát). Tua ra ngoài vùng đã tải sẽ tạm ưu tiên tải khối tại keyframe đích bằng `Range` để phát ngay, sau đó tiếp tục tải nốt các phần còn thiếu; chuyển video hủy luồng hiện tại tức thì qua cờ `AtomicBool`. `200` khi đang nối tiếp sẽ thay toàn bộ buffer; `206` chỉ được tin khi `Content-Range` bắt đầu đúng vị trí yêu cầu; trần trong bộ nhớ là 64 MiB.
 - **Bộ nhớ đệm LRU trên đĩa:** khi clip đã tải đủ, nó được ghi nguyên tử (`.part` + rename) vào cache 384 MiB, khóa bằng SHA-256 của item id, host và path, và bị loại theo `last_used_at`. Hạn mức chỉnh được từ 16 đến 4096 MiB.
 - **Prefetch 5 item kế tiếp:** ảnh bìa và media của tối đa năm item phía trước được tải trước trong nền. Item ra khỏi cửa sổ hoặc lần chuyển item sẽ hủy job đang chạy ngay qua cờ hủy, và item đã lỗi không được thử lại, nên vuốt nhanh không tạo ra hàng đợi fetch.
 - **Dự phòng trung thực:** URL hết hạn (`403`), thử thách hoặc container hỏng sẽ phát lại clip đã đệm nếu có, nếu không thì báo lỗi media và hiển thị ảnh bìa; không tự mở clip cục bộ. Nhãn trên sân khấu ghi rõ **streaming**, **cached** hoặc **Tệp cục bộ/Local file** (chỉ khi người dùng truyền `--media`), nên UI không giả vờ clip đang live khi không phải.
@@ -239,10 +239,10 @@ Workspace có fixture và test tất định, nên lần chạy test mặc đị
   thư viện cục bộ (đã lưu, đã thích, lịch sử xem, tìm kiếm bỏ dấu).
 - `tiktok-web`: nối tiếp `Range`, kiểm tra `Content-Range`, hủy, trần byte và
   allow-list host, chạy với `wiremock`.
-- `tiktok-app`: cache hit không cần socket, stream tiến dần theo `Range`
-  (metadata `moov` ở cuối tệp, seek ra ngoài buffer, hủy giữa chừng), ghi cache
-  khi tải xong, `403`, container hỏng, trần kích thước, cache ảnh bìa có giới
-  hạn LRU và `LibraryService` cục bộ.
+- `tiktok-app`: cache hit không cần socket, tải liên tục tiến dần theo `Range`
+  tới 100% tệp (metadata `moov` ở cuối tệp, ưu tiên seek keyframe rồi tải nốt
+  phần thiếu, hủy giữa chừng), ghi cache khi tải xong, `403`, container hỏng,
+  trần kích thước, cache ảnh bìa có giới hạn LRU và `LibraryService` cục bộ.
 - `tiktok-media`: phát/seek/lặp/tốc độ, buffer thưa cho stream tiến dần, âm
   thanh AAC-LC, hàng đợi frame có giới hạn và tạm dừng/đánh thức worker cùng
   null sink bằng condvar.

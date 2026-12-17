@@ -1,10 +1,11 @@
 //! Progressive HTTP Range media streaming for the desktop runtime.
 //!
 //! Metadata (`ftyp` + `moov`, including a tail `moov`) is discovered first from
-//! sparse ranges. The decoder then starts on the first chunk while the worker
-//! keeps 1.5–2 MiB chunks ahead of playback, jumps directly with `Range` when
-//! seeking outside the buffered window, and cooperatively cancels on item
-//! switches.
+//! sparse ranges. The decoder starts on the first chunk while the worker keeps
+//! downloading 1.5–2 MiB chunks continuously from byte 0 to the end of the file
+//! until the entire clip is buffered and cached. An unbuffered seek fetches the
+//! target keyframe chunk first for immediate playback and then resumes filling
+//! every missing byte; item switches cancel cooperatively.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +16,6 @@ use tiktok_media::stream::MediaBuffer;
 use tiktok_media::{MediaError, MetadataStep, Movie, parse_movie_metadata};
 use tiktok_store::MediaCache;
 use tiktok_store::MediaWrite;
-use tiktok_store::StoreError;
 use tiktok_web::{MediaFetch, MediaLimits, Url};
 
 use crate::{
@@ -25,20 +25,18 @@ use crate::{
 
 /// Preferred progressive chunk size (~3–5 seconds of a typical feed video).
 pub const MEDIA_CHUNK_BYTES: u64 = 1_572_864;
-/// Keep at least this much upcoming video buffered before waiting.
-pub const MEDIA_BUFFER_AHEAD_MS: u64 = 4_000;
 const MAX_METADATA_FETCHES: u32 = 16;
 
 /// What one `pump` call did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamPump {
-    /// A chunk was fetched and appended; the caller may pump again.
+    /// A chunk was fetched and appended; the caller pumps again immediately.
     Fetched,
-    /// Enough video is buffered ahead of the current position.
+    /// No network source is available or the server made no forward progress.
     Waiting,
     /// The entire file is contiguous in memory (and cached if configured).
     Complete { cache_path: Option<PathBuf> },
-    /// Streamed to the end of the file, but a sparse seek left an earlier hole.
+    /// The stream ended without contiguous coverage of the whole file.
     EndOfStream,
 }
 
@@ -59,6 +57,9 @@ pub struct MediaStream {
     limits: MediaLimits,
     /// Byte offset of the keyframe/GOP anchor the decoder is reading from.
     anchor_offset: u64,
+    /// Logical start of the continuous top-to-bottom download; everything
+    /// before the contiguous end derived from it is already buffered.
+    download_cursor: u64,
     cache_finalized: bool,
     cache_path: Option<PathBuf>,
 }
@@ -153,14 +154,14 @@ impl MediaStream {
         Ok(())
     }
 
-    /// Ensure the playback position stays ~4 seconds ahead. Sequential chunks
-    /// are fetched from the end of the currently decoded run; sparse seeks jump
-    /// with `Range` via [`Self::seek`].
-    pub async fn pump(
-        &mut self,
-        position_ms: u64,
-        cancelled: &AtomicBool,
-    ) -> Result<StreamPump, AppError> {
+    /// Download the next chunk continuously toward a complete cached file.
+    ///
+    /// There is no playback-buffer threshold: once the stream is open, each
+    /// call fetches the next 1.5–2 MiB chunk until every byte from 0 to the end
+    /// of the file is buffered. If a seek moved [`Self::anchor_offset`] outside
+    /// the buffered region, the anchor chunk is fetched first for immediate
+    /// playback, then the sequential fill resumes over every missing byte.
+    pub async fn pump(&mut self, cancelled: &AtomicBool) -> Result<StreamPump, AppError> {
         if cancelled.load(Ordering::Relaxed) {
             return Err(AppError::Cancelled);
         }
@@ -171,63 +172,49 @@ impl MediaStream {
             let cache_path = self.finalize_cache();
             return Ok(StreamPump::Complete { cache_path });
         }
-
-        let anchor = self.anchor_offset;
-        let anchor_covered = if anchor == 0 {
-            self.buffer.covers(0, 1).map_err(buffer_error)?
-        } else {
-            self.buffer.covers(anchor, 1).map_err(buffer_error)?
-        };
-        if !anchor_covered && anchor < self.total_len.unwrap_or(u64::MAX) {
-            let Some(client) = self.client.clone() else {
-                return Ok(StreamPump::Waiting);
-            };
-            let mut request_end = anchor.saturating_add(MEDIA_CHUNK_BYTES);
-            if let Some(total) = self.total_len {
-                request_end = request_end.min(total);
-            }
-            if request_end <= anchor {
-                return Ok(StreamPump::EndOfStream);
-            }
-            let span = fetch_span(
-                &client,
-                &self.url,
-                anchor,
-                Some(request_end),
-                self.limits,
-                cancelled,
-            )
-            .await?;
-            self.absorb_span(span)?;
-            if self.buffer.is_complete() {
-                let cache_path = self.finalize_cache();
-                return Ok(StreamPump::Complete { cache_path });
-            }
-            return Ok(StreamPump::Fetched);
-        }
-
-        let run_end = self.buffer.contiguous_end_from(anchor);
-        let mut max_end_ms = 0_u64;
-        for sample in &self.movie.video.samples {
-            let sample_end = sample.offset.saturating_add(u64::from(sample.size));
-            if sample.offset >= anchor && sample_end <= run_end {
-                max_end_ms = max_end_ms.max(self.movie.video_sample_end_ms(sample));
-            }
-        }
-        let ahead_ms = max_end_ms.saturating_sub(position_ms);
-        if ahead_ms >= MEDIA_BUFFER_AHEAD_MS {
-            return Ok(StreamPump::Waiting);
-        }
-
         let Some(client) = self.client.clone() else {
             return Ok(StreamPump::Waiting);
         };
+
+        // Seek priority: fetch the keyframe chunk under the current anchor
+        // before resuming the sequential fill so playback restarts right away.
+        let anchor = self.anchor_offset;
+        let anchor_covered = self.buffer.covers(anchor, 1).map_err(buffer_error)?;
+        let anchor_in_range = self.total_len.is_none_or(|total| anchor < total);
+        if !anchor_covered && anchor_in_range {
+            let request_end = match self.total_len {
+                Some(total) => anchor.saturating_add(MEDIA_CHUNK_BYTES).min(total),
+                None => anchor.saturating_add(MEDIA_CHUNK_BYTES),
+            };
+            if request_end > anchor {
+                let span = fetch_span(
+                    &client,
+                    &self.url,
+                    anchor,
+                    Some(request_end),
+                    self.limits,
+                    cancelled,
+                )
+                .await?;
+                self.absorb_span(span)?;
+                if self.buffer.is_complete() {
+                    let cache_path = self.finalize_cache();
+                    return Ok(StreamPump::Complete { cache_path });
+                }
+                return Ok(StreamPump::Fetched);
+            }
+        }
+
+        // Continuous sequential fill: skip every already-buffered byte (first
+        // chunk, metadata tail or seek jump) and request the next chunk with no
+        // wait for playback to approach the buffer frontier.
+        let request_start = self.buffer.contiguous_end_from(self.download_cursor);
+        self.download_cursor = request_start;
         if let Some(total) = self.total_len
-            && run_end >= total
+            && request_start >= total
         {
             return Ok(StreamPump::EndOfStream);
         }
-        let request_start = run_end;
         let request_end = match self.total_len {
             Some(total) => request_start.saturating_add(MEDIA_CHUNK_BYTES).min(total),
             None => request_start.saturating_add(MEDIA_CHUNK_BYTES),
@@ -249,7 +236,9 @@ impl MediaStream {
             let cache_path = self.finalize_cache();
             return Ok(StreamPump::Complete { cache_path });
         }
-        if self.buffer.contiguous_end_from(anchor) > run_end {
+        let advanced_to = self.buffer.contiguous_end_from(self.download_cursor);
+        if advanced_to > self.download_cursor {
+            self.download_cursor = advanced_to;
             Ok(StreamPump::Fetched)
         } else {
             Ok(StreamPump::Waiting)
@@ -290,7 +279,7 @@ impl MediaStream {
             let mut guard = cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match guard.put(
+            if let Ok(entry) = guard.put(
                 MediaWrite {
                     key: &self.key,
                     item_id: &self.item_id,
@@ -301,11 +290,7 @@ impl MediaStream {
                 },
                 &bytes,
             ) {
-                Ok(entry) => self.cache_path = Some(entry.path),
-                Err(StoreError::MediaTooLarge { .. })
-                | Err(StoreError::EmptyMedia)
-                | Err(StoreError::InvalidCacheKey)
-                | Err(_) => {}
+                self.cache_path = Some(entry.path);
             }
         }
         self.cache_path.clone()
@@ -351,6 +336,7 @@ impl MediaService {
                 fetched_at: now,
                 limits: self.limits,
                 anchor_offset: 0,
+                download_cursor: total_len.unwrap_or(0),
                 cache_finalized: true,
                 cache_path: payload.cache_path,
             });
@@ -449,6 +435,7 @@ impl MediaService {
             }
         };
 
+        let download_cursor = buffer.contiguous_end_from(0);
         let mut stream = MediaStream {
             item_id: item_id.to_owned(),
             url: parsed,
@@ -464,6 +451,7 @@ impl MediaService {
             fetched_at: now,
             limits: self.limits,
             anchor_offset: 0,
+            download_cursor,
             cache_finalized: false,
             cache_path: None,
         };
@@ -771,20 +759,35 @@ mod tests {
             "{recorded:?}"
         );
         assert!(!stream.buffer().covers(65536, 1).expect("covers"));
+        let before_pumps = requests.lock().expect("requests").len();
 
         let mut pumps = 0;
         let cache_path = loop {
             pumps += 1;
             assert!(pumps <= 20, "pump did not finish");
-            match stream.pump(0, &cancelled).await.expect("pump") {
-                StreamPump::Fetched => assert!(stream.buffer().len() > 0),
-                StreamPump::Waiting => {}
+            match stream.pump(&cancelled).await.expect("pump") {
+                StreamPump::Fetched => assert!(!stream.buffer().is_empty()),
+                StreamPump::Waiting => {
+                    panic!("continuous download must not wait for a playback buffer threshold")
+                }
                 StreamPump::Complete { cache_path } => break cache_path,
                 StreamPump::EndOfStream => panic!("unexpected end of stream before complete"),
             }
         };
         assert!(stream.is_complete());
         assert_eq!(stream.buffer().full_bytes().expect("full"), bytes);
+        // Every pump requested the next contiguous chunk with no gaps or
+        // wait-for-buffer pauses until the entire file was fetched.
+        let recorded = requests.lock().expect("requests").clone();
+        let pumped = &recorded[before_pumps..];
+        let expected_starts: Vec<u64> = (1..=11).map(|step| step * cap as u64).collect();
+        assert_eq!(pumped.len(), expected_starts.len(), "{pumped:?}");
+        for (header, start) in pumped.iter().zip(expected_starts) {
+            assert!(
+                header.starts_with(&format!("bytes={start}-")),
+                "{header:?} does not continue at {start}: {pumped:?}"
+            );
+        }
         let path = cache_path.expect("cache path");
         assert!(path.exists(), "{path:?}");
         let key = media_cache_key("item-1", &url).expect("key");
@@ -793,7 +796,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seek_fetches_an_unbuffered_timestamp_and_cancellation_skips_requests() {
+    async fn seek_prioritizes_unbuffered_keyframe_then_fills_all_holes_and_cancels() {
         let server = MockServer::start().await;
         let bytes = std::fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -816,20 +819,39 @@ mod tests {
             .await
             .expect("open stream");
 
-        // Pick a keyframe far enough into mdat to be outside the opening chunk.
+        // Let the continuous sequential download run for one chunk first.
+        assert!(matches!(
+            stream.pump(&cancelled).await.expect("first pump"),
+            StreamPump::Fetched
+        ));
+        let sequential_frontier = stream.buffer().contiguous_end_from(0);
+        assert_eq!(sequential_frontier, 2 * cap as u64);
+
+        // Pick a keyframe strictly beyond everything buffered so far, leaving
+        // an unbuffered hole between the prefix and the seek jump.
         let (index, sample) = stream
             .movie()
             .video
             .samples
             .iter()
             .enumerate()
-            .find(|(_, sample)| sample.keyframe && sample.offset >= cap as u64)
+            .find(|(_, sample)| {
+                sample.keyframe
+                    && sample.offset >= sequential_frontier
+                    && !stream
+                        .buffer()
+                        .covers(sample.offset, sample.size as usize)
+                        .expect("covers")
+            })
             .map(|(index, sample)| (index, *sample))
             .expect("unbuffered keyframe");
         let target_ms = stream.movie().video_pts_ms(&sample).max(0) as u64;
         assert_eq!(stream.movie().video_keyframe_index_at(target_ms), index);
+
+        let before_seek = requests.lock().expect("requests").len();
         stream.seek(target_ms, &cancelled).await.expect("seek");
         let recorded = requests.lock().expect("requests").clone();
+        assert_eq!(recorded.len(), before_seek + 1);
         assert!(
             stream
                 .buffer()
@@ -854,17 +876,46 @@ mod tests {
         stream.seek(0, &cancelled).await.expect("buffered seek");
         assert_eq!(requests.lock().expect("requests").len(), before);
 
+        // The seek jump never replaces the sequential fill: the next pumps
+        // resume from the frontier before the seek and finish the whole file.
+        let before_resume = requests.lock().expect("requests").len();
+        let mut pumps = 0;
+        let cache_path = loop {
+            pumps += 1;
+            assert!(pumps <= 100, "pump did not finish");
+            match stream.pump(&cancelled).await.expect("pump") {
+                StreamPump::Fetched => {}
+                StreamPump::Waiting => {
+                    panic!("continuous download must not wait for a playback buffer threshold")
+                }
+                StreamPump::Complete { cache_path } => break cache_path,
+                StreamPump::EndOfStream => panic!("unexpected end of stream before complete"),
+            }
+        };
+        let recorded = requests.lock().expect("requests").clone();
+        let resumed = &recorded[before_resume..];
+        assert!(
+            resumed
+                .first()
+                .is_some_and(|header| header.starts_with(&format!("bytes={sequential_frontier}-"))),
+            "{resumed:?}"
+        );
+        assert!(stream.is_complete());
+        assert_eq!(stream.buffer().full_bytes().expect("full"), bytes);
+        assert!(cache_path.is_some_and(|path| path.exists()));
+
         // A cancelled switch never issues another request.
+        let before_cancel = requests.lock().expect("requests").len();
         cancelled.store(true, Ordering::Release);
         assert!(matches!(
-            stream.pump(0, &cancelled).await,
+            stream.pump(&cancelled).await,
             Err(AppError::Cancelled)
         ));
         assert!(matches!(
             stream.seek(target_ms, &cancelled).await,
             Err(AppError::Cancelled)
         ));
-        assert_eq!(requests.lock().expect("requests").len(), before);
+        assert_eq!(requests.lock().expect("requests").len(), before_cancel);
     }
 
     #[tokio::test]
