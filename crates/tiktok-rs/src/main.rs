@@ -138,10 +138,11 @@ cache; the next item's cover and media are prefetched once. An expired URL
 otherwise it shows a localized media error and the poster. `--offline` opens no
 socket and can replay a cached clip; without a cached clip it shows the poster.
 `--media <path>` explicitly plays a local MP4, labeled as a local file.
-AAC-LC audio is decoded in-process and routed to the default output device, or
-to a real-time null sink when no device is available (headless). The audio
-clock drives video presentation; speed changes resample linearly. The client
-never signs, solves a CAPTCHA or retries a challenge.
+AAC-LC, HE-AAC and HE-AACv2 audio is decoded in-process and routed to the
+default output device, or to a real-time null sink when no device is available
+(headless). The audio clock drives video presentation; speed changes resample
+linearly. For You pagination runs TikTok's public webmssdk.js in QuickJS to sign
+requests; the client never solves a CAPTCHA or retries a challenge.
 ";
 
 fn main() -> ExitCode {

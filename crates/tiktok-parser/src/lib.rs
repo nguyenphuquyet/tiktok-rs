@@ -87,6 +87,20 @@ pub fn parse_foryou_html(html: &str) -> Result<FeedPage, ParseError> {
     })
 }
 
+/// Parse the JSON body of `/api/recommend/item_list/`.
+///
+/// The pagination API returns the same `itemList` item shape as the SSR
+/// hydration scope, wrapped in a response object with `statusCode`/`hasMore`.
+pub fn parse_feed_json(json: &str) -> Result<FeedPage, ParseError> {
+    let feed: RawFeed = serde_json::from_str(json)?;
+    Ok(FeedPage {
+        items: feed.item_list,
+        status_code: feed.status_code,
+        has_more: feed.has_more,
+        cursor: feed.cursor,
+    })
+}
+
 /// Parse a saved `/@handle` page into its public profile header.
 pub fn parse_profile_html(html: &str) -> Result<ProfileHeader, ParseError> {
     let island = extract_island(html)?;
@@ -824,6 +838,35 @@ mod tests {
         assert_eq!(addr.data_size, Some(2_388_703));
         assert_eq!(addr.url_list.len(), 3);
         assert!(variant.first_url().unwrap().starts_with("https://"));
+    }
+
+    #[test]
+    fn feed_json_parses_the_recommend_response_shape() {
+        let json = r#"{
+            "statusCode": 0,
+            "hasMore": true,
+            "cursor": "12",
+            "itemList": [
+                {
+                    "id": "7697248772358769938",
+                    "desc": "api item",
+                    "author": {"id": "7", "uniqueId": "api_user"},
+                    "video": {"duration": 9, "playAddr": "https://v.example/x.mp4"}
+                }
+            ]
+        }"#;
+        let page = parse_feed_json(json).expect("feed json");
+        assert_eq!(page.status_code, 0);
+        assert_eq!(page.has_more, Some(true));
+        assert_eq!(page.cursor, Some(12));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "7697248772358769938");
+        assert_eq!(page.items[0].author.unique_id, "api_user");
+        assert_eq!(page.items[0].video.duration, 9);
+        assert_eq!(
+            page.items[0].video.play_addr.as_deref(),
+            Some("https://v.example/x.mp4")
+        );
     }
 
     #[test]

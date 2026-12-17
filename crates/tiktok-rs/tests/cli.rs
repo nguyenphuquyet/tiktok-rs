@@ -37,13 +37,14 @@ fn the_capability_table_reports_gated_rows() {
     let text = stdout(&output);
     assert!(text.contains("anonymous build"));
     assert!(text.contains("FeedPagination"));
+    assert!(text.contains("available"));
     assert!(text.contains("gated"));
     assert!(text.contains("B2"));
     assert!(text.contains("For You (anonymous sample)"));
 }
 
 #[test]
-fn the_json_table_has_every_capability_and_keeps_the_gate() {
+fn the_json_table_has_every_capability_and_unlocks_feed_pagination() {
     let output = run(&["--caps", "--json"]);
     assert!(output.status.success());
     let rows: Vec<serde_json::Value> = serde_json::from_str(&stdout(&output)).expect("json rows");
@@ -52,10 +53,19 @@ fn the_json_table_has_every_capability_and_keeps_the_gate() {
         .iter()
         .find(|row| row["capability"] == "FeedPagination")
         .expect("FeedPagination row");
-    assert_eq!(pagination["state"], "gated");
+    assert_eq!(pagination["state"], "available");
+    assert!(pagination["barrier"].is_null());
+    assert_eq!(pagination["detail"], "works");
+
+    let search = rows
+        .iter()
+        .find(|row| row["capability"] == "SearchResults")
+        .expect("SearchResults row");
+    assert_eq!(search["state"], "gated");
+    assert_eq!(search["barrier"], "B2");
     assert_eq!(
-        pagination["detail"],
-        "TikTok requires a signed request that this client does not produce."
+        search["detail"],
+        "TikTok requires a signed request that this client does not produce for this surface."
     );
 }
 

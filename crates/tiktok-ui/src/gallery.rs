@@ -429,8 +429,8 @@ fn states(ui: &mut Ui, theme: &Theme, l: Language) {
             CapabilityState::Gated(Barrier::Attestation),
             l.pick("Bị chặn — request có chữ ký", "Gated — signed request"),
             l.pick(
-                "Cần phiên web có chữ ký của TikTok. Client không ký request.",
-                "This needs TikTok's signed web session. The client does not sign requests.",
+                "Bề mặt này cần request có chữ ký mà client chưa tạo cho route đó.",
+                "This surface needs a signed request the client does not produce for that route.",
             ),
         ),
         (

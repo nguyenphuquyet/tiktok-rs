@@ -1,9 +1,12 @@
 //! Transport for `tiktok.com`, WAF classification, and the host allow-list.
 //!
-//! This crate is the only place that opens a socket to TikTok. It deliberately
-//! has no signing, no CAPTCHA solving, and no retry-on-challenge behaviour. The
-//! only session state it keeps is the anonymous identity cookie the edge itself
-//! issues, and that is attached only to `tiktok.com` pages, never to CDN URLs.
+//! This crate is the only place that opens a socket to TikTok. For the
+//! anonymous For You pagination route it runs TikTok's own public page SDK in
+//! embedded QuickJS (see [`signing`]) to produce the request attestation the
+//! public web client sends. It has no CAPTCHA solving and no retry-on-challenge
+//! behaviour. The only session state it keeps is the anonymous identity cookie
+//! the edge itself issues plus the in-memory signing session, and those are
+//! attached only to `tiktok.com` pages, never to CDN URLs.
 //!
 //! The classifier is the single most important function here. TikTok returns
 //! the Slardar challenge with **HTTP 200**, so `status == 200` is not evidence
@@ -15,6 +18,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+
+mod signing;
+
+pub use signing::{FeedBootstrap, parse_feed_bootstrap};
 
 pub use reqwest::Url;
 use reqwest::header::{
@@ -72,7 +79,7 @@ pub const IDENTITY_COOKIE: &str = "ttwid";
 /// them at a loopback `wiremock` server without changing production code.
 pub const WEB_ORIGIN: &str = "https://www.tiktok.com";
 
-const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+pub(crate) const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// The classified outcome of one GET. There is no "success" boolean: a
@@ -324,6 +331,8 @@ pub enum WebError {
     SchemeNotAllowed(String),
     #[error("invalid route input")]
     InvalidRoute,
+    #[error("request attestation failed: {0}")]
+    Signing(&'static str),
     #[error("request failed: {0}")]
     Request(#[from] reqwest::Error),
 }
@@ -349,6 +358,7 @@ pub struct WebClient {
     client: reqwest::Client,
     policy: HostPolicy,
     identity: Arc<RwLock<Option<String>>>,
+    feed_session: Arc<tokio::sync::Mutex<Option<signing::FeedSession>>>,
 }
 
 impl WebClient {
@@ -377,6 +387,7 @@ impl WebClient {
             client,
             policy,
             identity: Arc::new(RwLock::new(identity)),
+            feed_session: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 

@@ -145,6 +145,57 @@ fn test_client(server: &MockServer) -> AnonymousClient {
     AnonymousClient::for_tests(url(&server.uri()), None).expect("client")
 }
 
+fn signed_feed_html(base: &str) -> String {
+    format!(
+        "<html><head>\
+         <script id=\"tiktok-environment\" type=\"application/json\">\
+         {{\"mssdk\":{{\"js\":\"{base}/sdk/webmssdk.js\",\"region\":\"sg-tiktok\",\"reportDomain\":\"mssdk.test\"}}}}\
+         </script>\
+         <script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\" type=\"application/json\">\
+         {{\"__DEFAULT_SCOPE__\":{{\"webapp.app-context\":{{\"wid\":\"7719122153441953287\",\
+         \"region\":\"VN\",\"language\":\"en\",\"webIdCreatedTime\":\"1797248185\",\
+         \"odinId\":\"odin-test\",\"abTestVersion\":{{\"versionName\":\"1,2,3\"}}}}}}}}\
+         </script></head><body></body></html>"
+    )
+}
+
+fn fake_sdk_js(base: &str) -> String {
+    format!(
+        r#"(function () {{
+  var base = "{base}";
+  var originalFetch = window.fetch;
+  var byted_acrawler = window.byted_acrawler = {{
+    init: function () {{
+      try {{
+        var xhr = new XMLHttpRequest();
+        xhr.open('GET', base + '/mssdk/web/resource?aid=1988', true);
+        xhr.onreadystatechange = function () {{
+          if (xhr.readyState === 4) {{
+            document.cookie = 'msToken=fake-ms-token; path=/';
+          }}
+        }};
+        xhr.send();
+      }} catch (e) {{}}
+    }}
+  }};
+  window.fetch = function (url, opts) {{
+    var sep = url.indexOf('?') >= 0 ? '&' : '?';
+    var signed = url + sep + 'X-Bogus=fake-bogus&X-Gnarly=fake-gnarly&X-Dynosaur=fake-dynosaur&msToken=fake-ms-token';
+    return originalFetch(signed, opts);
+  }};
+}})();"#
+    )
+}
+
+fn feed_page_json(ids: &[&str], has_more: bool) -> String {
+    let items = ids
+        .iter()
+        .map(|id| format!("{{\"id\":\"{id}\",\"desc\":\"item {id}\"}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"statusCode\":0,\"hasMore\":{has_more},\"itemList\":[{items}]}}")
+}
+
 #[tokio::test]
 async fn the_mock_server_serves_feed_comments_and_a_challenge() {
     let server = MockServer::start().await;
@@ -586,19 +637,61 @@ async fn a_transport_failure_is_a_redacted_network_state() {
 #[tokio::test]
 async fn load_more_filters_seen_ids_and_in_page_duplicates() {
     let server = MockServer::start().await;
-    let html = "<html><body><script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\" \
-        type=\"application/json\">{\"__DEFAULT_SCOPE__\":{\"webapp.foryou.video\":{\
-        \"itemList\":[{\"id\":\"100\"},{\"id\":\"100\"},{\"id\":\"200\"}],\
-        \"hasMore\":true}}}</script></body></html>";
+    let base = server.uri();
+    let html = signed_feed_html(&base);
+    let sdk = fake_sdk_js(&base);
     Mock::given(method("GET"))
         .and(path("/foryou"))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/html; charset=utf-8")
+                .insert_header("set-cookie", "ttwid=test-ttwid; Path=/; HttpOnly")
                 .set_body_string(html),
         )
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/sdk/webmssdk.js"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/javascript")
+                .set_body_string(sdk),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mssdk/web/resource"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .insert_header("set-cookie", "msToken=fake-ms-token; Path=/; HttpOnly")
+                .set_body_string("{}"),
+        )
+        .mount(&server)
+        .await;
+    for (cursor, ids, has_more) in [
+        ("0", vec!["100", "100", "200"], true),
+        ("3", vec!["200", "200", "300"], true),
+        ("6", vec!["300"], false),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/api/recommend/item_list/"))
+            .and(query_param("aid", "1988"))
+            .and(query_param("cursor", cursor))
+            .and(query_param("X-Bogus", "fake-bogus"))
+            .and(query_param("X-Gnarly", "fake-gnarly"))
+            .and(query_param("X-Dynosaur", "fake-dynosaur"))
+            .and(query_param("msToken", "fake-ms-token"))
+            .and(header_regex("cookie", "ttwid=test-ttwid"))
+            .and(header_regex("cookie", "msToken=fake-ms-token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(feed_page_json(&ids, has_more)),
+            )
+            .mount(&server)
+            .await;
+    }
     let client = test_client(&server);
     let service = LiveFeedService::new(client.clone(), Box::new(DefaultCapabilityMap));
 
@@ -613,21 +706,54 @@ async fn load_more_filters_seen_ids_and_in_page_duplicates() {
         vec!["200"]
     );
     assert!(more.has_more);
+    assert_eq!(client.feed_cursor(), Some(3));
 
     seen.insert("200".to_owned());
+    let second = service.load_more(&seen).await.expect("second load more");
+    assert_eq!(
+        second
+            .items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["300"]
+    );
+    assert!(second.has_more);
+    assert_eq!(client.feed_cursor(), Some(6));
+
+    seen.insert("300".to_owned());
     let none = service.load_more(&seen).await.expect("no fresh items");
     assert!(none.items.is_empty());
     assert!(!none.has_more);
+
+    let requests = server.received_requests().await.expect("requests");
+    let api_requests: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/api/recommend/item_list/")
+        .collect();
+    assert_eq!(api_requests.len(), 3);
+    for request in api_requests {
+        assert_eq!(request.method, "POST");
+        assert!(request.body.is_empty());
+        assert_eq!(
+            request
+                .url
+                .query_pairs()
+                .find(|(key, _)| key == "count")
+                .map(|(_, value)| value.into_owned()),
+            Some("12".to_owned())
+        );
+    }
 
     match LiveFeedService::new(client, Box::new(ClosedMap))
         .load_more(&seen)
         .await
     {
         Err(AppError::Gated {
-            capability: Capability::FeedSample,
+            capability: Capability::FeedPagination,
             ..
         }) => {}
-        other => panic!("expected Gated FeedSample, got {other:?}"),
+        other => panic!("expected Gated FeedPagination, got {other:?}"),
     }
 
     let challenge_server = MockServer::start().await;

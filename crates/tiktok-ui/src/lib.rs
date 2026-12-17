@@ -217,13 +217,25 @@ mod tests {
     #[test]
     fn gated_capabilities_are_disabled_with_a_barrier_reason() {
         let map = DefaultCapabilityMap;
-        let state = state_for(&map, Capability::FeedPagination);
+        let state = state_for(&map, Capability::SearchResults);
         assert_eq!(state, CapabilityState::Gated(Barrier::Attestation));
         assert!(!state.is_enabled());
         assert_eq!(state.tag(), "gated");
+        assert_eq!(state.code(), Some("B2"));
         assert!(state.reason().contains("signed request"));
-        assert!(!action_enabled(&map, Capability::FeedPagination));
+        assert!(!action_enabled(&map, Capability::SearchResults));
         assert!(action_enabled(&map, Capability::FeedSample));
+    }
+
+    #[test]
+    fn feed_pagination_is_unlocked_with_the_quickjs_signer() {
+        let map = DefaultCapabilityMap;
+        let state = state_for(&map, Capability::FeedPagination);
+        assert_eq!(state, CapabilityState::Available);
+        assert!(state.is_enabled());
+        assert_eq!(state.tag(), "available");
+        assert_eq!(state.code(), None);
+        assert!(action_enabled(&map, Capability::FeedPagination));
     }
 
     #[test]
@@ -247,7 +259,6 @@ mod tests {
         assert!(login.reason().contains("isolated window"));
 
         for capability in [
-            Capability::FeedPagination,
             Capability::SearchResults,
             Capability::Like,
             Capability::CommentPublish,
@@ -257,6 +268,10 @@ mod tests {
                 "{capability:?} must stay gated in the auth build"
             );
         }
+        assert_eq!(
+            state_for(&map, Capability::FeedPagination),
+            CapabilityState::Available
+        );
     }
 
     #[test]

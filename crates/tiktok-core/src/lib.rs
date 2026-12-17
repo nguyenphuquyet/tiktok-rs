@@ -119,8 +119,7 @@ impl Capability {
     pub const fn is_gated(self) -> bool {
         matches!(
             self,
-            Capability::FeedPagination
-                | Capability::FollowingFeed
+            Capability::FollowingFeed
                 | Capability::SearchResults
                 | Capability::ProfileGrid
                 | Capability::ItemDetail
@@ -182,7 +181,7 @@ impl Barrier {
                 "TikTok's edge returned a JavaScript challenge instead of the page."
             }
             Barrier::Attestation => {
-                "TikTok requires a signed request that this client does not produce."
+                "TikTok requires a signed request that this client does not produce for this surface."
             }
             Barrier::Captcha => "A CAPTCHA must be completed by a person in a browser.",
             Barrier::Authentication => "This surface needs a signed-in TikTok session.",
@@ -232,7 +231,7 @@ impl CapabilityMap for DefaultCapabilityMap {
         use Capability::*;
         match capability {
             FeedSample => Limited("anonymous SSR sample, typically 2 items"),
-            FeedPagination => AccessControlled(Attestation),
+            FeedPagination => Available,
             FollowingFeed => AccessControlled(Authentication),
             SearchResults => AccessControlled(Attestation),
             SearchSuggestions => Limited("the keyword is ignored by the edge"),
@@ -317,7 +316,6 @@ mod tests {
     fn gated_capabilities_stay_gated() {
         let m = Map(DefaultCapabilityMap);
         for c in [
-            Capability::FeedPagination,
             Capability::SearchResults,
             Capability::ProfileGrid,
             Capability::ItemDetail,
@@ -341,6 +339,7 @@ mod tests {
         let m = DefaultCapabilityMap;
         for c in [
             Capability::FeedSample,
+            Capability::FeedPagination,
             Capability::Comments,
             Capability::Replies,
             Capability::OEmbed,
@@ -360,7 +359,6 @@ mod tests {
                 .is_available()
         );
         for c in [
-            Capability::FeedPagination,
             Capability::SearchResults,
             Capability::Like,
             Capability::Follow,

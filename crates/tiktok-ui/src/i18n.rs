@@ -94,7 +94,7 @@ impl Language {
                     "Edge của TikTok trả về thử thách JavaScript thay vì trang."
                 }
                 Barrier::Attestation => {
-                    "TikTok yêu cầu request có chữ ký mà client này không tạo ra."
+                    "TikTok yêu cầu request có chữ ký mà client này không tạo ra cho bề mặt này."
                 }
                 Barrier::Captcha => "CAPTCHA phải do người thật hoàn thành trong trình duyệt.",
                 Barrier::Authentication => "Bề mặt này cần phiên TikTok đã đăng nhập.",

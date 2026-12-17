@@ -3651,11 +3651,11 @@ impl Shell {
             ui,
             &theme,
             l,
-            self.state(Capability::FeedPagination),
+            self.state(Capability::SearchResults),
             l.pick("Lưới khám phá", "Explore grid"),
             l.pick(
-                "Panel mục cần request có chứng thực. Client không ký, không giải thử thách, không vượt giới hạn tần suất.",
-                "Item panels need an attested request. The client does not sign, solve a challenge, or bypass a rate limit.",
+                "Panel mục cần request có chứng thực mà client chưa tạo cho route này. Client không giải thử thách và không vượt giới hạn tần suất.",
+                "Item panels need an attested request this client does not produce for this route. The client does not solve a challenge or bypass a rate limit.",
             ),
         );
         ui.add_space(theme.space.s3);
@@ -4766,24 +4766,24 @@ impl Shell {
                         self.state(Capability::FeedSample),
                         l.pick("Đọc công khai + fixture", "Public reads + fixtures"),
                         l.pick(
-                            "Mặc định đọc trực tiếp các endpoint công khai ẩn danh và báo lỗi kết nối khi không có mạng hoặc edge chặn; --offline/--fixture là cách tường minh để đọc fixture. Không ký và không có phiên.",
-                            "By default the client reads public anonymous endpoints live and reports a connection error when offline or the edge blocks; --offline/--fixture explicitly read fixtures. No signing, no session.",
+                            "Mặc định đọc trực tiếp các endpoint công khai ẩn danh và báo lỗi kết nối khi không có mạng hoặc edge chặn; --offline/--fixture là cách tường minh để đọc fixture. Phân trang For You ký request bằng SDK web công khai của TikTok trong QuickJS; không có phiên đăng nhập.",
+                            "By default the client reads public anonymous endpoints live and reports a connection error when offline or the edge blocks; --offline/--fixture explicitly read fixtures. For You pagination signs requests with TikTok's public web SDK in QuickJS; there is no signed-in session.",
                         ),
                     ),
                     (
                         self.state(Capability::Playback),
                         l.pick("Khung video gốc", "Native video frames"),
                         l.pick(
-                            "OpenH264 giải mã H.264 trong tiến trình; khung hình thật thay poster khi có luồng. AAC-LC được giải mã và phát ra thiết bị xuất, với null sink làm phương án dự phòng.",
-                            "OpenH264 decodes H.264 in-process and real frames replace the poster when a stream is available. AAC-LC is decoded and sent to the host output, with a null sink as the fallback.",
+                            "OpenH264 giải mã H.264 trong tiến trình; khung hình thật thay poster khi có luồng. AAC-LC, HE-AAC và HE-AACv2 được giải mã và phát ra thiết bị xuất, với null sink làm phương án dự phòng.",
+                            "OpenH264 decodes H.264 in-process and real frames replace the poster when a stream is available. AAC-LC, HE-AAC and HE-AACv2 are decoded and sent to the host output, with a null sink as the fallback.",
                         ),
                     ),
                     (
                         self.state(Capability::FeedPagination),
-                        l.pick("Không ký request", "No signing"),
+                        l.pick("Ký request For You", "For You request signing"),
                         l.pick(
-                            "Client không bao giờ ký, không giải CAPTCHA, không vượt giới hạn tần suất.",
-                            "The client never signs, solves a CAPTCHA, or bypasses a rate limit.",
+                            "Client chạy webmssdk.js công khai của TikTok trong QuickJS để ký request phân trang For You. Client không giải CAPTCHA và không vượt giới hạn tần suất.",
+                            "The client runs TikTok's public webmssdk.js in QuickJS to sign For You pagination requests. It does not solve a CAPTCHA or bypass a rate limit.",
                         ),
                     ),
                 ] {

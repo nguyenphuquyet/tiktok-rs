@@ -21,7 +21,7 @@ use tiktok_core::{Availability, Barrier, Capability, CapabilityMap};
 use tiktok_media::Movie;
 use tiktok_parser::{
     CommentPage, FeedPage, Item, OEmbed, ParseError, ProfileHeader, SuggestionPage, parse_comments,
-    parse_foryou_html, parse_oembed, parse_profile_html, parse_suggestions,
+    parse_feed_json, parse_foryou_html, parse_oembed, parse_profile_html, parse_suggestions,
 };
 use tiktok_web::{
     AssetFetch, Fetch, HostPolicy, MediaFetch, MediaLimits, WebClient, comments_url, foryou_url,
@@ -41,6 +41,9 @@ pub const MAX_MEDIA_ATTEMPTS: u32 = 3;
 
 /// Meta key used to persist the anonymous identity the edge issued.
 pub const ANONYMOUS_IDENTITY_META: &str = "anonymous-identity";
+
+/// Number of items requested per signed For You pagination call.
+const FEED_PAGE_COUNT: u32 = 12;
 
 /// Decoded cover limits: more than enough for a CDN thumbnail, small enough
 /// that a hostile image cannot allocate a huge buffer before failing.
@@ -184,6 +187,9 @@ pub struct AnonymousClient {
     base: Url,
     store: Option<Arc<Mutex<Store>>>,
     saved_identity: Arc<Mutex<Option<String>>>,
+    /// In-memory pagination cursor for the signed For You endpoint. It is never
+    /// persisted; a fresh process restarts at the first page.
+    feed_cursor: Arc<Mutex<Option<u64>>>,
 }
 
 impl AnonymousClient {
@@ -206,6 +212,7 @@ impl AnonymousClient {
             base,
             store: store.map(|store| Arc::new(Mutex::new(store))),
             saved_identity: Arc::new(Mutex::new(stored)),
+            feed_cursor: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -232,6 +239,38 @@ impl AnonymousClient {
         let fetch = self
             .web
             .get(url)
+            .await
+            .map_err(|error| AppError::Policy(error.to_string()))?;
+        self.persist_identity();
+        Ok(fetch)
+    }
+
+    /// Current in-memory For You pagination cursor, if a page has been loaded.
+    pub fn feed_cursor(&self) -> Option<u64> {
+        *self
+            .feed_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Update the in-memory For You pagination cursor.
+    pub fn set_feed_cursor(&self, cursor: Option<u64>) {
+        *self
+            .feed_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cursor;
+    }
+
+    /// Fetch one page of the anonymous For You feed through the signed POST
+    /// endpoint. The page SDK attestation runs inside the web client.
+    pub async fn signed_feed_page(
+        &self,
+        cursor: Option<u64>,
+        count: u32,
+    ) -> Result<Fetch, AppError> {
+        let fetch = self
+            .web
+            .signed_feed_page(&self.base, cursor, count)
             .await
             .map_err(|error| AppError::Policy(error.to_string()))?;
         self.persist_identity();
@@ -353,12 +392,20 @@ impl LiveFeedService {
         self.fetch_page().await
     }
 
-    /// Extend the feed by re-fetching `/foryou`. The SSR page carries no cursor,
-    /// so this is a fresh public read; items already seen are filtered out by
-    /// `item.id` and duplicates within the page are dropped too. A WAF
-    /// challenge still surfaces as `AppError::Blocked { barrier: WafChallenge }`.
+    /// Extend the feed through TikTok's signed For You pagination endpoint.
+    /// Items already seen are filtered out by `item.id` and duplicates within
+    /// the page are dropped too. The cursor advances in memory after each page
+    /// so repeated "load more" calls append fresh videos. A WAF challenge still
+    /// surfaces as `AppError::Blocked { barrier: WafChallenge }`.
     pub async fn load_more(&self, seen_ids: &HashSet<String>) -> Result<FeedMore, AppError> {
-        let page = self.fetch_page().await?;
+        ensure_available(self.map.as_ref(), Capability::FeedPagination)?;
+        let cursor = self.client.feed_cursor();
+        let page = self.fetch_signed_page(cursor).await?;
+        let count = page.items.len() as u64;
+        let next_cursor = page
+            .cursor
+            .or_else(|| Some(cursor.unwrap_or(0).saturating_add(count)));
+        self.client.set_feed_cursor(next_cursor);
         let mut seen: HashSet<String> = seen_ids.clone();
         let mut items = Vec::new();
         let mut fresh_all = false;
@@ -373,6 +420,16 @@ impl LiveFeedService {
         }
         let has_more = fresh_all && page.has_more.unwrap_or(true);
         Ok(FeedMore { items, has_more })
+    }
+
+    async fn fetch_signed_page(&self, cursor: Option<u64>) -> Result<FeedPage, AppError> {
+        ensure_available(self.map.as_ref(), Capability::FeedPagination)?;
+        let fetch = self
+            .client
+            .signed_feed_page(cursor, FEED_PAGE_COUNT)
+            .await?;
+        let body = page_body(fetch)?;
+        Ok(parse_feed_json(&body)?)
     }
 
     async fn fetch_page(&self) -> Result<FeedPage, AppError> {
