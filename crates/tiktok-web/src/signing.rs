@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::{
     ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, DEFAULT_USER_AGENT, Fetch, HostPolicy, Url,
-    WebClient, WebError, classify, foryou_url,
+    WebClient, WebError, classify, foryou_url, network_message,
 };
 
 const BROWSER_ENV: &str = include_str!("browser_env.js");
@@ -169,7 +169,7 @@ fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
     None
 }
 
-fn valid_cookie_header(cookie_header: &str) -> bool {
+pub(crate) fn valid_cookie_header(cookie_header: &str) -> bool {
     !cookie_header.is_empty()
         && cookie_header.len() <= MAX_COOKIE_BYTES
         && cookie_header
@@ -179,37 +179,49 @@ fn valid_cookie_header(cookie_header: &str) -> bool {
         && !cookie_header.contains('\n')
 }
 
-/// Public cookies the `/foryou` page issues that the browser also holds and
-/// that the signed media endpoints expect alongside the request attestation.
-const SESSION_COOKIE_NAMES: [&str; 3] = ["ttwid", "tt_csrf_token", "tt_chain_token"];
+/// Read one cookie value out of a `name=value; ...` header.
+pub(crate) fn cookie_header_value(cookie_header: &str, name: &str) -> Option<String> {
+    cookie_value(cookie_header, name)
+}
 
-fn upsert_session_cookie(entries: &mut Vec<(String, String)>, name: &str, value: &str) {
-    if !SESSION_COOKIE_NAMES.contains(&name) {
-        return;
-    }
-    if value.is_empty()
-        || value.len() > 4096
-        || value
+fn valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
             .bytes()
-            .any(|byte| byte <= 0x20 || byte >= 0x7f || byte == b';')
-    {
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn valid_cookie_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4096
+        && value
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b';' && byte != b',')
+}
+
+fn upsert_cookie(entries: &mut Vec<(String, String)>, name: &str, value: &str) {
+    if !valid_cookie_name(name) || !valid_cookie_value(value) {
         return;
     }
     if let Some(slot) = entries.iter_mut().find(|(existing, _)| existing == name) {
         slot.1 = value.to_owned();
-    } else {
+    } else if entries.len() < 96 {
         entries.push((name.to_owned(), value.to_owned()));
     }
 }
 
 /// Merge the page-issued cookies from `/foryou` response `Set-Cookie` headers
-/// with any identity already held in memory, keeping only the fixed public
-/// session cookie names.
-fn merge_session_cookies(existing: &str, headers: &reqwest::header::HeaderMap) -> String {
+/// with the cookies already held (anonymous identity or authenticated
+/// session), preserving every valid cookie and dropping expired ones.
+pub(crate) fn merge_session_cookies(
+    existing: &str,
+    headers: &reqwest::header::HeaderMap,
+) -> String {
     let mut entries: Vec<(String, String)> = Vec::new();
     for part in existing.split(';') {
         if let Some((name, value)) = part.trim().split_once('=') {
-            upsert_session_cookie(&mut entries, name.trim(), value.trim());
+            upsert_cookie(&mut entries, name.trim(), value.trim());
         }
     }
     for raw in headers.get_all(reqwest::header::SET_COOKIE) {
@@ -224,6 +236,7 @@ fn merge_session_cookies(existing: &str, headers: &reqwest::header::HeaderMap) -
         let value = value.trim();
         let attributes = text.to_ascii_lowercase();
         let expired = attributes.contains("max-age=0")
+            || attributes.contains("max-age=-")
             || (attributes.contains("expires=")
                 && ["1970", "1999", "2000", "2010"]
                     .iter()
@@ -232,7 +245,7 @@ fn merge_session_cookies(existing: &str, headers: &reqwest::header::HeaderMap) -
             entries.retain(|(held, _)| held != name);
             continue;
         }
-        upsert_session_cookie(&mut entries, name, value);
+        upsert_cookie(&mut entries, name, value);
     }
     let joined = entries
         .iter()
@@ -254,8 +267,13 @@ fn init_script(bootstrap: &FeedBootstrap, ttwid: &str) -> String {
         "byted_acrawler.init({{aid:1988,dfp:false,boe:false,intercept:true,\
          enablePathList:['/api/recommend/item_list/','/api/prefetch/recommend/item_list/',\
          '/api/prefetch/explore/item_list/','/api/post/item_list/','/api/comment/list/',\
-         '/api/item/detail/','/api/search/general/full/','/api/following/item_list/',\
-         '/api/user/detail/'],region:{region},apiHost:'',mode:516,isSDK:false,\
+         '/api/comment/list/reply/','/api/item/detail/','/api/search/general/full/',\
+         '/api/following/item_list/','/api/user/detail/','/api/commit/item/digg/',\
+         '/api/commit/follow/user/','/api/comment/publish/','/api/item/collect/',\
+         '/api/repost/item/',\
+         '/api/v1/web/project/create/','/api/v1/web/project/post/',\
+         '/tiktok/web/project/post/v1/'],\
+         region:{region},apiHost:'',mode:516,isSDK:false,\
          custom:{{ttwid:{ttwid}}}}});"
     )
 }
@@ -268,6 +286,12 @@ fn browser_config_json(cookie: &str, ms_token: Option<&str>, page_url: &str) -> 
     });
     if let Some(token) = ms_token {
         config["msToken"] = Value::String(token.to_owned());
+    }
+    if let Some(csrf) = cookie_value(cookie, "tt_csrf_token") {
+        config["csrfToken"] = Value::String(csrf);
+    }
+    if let Some(ttwid) = cookie_value(cookie, "ttwid") {
+        config["ttwid"] = Value::String(ttwid);
     }
     config.to_string()
 }
@@ -469,10 +493,13 @@ fn blocking_xhr(
     .to_string()
 }
 
-fn sign_feed_url(
+fn sign_request_url(
     sdk_js: &str,
     session: &FeedSession,
     target_url: &str,
+    method: &str,
+    content_type: Option<&str>,
+    body: &str,
 ) -> Result<String, WebError> {
     if sdk_js.len() > MAX_SIGNING_SCRIPT_BYTES {
         return Err(WebError::Signing("signing script is too large"));
@@ -528,9 +555,25 @@ fn sign_feed_url(
         eval_checked(&ctx, &init, "signing init failed")?;
         let target = serde_json::to_string(target_url)
             .map_err(|_| WebError::Signing("signing request URL invalid"))?;
+        let method_json = serde_json::to_string(method)
+            .map_err(|_| WebError::Signing("signing request method invalid"))?;
+        let headers_js = match content_type {
+            Some(content_type) => {
+                let encoded = serde_json::to_string(content_type)
+                    .map_err(|_| WebError::Signing("signing request content type invalid"))?;
+                format!(",headers:{{'Content-Type':{encoded}}}")
+            }
+            None => String::new(),
+        };
+        let body_js = if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
+            String::new()
+        } else {
+            let encoded = serde_json::to_string(body)
+                .map_err(|_| WebError::Signing("signing request body invalid"))?;
+            format!(",body:{encoded}")
+        };
         let call = format!(
-            "(function(){{var p=window.fetch({target},{{method:'POST',\
-             headers:{{'Content-Type':'application/json'}},body:''}});\
+            "(function(){{var p=window.fetch({target},{{method:{method_json}{headers_js}{body_js}}});\
              if(p&&typeof p.then==='function'){{p.then(function(){{}},function(){{}});}}\
              return true;}})()"
         );
@@ -674,22 +717,27 @@ impl WebClient {
         if !crate::is_tiktok_host(url.host_str().unwrap_or_default()) {
             return request;
         }
-        let Some(session) = self.feed_session.lock().await.clone() else {
+        let cookie = self
+            .feed_session
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map(|session| session.cookie_header)
+            .filter(|cookie| valid_cookie_header(cookie))
+            .or_else(|| self.auth_cookie());
+        let Some(cookie) = cookie else {
             return request;
         };
-        if !valid_cookie_header(&session.cookie_header) {
-            return request;
-        }
-        let Ok(cookie) = reqwest::header::HeaderValue::from_str(&session.cookie_header) else {
+        let Ok(value) = reqwest::header::HeaderValue::from_str(&cookie) else {
             return request;
         };
         request
-            .header(COOKIE, cookie)
+            .header(COOKIE, value)
             .header(reqwest::header::REFERER, "https://www.tiktok.com/")
     }
 
     async fn ensure_feed_session(&self, base: &Url) -> Result<SessionLookup, WebError> {
-        if let Some(session) = self.feed_session.lock().await.clone() {
+        if let Some(session) = self.feed_session.lock().ok().and_then(|slot| slot.clone()) {
             return Ok(SessionLookup::Ready(Box::new(session)));
         }
         let foryou = foryou_url(base)?;
@@ -708,11 +756,16 @@ impl WebClient {
             return Err(WebError::Signing("signing script is too large"));
         }
         let ttwid = self.identity().unwrap_or_default();
-        let existing_cookie = if ttwid.is_empty() {
-            String::new()
-        } else {
-            format!("ttwid={ttwid}")
-        };
+        let mut existing_cookie = self.auth_cookie().unwrap_or_default();
+        if !ttwid.is_empty() && cookie_value(&existing_cookie, "ttwid").is_none() {
+            if !existing_cookie.is_empty() {
+                existing_cookie.push_str("; ");
+            }
+            existing_cookie.push_str(&format!("ttwid={ttwid}"));
+        }
+        if existing_cookie.is_empty() && !ttwid.is_empty() {
+            existing_cookie = format!("ttwid={ttwid}");
+        }
         let initial_cookie = merge_session_cookies(&existing_cookie, &page_headers);
         let policy = self.policy;
         let script = sdk_js.clone();
@@ -730,18 +783,23 @@ impl WebClient {
             ms_token,
             ttwid,
         };
-        let mut slot = self.feed_session.lock().await;
-        if let Some(existing) = slot.clone() {
-            return Ok(SessionLookup::Ready(Box::new(existing)));
+        if let Ok(mut slot) = self.feed_session.lock() {
+            if let Some(existing) = slot.clone() {
+                return Ok(SessionLookup::Ready(Box::new(existing)));
+            }
+            *slot = Some(session.clone());
         }
-        *slot = Some(session.clone());
         Ok(SessionLookup::Ready(Box::new(session)))
     }
 
-    async fn post_signed_feed_url(
+    async fn send_signed_request(
         &self,
+        method: reqwest::Method,
         signed_url: &str,
         cookie_header: &str,
+        content_type: Option<&str>,
+        body: Option<&str>,
+        referer: &str,
     ) -> Result<Fetch, WebError> {
         let url = Url::parse(signed_url)
             .map_err(|_| WebError::Signing("signed request URL is invalid"))?;
@@ -751,16 +809,23 @@ impl WebClient {
         }
         let cookie = reqwest::header::HeaderValue::from_str(cookie_header)
             .map_err(|_| WebError::Signing("signing session cookie is invalid"))?;
-        let request = self
+        let mut request = self
             .client
-            .post(url.clone())
+            .request(method, url.clone())
             .header(ACCEPT, "application/json, text/plain, */*")
             .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .header(CONTENT_TYPE, "application/json")
             .header(reqwest::header::ORIGIN, "https://www.tiktok.com")
-            .header(reqwest::header::REFERER, "https://www.tiktok.com/foryou")
-            .header(COOKIE, cookie)
-            .body(String::new());
+            .header(reqwest::header::REFERER, referer)
+            .header(COOKIE, cookie);
+        if let Some(content_type) = content_type {
+            request = request.header(CONTENT_TYPE, content_type);
+        }
+        if let Some(csrf) = cookie_value(cookie_header, "tt_csrf_token") {
+            request = request.header("x-csrf-token", csrf);
+        }
+        if let Some(body) = body {
+            request = request.body(body.to_owned());
+        }
         let mut response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
@@ -808,6 +873,332 @@ impl WebClient {
         Ok(classify(&url, status, &headers, &body))
     }
 
+    async fn ready_feed_session(&self, base: &Url) -> Result<Result<FeedSession, Fetch>, WebError> {
+        match self.ensure_feed_session(base).await? {
+            SessionLookup::Ready(session) => Ok(Ok(*session)),
+            SessionLookup::Fetch(fetch) => Ok(Err(fetch)),
+        }
+    }
+
+    /// Sign and send a GET request whose query parameters determine the body.
+    pub async fn signed_get(
+        &self,
+        base: &Url,
+        target: Url,
+        referer: &str,
+    ) -> Result<Fetch, WebError> {
+        let session = match self.ready_feed_session(base).await? {
+            Ok(session) => session,
+            Err(fetch) => return Ok(fetch),
+        };
+        let script = session.sdk_js.clone();
+        let session_for_task = session.clone();
+        let target_text = target.to_string();
+        let signed_url = tokio::task::spawn_blocking(move || {
+            sign_request_url(&script, &session_for_task, &target_text, "GET", None, "")
+        })
+        .await
+        .map_err(|_| WebError::Signing("signing task failed"))??;
+        self.send_signed_request(
+            reqwest::Method::GET,
+            &signed_url,
+            &session.cookie_header,
+            None,
+            None,
+            referer,
+        )
+        .await
+    }
+
+    /// Sign and POST a form-encoded mutation with the authenticated session.
+    pub async fn signed_post_form(
+        &self,
+        base: &Url,
+        target: Url,
+        body: &str,
+        referer: &str,
+    ) -> Result<Fetch, WebError> {
+        let session = match self.ready_feed_session(base).await? {
+            Ok(session) => session,
+            Err(fetch) => return Ok(fetch),
+        };
+        let script = session.sdk_js.clone();
+        let session_for_task = session.clone();
+        let target_text = target.to_string();
+        let body_owned = body.to_owned();
+        let signed_url = tokio::task::spawn_blocking(move || {
+            sign_request_url(
+                &script,
+                &session_for_task,
+                &target_text,
+                "POST",
+                Some("application/x-www-form-urlencoded"),
+                &body_owned,
+            )
+        })
+        .await
+        .map_err(|_| WebError::Signing("signing task failed"))??;
+        self.send_signed_request(
+            reqwest::Method::POST,
+            &signed_url,
+            &session.cookie_header,
+            Some("application/x-www-form-urlencoded"),
+            Some(body),
+            referer,
+        )
+        .await
+    }
+
+    /// Send an authenticated POST/GET without request attestation (used by
+    /// upload project endpoints that do not pass through the page SDK).
+    pub async fn post_with_session(
+        &self,
+        target: Url,
+        body: &str,
+        content_type: &str,
+        referer: &str,
+    ) -> Result<Fetch, WebError> {
+        let Some(cookie) = self.tiktok_cookie_header() else {
+            return Err(WebError::Signing("no authenticated session cookie"));
+        };
+        self.policy.check(&target)?;
+        self.send_signed_request(
+            reqwest::Method::POST,
+            target.as_str(),
+            &cookie,
+            Some(content_type),
+            Some(body),
+            referer,
+        )
+        .await
+    }
+
+    /// GET with the authenticated session cookie (no attestation).
+    pub async fn get_with_session(&self, target: Url, referer: &str) -> Result<Fetch, WebError> {
+        let Some(cookie) = self.tiktok_cookie_header() else {
+            return Err(WebError::Signing("no authenticated session cookie"));
+        };
+        self.policy.check(&target)?;
+        self.send_signed_request(
+            reqwest::Method::GET,
+            target.as_str(),
+            &cookie,
+            None,
+            None,
+            referer,
+        )
+        .await
+    }
+
+    /// Sign and POST a JSON body (upload project post).
+    pub async fn signed_post_json(
+        &self,
+        base: &Url,
+        target: Url,
+        body: &str,
+        referer: &str,
+    ) -> Result<Fetch, WebError> {
+        let session = match self.ready_feed_session(base).await? {
+            Ok(session) => session,
+            Err(fetch) => return Ok(fetch),
+        };
+        let script = session.sdk_js.clone();
+        let session_for_task = session.clone();
+        let target_text = target.to_string();
+        let body_owned = body.to_owned();
+        let signed_url = tokio::task::spawn_blocking(move || {
+            sign_request_url(
+                &script,
+                &session_for_task,
+                &target_text,
+                "POST",
+                Some("application/json"),
+                &body_owned,
+            )
+        })
+        .await
+        .map_err(|_| WebError::Signing("signing task failed"))??;
+        self.send_signed_request(
+            reqwest::Method::POST,
+            &signed_url,
+            &session.cookie_header,
+            Some("application/json"),
+            Some(body),
+            referer,
+        )
+        .await
+    }
+
+    /// Send an authenticated GET with additional service headers (for example
+    /// the AWS SigV4 headers used by TikTok's VOD upload endpoints).
+    pub async fn get_with_session_extra(
+        &self,
+        target: Url,
+        referer: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Fetch, WebError> {
+        let Some(cookie) = self.tiktok_cookie_header() else {
+            return Err(WebError::Signing("no authenticated session cookie"));
+        };
+        self.policy.check(&target)?;
+        self.send_service_request(
+            reqwest::Method::GET,
+            &target,
+            &cookie,
+            None,
+            None,
+            referer,
+            extra_headers,
+        )
+        .await
+    }
+
+    /// Send an authenticated POST with additional service headers.
+    pub async fn post_with_session_extra(
+        &self,
+        target: Url,
+        body: &str,
+        content_type: &str,
+        referer: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Fetch, WebError> {
+        let Some(cookie) = self.tiktok_cookie_header() else {
+            return Err(WebError::Signing("no authenticated session cookie"));
+        };
+        self.policy.check(&target)?;
+        self.send_service_request(
+            reqwest::Method::POST,
+            &target,
+            &cookie,
+            Some(content_type),
+            Some(body),
+            referer,
+            extra_headers,
+        )
+        .await
+    }
+
+    /// POST raw bytes to an allow-listed host without attaching page cookies.
+    /// The upload node authorizes each request with its own token header.
+    pub async fn post_raw(
+        &self,
+        target: Url,
+        body: Vec<u8>,
+        headers: &[(&str, &str)],
+    ) -> Result<Fetch, WebError> {
+        self.policy.check(&target)?;
+        let mut request = self.client.post(target.clone());
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut response = match request.body(body).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                return Ok(Fetch::NetworkError {
+                    url: target,
+                    message: network_message(&error),
+                });
+            }
+        };
+        let status = response.status().as_u16();
+        let response_headers = response.headers().clone();
+        let mut bytes = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > crate::MAX_BODY_BYTES {
+                        return Ok(Fetch::TooLarge {
+                            url: target,
+                            limit: crate::MAX_BODY_BYTES,
+                            observed: bytes.len() + chunk.len(),
+                        });
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return Ok(Fetch::NetworkError {
+                        url: target,
+                        message: network_message(&error),
+                    });
+                }
+            }
+        }
+        Ok(classify(&target, status, &response_headers, &bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_service_request(
+        &self,
+        method: reqwest::Method,
+        target: &Url,
+        cookie_header: &str,
+        content_type: Option<&str>,
+        body: Option<&str>,
+        referer: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Fetch, WebError> {
+        if !valid_cookie_header(cookie_header) {
+            return Err(WebError::Signing("session cookie header is invalid"));
+        }
+        let cookie = reqwest::header::HeaderValue::from_str(cookie_header)
+            .map_err(|_| WebError::Signing("session cookie header is invalid"))?;
+        let mut request = self
+            .client
+            .request(method, target.clone())
+            .header(ACCEPT, "application/json, text/plain, */*")
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(reqwest::header::ORIGIN, "https://www.tiktok.com")
+            .header(reqwest::header::REFERER, referer)
+            .header(COOKIE, cookie);
+        if let Some(content_type) = content_type {
+            request = request.header(CONTENT_TYPE, content_type);
+        }
+        if let Some(csrf) = cookie_value(cookie_header, "tt_csrf_token") {
+            request = request.header("x-csrf-token", csrf);
+        }
+        for (name, value) in extra_headers {
+            request = request.header(*name, *value);
+        }
+        if let Some(body) = body {
+            request = request.body(body.to_owned());
+        }
+        let mut response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                return Ok(Fetch::NetworkError {
+                    url: target.clone(),
+                    message: network_message(&error),
+                });
+            }
+        };
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let mut bytes = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > crate::MAX_BODY_BYTES {
+                        return Ok(Fetch::TooLarge {
+                            url: target.clone(),
+                            limit: crate::MAX_BODY_BYTES,
+                            observed: bytes.len() + chunk.len(),
+                        });
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return Ok(Fetch::NetworkError {
+                        url: target.clone(),
+                        message: network_message(&error),
+                    });
+                }
+            }
+        }
+        Ok(classify(target, status, &headers, &bytes))
+    }
+
     /// Request one page of the anonymous For You feed through the public
     /// `/api/recommend/item_list/` POST route with webmssdk request attestation.
     pub async fn signed_feed_page(
@@ -816,21 +1207,35 @@ impl WebClient {
         cursor: Option<u64>,
         count: u32,
     ) -> Result<Fetch, WebError> {
-        let session = match self.ensure_feed_session(base).await? {
-            SessionLookup::Ready(session) => *session,
-            SessionLookup::Fetch(fetch) => return Ok(fetch),
+        let session = match self.ready_feed_session(base).await? {
+            Ok(session) => session,
+            Err(fetch) => return Ok(fetch),
         };
         let target = recommend_url(base, cursor, count, &session.bootstrap)?;
         let script = session.sdk_js.clone();
         let session_for_task = session.clone();
         let target_text = target.to_string();
         let signed_url = tokio::task::spawn_blocking(move || {
-            sign_feed_url(&script, &session_for_task, &target_text)
+            sign_request_url(
+                &script,
+                &session_for_task,
+                &target_text,
+                "POST",
+                Some("application/json"),
+                "",
+            )
         })
         .await
         .map_err(|_| WebError::Signing("signing task failed"))??;
-        self.post_signed_feed_url(&signed_url, &session.cookie_header)
-            .await
+        self.send_signed_request(
+            reqwest::Method::POST,
+            &signed_url,
+            &session.cookie_header,
+            Some("application/json"),
+            Some(""),
+            "https://www.tiktok.com/foryou",
+        )
+        .await
     }
 }
 
@@ -883,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn session_cookie_merge_keeps_page_issued_public_cookies() {
+    fn session_cookie_merge_keeps_page_issued_and_authenticated_cookies() {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.append(
             reqwest::header::SET_COOKIE,
@@ -901,14 +1306,14 @@ mod tests {
                 .parse()
                 .expect("cookie"),
         );
-        headers.append(
-            reqwest::header::SET_COOKIE,
-            "unrelated=drop; path=/".parse().expect("cookie"),
+        let merged = merge_session_cookies(
+            "sessionid=secret-session; sid_tt=secret-sid; tt_csrf_token=old",
+            &headers,
         );
-        let merged = merge_session_cookies("", &headers);
         assert_eq!(
             merged,
-            "ttwid=abc%7C1; tt_csrf_token=csrf; tt_chain_token=chain=="
+            "sessionid=secret-session; sid_tt=secret-sid; tt_csrf_token=csrf; \
+             ttwid=abc%7C1; tt_chain_token=chain=="
         );
         assert_eq!(
             merge_session_cookies("ttwid=kept", &reqwest::header::HeaderMap::new()),
@@ -929,7 +1334,7 @@ mod tests {
     async fn media_session_headers_are_attached_only_to_tiktok_hosts() {
         let client = WebClient::for_tests().expect("client");
         {
-            let mut slot = client.feed_session.lock().await;
+            let mut slot = client.feed_session.lock().expect("session lock");
             *slot = Some(FeedSession {
                 bootstrap: FeedBootstrap {
                     mssdk_url: Url::parse("https://example.test/webmssdk.js").expect("url"),

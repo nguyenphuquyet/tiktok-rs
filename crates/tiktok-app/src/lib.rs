@@ -21,11 +21,14 @@ use tiktok_core::{Availability, Barrier, Capability, CapabilityMap};
 use tiktok_media::Movie;
 use tiktok_parser::{
     CommentPage, FeedPage, Item, OEmbed, ParseError, ProfileHeader, SuggestionPage, parse_comments,
-    parse_feed_json, parse_foryou_html, parse_oembed, parse_profile_html, parse_suggestions,
+    parse_feed_json, parse_foryou_html, parse_oembed, parse_profile_html, parse_profile_json,
+    parse_suggestions,
 };
 use tiktok_web::{
-    AssetFetch, Fetch, HostPolicy, MediaFetch, MediaLimits, WebClient, comments_url, foryou_url,
-    oembed_url, profile_url, replies_url, suggestions_url, web_origin,
+    AssetFetch, Fetch, HostPolicy, MediaFetch, MediaLimits, WebClient, collect_url,
+    comment_publish_url, comments_url, follow_url, following_feed_url, foryou_url, like_url,
+    oembed_url, post_list_url, profile_detail_url, profile_url, replies_url, suggestions_url,
+    web_origin,
 };
 
 pub mod stream;
@@ -33,7 +36,7 @@ pub mod stream;
 pub use stream::{MEDIA_CHUNK_BYTES, MediaStream, StreamPump};
 pub use tiktok_store::{
     AssetRecord, CachedMedia, LibraryItemRecord, MediaCache, MediaCacheUsage, MediaEntryRecord,
-    MediaWrite, Store, StoreError,
+    MediaWrite, SessionCookie, Store, StoreError,
 };
 pub use tiktok_web::Url;
 
@@ -44,6 +47,19 @@ pub const MAX_MEDIA_ATTEMPTS: u32 = 3;
 
 /// Meta key used to persist the anonymous identity the edge issued.
 pub const ANONYMOUS_IDENTITY_META: &str = "anonymous-identity";
+
+/// Meta marker written when an authenticated WebView session is persisted and
+/// removed by sign-out.
+pub const AUTH_SESSION_META: &str = "auth-session";
+
+/// Maximum size of a persisted authenticated cookie header.
+const MAX_SESSION_HEADER_BYTES: usize = 12 * 1024;
+
+/// Maximum comment length accepted by the publish route.
+pub const MAX_COMMENT_CHARS: usize = 2400;
+
+/// Maximum upload size accepted by the web uploader (500 MiB).
+pub const MAX_UPLOAD_BYTES: usize = 500 * 1024 * 1024;
 
 /// Number of items requested per signed For You pagination call.
 const FEED_PAGE_COUNT: u32 = 12;
@@ -180,6 +196,47 @@ fn ensure_available(map: &dyn CapabilityMap, capability: Capability) -> Result<(
     }
 }
 
+fn require_signed_in(client: &AnonymousClient) -> Result<(), AppError> {
+    if client.is_signed_in() {
+        Ok(())
+    } else {
+        Err(AppError::Blocked {
+            barrier: Barrier::Authentication,
+            note: "sign in with the isolated TikTok window to use this surface",
+        })
+    }
+}
+
+fn filter_fresh(page: FeedPage, seen_ids: &HashSet<String>) -> FeedMore {
+    let mut seen: HashSet<String> = seen_ids.clone();
+    let mut items = Vec::new();
+    let mut fresh_all = false;
+    for item in page.items {
+        if item.id.is_empty() {
+            continue;
+        }
+        if seen.insert(item.id.clone()) {
+            fresh_all = true;
+            items.push(item);
+        }
+    }
+    let has_more = fresh_all && page.has_more.unwrap_or(true);
+    FeedMore { items, has_more }
+}
+
+fn mutation_body(fetch: Fetch) -> Result<String, AppError> {
+    let body = page_body(fetch)?;
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body)
+        && let Some(code) = value.get("status_code").and_then(|code| code.as_i64())
+        && code != 0
+    {
+        return Err(AppError::Policy(format!(
+            "mutation rejected (status_code={code})"
+        )));
+    }
+    Ok(body)
+}
+
 /// The anonymous HTTP client plus the persisted identity slot.
 ///
 /// Cloning shares the underlying `WebClient` identity value and the store
@@ -193,6 +250,8 @@ pub struct AnonymousClient {
     /// In-memory pagination cursor for the signed For You endpoint. It is never
     /// persisted; a fresh process restarts at the first page.
     feed_cursor: Arc<Mutex<Option<u64>>>,
+    /// In-memory pagination cursor for the authenticated Following feed.
+    following_cursor: Arc<Mutex<Option<u64>>>,
 }
 
 impl AnonymousClient {
@@ -208,14 +267,23 @@ impl AnonymousClient {
 
     fn build(policy: HostPolicy, base: Url, store: Option<Store>) -> Result<Self, AppError> {
         let stored = store.as_ref().and_then(load_anonymous_identity);
+        let session_header = store
+            .as_ref()
+            .and_then(|store| store.session_cookie_header().ok().flatten())
+            .filter(|header| header.len() <= MAX_SESSION_HEADER_BYTES);
         let web = WebClient::with_identity(policy, stored.clone())
             .map_err(|error| AppError::Policy(error.to_string()))?;
+        if let Some(header) = session_header {
+            web.set_auth_cookie(Some(header))
+                .map_err(|error| AppError::Policy(error.to_string()))?;
+        }
         Ok(Self {
             web,
             base,
             store: store.map(|store| Arc::new(Mutex::new(store))),
             saved_identity: Arc::new(Mutex::new(stored)),
             feed_cursor: Arc::new(Mutex::new(None)),
+            following_cursor: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -234,6 +302,264 @@ impl AnonymousClient {
     /// The current anonymous identity value, if the edge issued one.
     pub fn identity(&self) -> Option<String> {
         self.web.identity()
+    }
+
+    /// The persisted/installed authenticated cookie header, if any.
+    pub fn auth_cookie(&self) -> Option<String> {
+        self.web.auth_cookie()
+    }
+
+    /// True when an authenticated TikTok session is installed.
+    pub fn is_signed_in(&self) -> bool {
+        self.web.has_auth_session()
+    }
+
+    /// The CSRF token paired with the authenticated session.
+    pub fn csrf_token(&self) -> Option<String> {
+        self.web.csrf_token()
+    }
+
+    /// Persist the authenticated cookies captured by the isolated WebView
+    /// window and install the merged header in memory. Replaces the previous
+    /// cookie set atomically in SQLite.
+    pub fn save_session_cookies(&self, cookies: &[SessionCookie]) -> Result<(), AppError> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| AppError::Io("session store unavailable".to_owned()))?;
+        let mut guard = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cookies.is_empty() {
+            guard
+                .clear_session_cookies()
+                .map_err(|error| AppError::Io(error.to_string()))?;
+            guard
+                .set_meta(AUTH_SESSION_META, "0")
+                .map_err(|error| AppError::Io(error.to_string()))?;
+            self.web
+                .set_auth_cookie(None)
+                .map_err(|error| AppError::Policy(error.to_string()))?;
+            return Ok(());
+        }
+        guard
+            .put_session_cookies(cookies)
+            .map_err(|error| AppError::Io(error.to_string()))?;
+        let header = guard
+            .session_cookie_header()
+            .map_err(|error| AppError::Io(error.to_string()))?
+            .ok_or_else(|| AppError::Io("session cookie header unavailable".to_owned()))?;
+        if header.len() > MAX_SESSION_HEADER_BYTES {
+            let _ = guard.clear_session_cookies();
+            let _ = guard.set_meta(AUTH_SESSION_META, "0");
+            return Err(AppError::Policy(
+                "session cookie header is too large".to_owned(),
+            ));
+        }
+        self.web
+            .set_auth_cookie(Some(header))
+            .map_err(|error| AppError::Policy(error.to_string()))?;
+        guard
+            .set_meta(AUTH_SESSION_META, "1")
+            .map_err(|error| AppError::Io(error.to_string()))?;
+        *self
+            .following_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        Ok(())
+    }
+
+    /// Install an authenticated cookie header directly (used by tests and
+    /// lightweight callers that already hold a validated cookie string).
+    pub fn set_session_cookie_header(&self, header: Option<&str>) -> Result<(), AppError> {
+        let Some(header) = header.map(str::trim).filter(|header| !header.is_empty()) else {
+            self.sign_out()?;
+            return Ok(());
+        };
+        if header.len() > MAX_SESSION_HEADER_BYTES {
+            return Err(AppError::Policy(
+                "session cookie header is too large".to_owned(),
+            ));
+        }
+        let mut cookies = Vec::new();
+        for part in header.split(';') {
+            let Some((name, value)) = part.trim().split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            let value = value.trim();
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic()) {
+                continue;
+            }
+            cookies.push(SessionCookie {
+                name: name.to_owned(),
+                value: value.to_owned(),
+                domain: ".tiktok.com".to_owned(),
+                path: "/".to_owned(),
+                secure: true,
+                http_only: true,
+                expires_at: None,
+            });
+        }
+        if cookies.is_empty() {
+            return Err(AppError::Policy(
+                "session cookie header is invalid".to_owned(),
+            ));
+        }
+        if self.store.is_some() {
+            self.save_session_cookies(&cookies)
+        } else {
+            self.web
+                .set_auth_cookie(Some(header.to_owned()))
+                .map_err(|error| AppError::Policy(error.to_string()))
+        }
+    }
+
+    /// Clear the persisted and in-memory authenticated session, returning the
+    /// app to anonymous mode without discarding the anonymous identity.
+    pub fn sign_out(&self) -> Result<u64, AppError> {
+        let cleared = if let Some(store) = &self.store {
+            let mut guard = store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let count = guard
+                .clear_session_cookies()
+                .map_err(|error| AppError::Io(error.to_string()))?;
+            guard
+                .set_meta(AUTH_SESSION_META, "0")
+                .map_err(|error| AppError::Io(error.to_string()))?;
+            count
+        } else {
+            0
+        };
+        self.web
+            .set_auth_cookie(None)
+            .map_err(|error| AppError::Policy(error.to_string()))?;
+        *self
+            .following_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        Ok(cleared)
+    }
+
+    /// Sign and GET an authenticated/attested API URL.
+    pub async fn signed_get(&self, url: Url, referer: &str) -> Result<Fetch, AppError> {
+        let fetch = self
+            .web
+            .signed_get(&self.base, url, referer)
+            .await
+            .map_err(|error| AppError::Policy(error.to_string()))?;
+        self.persist_identity();
+        Ok(fetch)
+    }
+
+    /// Sign and POST a form-encoded mutation with the session + CSRF token.
+    pub async fn signed_post_form(
+        &self,
+        url: Url,
+        body: &str,
+        referer: &str,
+    ) -> Result<Fetch, AppError> {
+        let fetch = self
+            .web
+            .signed_post_form(&self.base, url, body, referer)
+            .await
+            .map_err(|error| AppError::Policy(error.to_string()))?;
+        self.persist_identity();
+        Ok(fetch)
+    }
+
+    /// Sign and POST a JSON body (upload project post).
+    pub async fn signed_post_json(
+        &self,
+        url: Url,
+        body: &str,
+        referer: &str,
+    ) -> Result<Fetch, AppError> {
+        let fetch = self
+            .web
+            .signed_post_json(&self.base, url, body, referer)
+            .await
+            .map_err(|error| AppError::Policy(error.to_string()))?;
+        self.persist_identity();
+        Ok(fetch)
+    }
+
+    /// POST with the authenticated cookie but without request attestation
+    /// (the upload project/auth endpoints use their own tokens).
+    pub async fn post_with_session(
+        &self,
+        url: Url,
+        body: &str,
+        content_type: &str,
+        referer: &str,
+    ) -> Result<Fetch, AppError> {
+        let fetch = self
+            .web
+            .post_with_session(url, body, content_type, referer)
+            .await
+            .map_err(|error| AppError::Policy(error.to_string()))?;
+        self.persist_identity();
+        Ok(fetch)
+    }
+
+    /// GET with the authenticated cookie but without request attestation.
+    pub async fn get_with_session(&self, url: Url, referer: &str) -> Result<Fetch, AppError> {
+        let fetch = self
+            .web
+            .get_with_session(url, referer)
+            .await
+            .map_err(|error| AppError::Policy(error.to_string()))?;
+        self.persist_identity();
+        Ok(fetch)
+    }
+
+    /// GET with the authenticated cookie and extra service headers.
+    pub async fn get_with_session_extra(
+        &self,
+        url: Url,
+        referer: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Fetch, AppError> {
+        let fetch = self
+            .web
+            .get_with_session_extra(url, referer, extra_headers)
+            .await
+            .map_err(|error| AppError::Policy(error.to_string()))?;
+        self.persist_identity();
+        Ok(fetch)
+    }
+
+    /// POST with the authenticated cookie and extra service headers.
+    pub async fn post_with_session_extra(
+        &self,
+        url: Url,
+        body: &str,
+        content_type: &str,
+        referer: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Fetch, AppError> {
+        let fetch = self
+            .web
+            .post_with_session_extra(url, body, content_type, referer, extra_headers)
+            .await
+            .map_err(|error| AppError::Policy(error.to_string()))?;
+        self.persist_identity();
+        Ok(fetch)
+    }
+
+    /// POST raw bytes to a media/upload host with explicit headers and no
+    /// cookie jar (upload nodes authorize with their own token).
+    pub async fn post_raw(
+        &self,
+        url: Url,
+        body: Vec<u8>,
+        headers: &[(&str, &str)],
+    ) -> Result<Fetch, AppError> {
+        self.web
+            .post_raw(url, body, headers)
+            .await
+            .map_err(|error| AppError::Policy(error.to_string()))
     }
 
     /// GET a page/API URL, classified. The identity the edge set is persisted
@@ -260,6 +586,22 @@ impl AnonymousClient {
     pub fn set_feed_cursor(&self, cursor: Option<u64>) {
         *self
             .feed_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cursor;
+    }
+
+    /// Current in-memory Following pagination cursor.
+    pub fn following_cursor(&self) -> Option<u64> {
+        *self
+            .following_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Update the in-memory Following pagination cursor.
+    pub fn set_following_cursor(&self, cursor: Option<u64>) {
+        *self
+            .following_cursor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = cursor;
     }
@@ -435,7 +777,7 @@ impl LiveFeedService {
         let count = page.items.len() as u64;
         let next_cursor = page
             .cursor
-            .or_else(|| Some(cursor.unwrap_or(0).saturating_add(count)));
+            .or(Some(cursor.unwrap_or(0).saturating_add(count)));
         self.client.set_feed_cursor(next_cursor);
         let mut seen: HashSet<String> = seen_ids.clone();
         let mut items = Vec::new();
@@ -451,6 +793,44 @@ impl LiveFeedService {
         }
         let has_more = fresh_all && page.has_more.unwrap_or(true);
         Ok(FeedMore { items, has_more })
+    }
+
+    /// Load the first authenticated Following page (`/api/following/item_list/`).
+    pub async fn load_following(&self) -> Result<FeedPage, AppError> {
+        ensure_available(self.map.as_ref(), Capability::FollowingFeed)?;
+        require_signed_in(&self.client)?;
+        let page = self.fetch_following_page(None).await?;
+        let cursor = page.cursor.or(Some(page.items.len() as u64));
+        self.client.set_following_cursor(cursor);
+        Ok(page)
+    }
+
+    /// Extend the authenticated Following feed, filtering already seen ids.
+    pub async fn load_following_more(
+        &self,
+        seen_ids: &HashSet<String>,
+    ) -> Result<FeedMore, AppError> {
+        ensure_available(self.map.as_ref(), Capability::FollowingFeed)?;
+        require_signed_in(&self.client)?;
+        let cursor = self.client.following_cursor();
+        let page = self.fetch_following_page(cursor).await?;
+        let count = page.items.len() as u64;
+        let next_cursor = page
+            .cursor
+            .or(Some(cursor.unwrap_or(0).saturating_add(count)));
+        self.client.set_following_cursor(next_cursor);
+        Ok(filter_fresh(page, seen_ids))
+    }
+
+    async fn fetch_following_page(&self, cursor: Option<u64>) -> Result<FeedPage, AppError> {
+        let url = following_feed_url(self.client.base(), cursor, FEED_PAGE_COUNT)
+            .map_err(|_| policy_error())?;
+        let fetch = self
+            .client
+            .signed_get(url, "https://www.tiktok.com/following")
+            .await?;
+        let body = page_body(fetch)?;
+        Ok(parse_feed_json(&body)?)
     }
 
     async fn fetch_signed_page(&self, cursor: Option<u64>) -> Result<FeedPage, AppError> {
@@ -1019,23 +1399,818 @@ impl MediaService {
     }
 }
 
-/// The public SSR profile header (`/@handle`). The `ProfileMetadata` capability
-/// stays gated in the map because the JSON detail route is rate-controlled;
-/// this service only reads the public server-rendered header.
+/// Profile header, stats and videos. The SSR header remains available
+/// anonymously; the authenticated JSON detail and post list use the signed
+/// endpoint with the persisted session.
 pub struct ProfileService {
     client: AnonymousClient,
+    map: Box<dyn CapabilityMap>,
 }
 
 impl ProfileService {
     pub fn new(client: AnonymousClient) -> Self {
-        Self { client }
+        Self::with_map(client, Box::new(tiktok_core::DefaultCapabilityMap))
     }
 
+    pub fn with_map(client: AnonymousClient, map: Box<dyn CapabilityMap>) -> Self {
+        Self { client, map }
+    }
+
+    /// Public server-rendered profile header (`/@handle`).
     pub async fn load_header(&self, handle: &str) -> Result<ProfileHeader, AppError> {
         let url = profile_url(self.client.base(), handle).map_err(|_| policy_error())?;
         let fetch = self.client.get(url).await?;
         let body = page_body(fetch)?;
         Ok(parse_profile_html(&body)?)
+    }
+}
+
+/// Signed-in social mutations: Like/Unlike, Follow/Unfollow, Favorite/Bookmark
+/// and publishing a comment. Every call requires an authenticated session and
+/// signs the request URL through the QuickJS web SDK.
+pub struct SocialService {
+    client: AnonymousClient,
+    map: Box<dyn CapabilityMap>,
+}
+
+impl SocialService {
+    pub fn new(client: AnonymousClient, map: Box<dyn CapabilityMap>) -> Self {
+        Self { client, map }
+    }
+
+    pub async fn set_liked(&self, aweme_id: &str, liked: bool) -> Result<(), AppError> {
+        ensure_available(self.map.as_ref(), Capability::Like)?;
+        require_signed_in(&self.client)?;
+        let url = like_url(self.client.base(), aweme_id, liked).map_err(|_| policy_error())?;
+        let body = form_body(&[
+            ("aweme_id", aweme_id),
+            ("type", if liked { "1" } else { "0" }),
+        ]);
+        let fetch = self
+            .client
+            .signed_post_form(url, &body, "https://www.tiktok.com/")
+            .await?;
+        mutation_body(fetch).map(|_| ())
+    }
+
+    pub async fn set_followed(
+        &self,
+        user_id: &str,
+        sec_uid: &str,
+        follow: bool,
+    ) -> Result<(), AppError> {
+        ensure_available(self.map.as_ref(), Capability::Follow)?;
+        require_signed_in(&self.client)?;
+        let url =
+            follow_url(self.client.base(), user_id, sec_uid, follow).map_err(|_| policy_error())?;
+        let body = form_body(&[
+            ("user_id", user_id),
+            ("sec_user_id", sec_uid),
+            ("type", if follow { "1" } else { "0" }),
+            ("from", "0"),
+            ("from_pre", "0"),
+        ]);
+        let fetch = self
+            .client
+            .signed_post_form(url, &body, "https://www.tiktok.com/")
+            .await?;
+        mutation_body(fetch).map(|_| ())
+    }
+
+    pub async fn set_bookmarked(&self, aweme_id: &str, bookmarked: bool) -> Result<(), AppError> {
+        ensure_available(self.map.as_ref(), Capability::Like)?;
+        require_signed_in(&self.client)?;
+        let url =
+            collect_url(self.client.base(), aweme_id, bookmarked).map_err(|_| policy_error())?;
+        let body = form_body(&[
+            ("aweme_id", aweme_id),
+            ("action", if bookmarked { "1" } else { "0" }),
+        ]);
+        let fetch = self
+            .client
+            .signed_post_form(url, &body, "https://www.tiktok.com/")
+            .await?;
+        mutation_body(fetch).map(|_| ())
+    }
+
+    pub async fn publish_comment(
+        &self,
+        aweme_id: &str,
+        text: &str,
+    ) -> Result<Option<String>, AppError> {
+        ensure_available(self.map.as_ref(), Capability::CommentPublish)?;
+        require_signed_in(&self.client)?;
+        let text = text.trim();
+        if text.is_empty() || text.chars().count() > MAX_COMMENT_CHARS {
+            return Err(AppError::Policy("comment text is invalid".to_owned()));
+        }
+        let url =
+            comment_publish_url(self.client.base(), aweme_id, text).map_err(|_| policy_error())?;
+        let body = form_body(&[("aweme_id", aweme_id), ("text", text), ("text_extra", "[]")]);
+        let fetch = self
+            .client
+            .signed_post_form(url, &body, "https://www.tiktok.com/")
+            .await?;
+        let raw = mutation_body(fetch)?;
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+        let cid = value
+            .get("comment")
+            .and_then(|comment| comment.get("cid"))
+            .or_else(|| value.get("cid"))
+            .and_then(|cid| cid.as_str())
+            .filter(|cid| !cid.is_empty())
+            .map(str::to_owned);
+        Ok(cid)
+    }
+}
+
+fn form_body(pairs: &[(&str, &str)]) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in pairs {
+        serializer.append_pair(key, value);
+    }
+    serializer.finish()
+}
+
+/// One completed authenticated upload + publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadResult {
+    pub project_id: String,
+    pub video_id: String,
+}
+
+/// Web uploader: create project, request VOD upload auth, ApplyUploadInner,
+/// upload 5 MiB chunks + commit through AWS SigV4 signed `/top/v1` requests,
+/// then publish through the signed `/tiktok/web/project/post/v1/` route.
+pub struct UploadService {
+    client: AnonymousClient,
+    map: Box<dyn CapabilityMap>,
+}
+
+impl UploadService {
+    pub fn new(client: AnonymousClient, map: Box<dyn CapabilityMap>) -> Self {
+        Self { client, map }
+    }
+
+    pub async fn upload(&self, path: &Path, caption: &str) -> Result<UploadResult, AppError> {
+        ensure_available(self.map.as_ref(), Capability::SignedInSession)?;
+        require_signed_in(&self.client)?;
+        let caption = caption.trim();
+        if caption.chars().count() > 2200 {
+            return Err(AppError::Policy("caption is too long".to_owned()));
+        }
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| AppError::Io(format!("upload file: {error}")))?;
+        if !metadata.is_file() {
+            return Err(AppError::Policy("upload path is not a file".to_owned()));
+        }
+        let is_mp4 = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+        if !is_mp4 {
+            return Err(AppError::Policy("upload requires an MP4 file".to_owned()));
+        }
+        let size = metadata.len();
+        if size == 0 || size > MAX_UPLOAD_BYTES as u64 {
+            return Err(AppError::Policy(
+                "upload file size is out of range".to_owned(),
+            ));
+        }
+        let bytes =
+            std::fs::read(path).map_err(|error| AppError::Io(format!("upload read: {error}")))?;
+        if bytes.len() as u64 != size {
+            return Err(AppError::Io("upload file changed while reading".to_owned()));
+        }
+
+        let creation_id = pseudo_token(21);
+        let project_id = self.create_project(&creation_id).await?;
+        let auth = self.request_upload_auth().await?;
+        let upload = self.apply_upload(&auth, size).await?;
+        let upload_id = pseudo_uuid();
+        self.transfer_chunks(&bytes, &upload, &upload_id).await?;
+        self.commit_upload(&auth, &upload.session_key).await?;
+        self.publish(&creation_id, &upload.video_id, caption)
+            .await?;
+        Ok(UploadResult {
+            project_id,
+            video_id: upload.video_id,
+        })
+    }
+
+    async fn create_project(&self, creation_id: &str) -> Result<String, AppError> {
+        let mut url = self
+            .client
+            .base()
+            .join("/api/v1/web/project/create/")
+            .map_err(|_| policy_error())?;
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("creation_id", creation_id)
+                .append_pair("type", "1")
+                .append_pair("aid", "1988");
+        }
+        let fetch = self
+            .client
+            .post_with_session(
+                url,
+                "",
+                "application/x-www-form-urlencoded",
+                "https://www.tiktok.com/upload",
+            )
+            .await?;
+        let raw = mutation_body(fetch)?;
+        let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+            AppError::Policy("upload project create returned invalid JSON".to_owned())
+        })?;
+        value
+            .get("project")
+            .and_then(|project| project.get("project_id"))
+            .or_else(|| value.get("project_id"))
+            .or_else(|| value.get("data").and_then(|data| data.get("project_id")))
+            .and_then(json_text)
+            .ok_or_else(|| AppError::Policy("upload project id is missing".to_owned()))
+    }
+
+    async fn request_upload_auth(&self) -> Result<UploadAuth, AppError> {
+        let mut url = self
+            .client
+            .base()
+            .join("/api/v1/video/upload/auth/")
+            .map_err(|_| policy_error())?;
+        url.query_pairs_mut().append_pair("aid", "1988");
+        let fetch = self
+            .client
+            .get_with_session(url, "https://www.tiktok.com/upload")
+            .await?;
+        let raw = mutation_body(fetch)?;
+        let value: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|_| AppError::Policy("upload auth returned invalid JSON".to_owned()))?;
+        let token = value
+            .get("video_token_v5")
+            .or_else(|| value.get("video_token"))
+            .ok_or_else(|| AppError::Policy("upload auth token is missing".to_owned()))?;
+        let access_key = token
+            .get("access_key_id")
+            .and_then(json_text)
+            .ok_or_else(|| AppError::Policy("upload auth access key is missing".to_owned()))?;
+        let secret_key = token
+            .get("secret_acess_key")
+            .or_else(|| token.get("secret_access_key"))
+            .and_then(json_text)
+            .ok_or_else(|| AppError::Policy("upload auth secret key is missing".to_owned()))?;
+        let session_token = token
+            .get("session_token")
+            .and_then(json_text)
+            .ok_or_else(|| AppError::Policy("upload auth session token is missing".to_owned()))?;
+        let region = token
+            .get("region")
+            .and_then(json_text)
+            .unwrap_or_else(|| "ap-singapore-1".to_owned());
+        Ok(UploadAuth {
+            access_key,
+            secret_key,
+            session_token,
+            region,
+        })
+    }
+
+    async fn apply_upload(
+        &self,
+        auth: &UploadAuth,
+        file_size: u64,
+    ) -> Result<UploadNode, AppError> {
+        let mut url = self
+            .client
+            .base()
+            .join("/top/v1")
+            .map_err(|_| policy_error())?;
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("Action", "ApplyUploadInner")
+                .append_pair("Version", "2020-11-19")
+                .append_pair("SpaceName", "tiktok")
+                .append_pair("FileType", "video")
+                .append_pair("IsInner", "1")
+                .append_pair("FileSize", &file_size.to_string())
+                .append_pair("s", "g158iqx8434");
+        }
+        let signed = aws_sigv4_headers("GET", &url, auth, b"");
+        let extra: Vec<(&str, &str)> = signed
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let fetch = self
+            .client
+            .get_with_session_extra(url, "https://www.tiktok.com/upload", &extra)
+            .await?;
+        let raw = upload_body(fetch)?;
+        let value: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|_| AppError::Policy("upload apply returned invalid JSON".to_owned()))?;
+        let node = value
+            .get("Result")
+            .and_then(|result| result.get("InnerUploadAddress"))
+            .and_then(|address| address.get("UploadNodes"))
+            .and_then(|nodes| nodes.get(0))
+            .ok_or_else(|| AppError::Policy("upload node is missing".to_owned()))?;
+        let video_id = node
+            .get("Vid")
+            .and_then(json_text)
+            .ok_or_else(|| AppError::Policy("upload video id is missing".to_owned()))?;
+        let store_uri = node
+            .get("StoreInfos")
+            .and_then(|infos| infos.get(0))
+            .and_then(|info| info.get("StoreUri"))
+            .and_then(json_text)
+            .ok_or_else(|| AppError::Policy("upload store uri is missing".to_owned()))?;
+        let video_auth = node
+            .get("StoreInfos")
+            .and_then(|infos| infos.get(0))
+            .and_then(|info| info.get("Auth"))
+            .and_then(json_text)
+            .ok_or_else(|| AppError::Policy("upload store auth is missing".to_owned()))?;
+        let upload_host = node
+            .get("UploadHost")
+            .and_then(json_text)
+            .ok_or_else(|| AppError::Policy("upload host is missing".to_owned()))?;
+        let session_key = node
+            .get("SessionKey")
+            .and_then(json_text)
+            .ok_or_else(|| AppError::Policy("upload session key is missing".to_owned()))?;
+        Ok(UploadNode {
+            video_id,
+            store_uri,
+            video_auth,
+            upload_host,
+            session_key,
+        })
+    }
+
+    async fn transfer_chunks(
+        &self,
+        bytes: &[u8],
+        upload: &UploadNode,
+        upload_id: &str,
+    ) -> Result<(), AppError> {
+        let mut crcs = Vec::new();
+        for (index, chunk) in bytes.chunks(UPLOAD_CHUNK_BYTES).enumerate() {
+            let crc = crc32(chunk).to_string();
+            crcs.push(crc.clone());
+            let mut url = self.upload_url(
+                upload,
+                &format!(
+                    "partNumber={}&uploadID={upload_id}&phase=transfer",
+                    index + 1
+                ),
+            )?;
+            let _ = &mut url;
+            let headers = [
+                ("Authorization", upload.video_auth.as_str()),
+                ("Content-Type", "application/octet-stream"),
+                ("Content-Disposition", "attachment; filename=\"undefined\""),
+                ("Content-Crc32", crc.as_str()),
+            ];
+            let fetch = self.client.post_raw(url, chunk.to_vec(), &headers).await?;
+            upload_body(fetch)?;
+        }
+        let finish_body = crcs
+            .iter()
+            .enumerate()
+            .map(|(index, crc)| format!("{}:{crc}", index + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let url = self.upload_url(
+            upload,
+            &format!("uploadID={upload_id}&phase=finish&uploadmode=part"),
+        )?;
+        let headers = [
+            ("Authorization", upload.video_auth.as_str()),
+            ("Content-Type", "text/plain;charset=UTF-8"),
+        ];
+        let fetch = self
+            .client
+            .post_raw(url, finish_body.into_bytes(), &headers)
+            .await?;
+        upload_body(fetch)?;
+        Ok(())
+    }
+
+    fn upload_url(&self, upload: &UploadNode, query: &str) -> Result<Url, AppError> {
+        let base = if upload.upload_host.starts_with("http://")
+            || upload.upload_host.starts_with("https://")
+        {
+            upload.upload_host.trim_end_matches('/').to_owned()
+        } else {
+            let scheme = if self.client.base().scheme() == "http" {
+                "http"
+            } else {
+                "https"
+            };
+            format!(
+                "{scheme}://{}/{}",
+                upload.upload_host.trim_end_matches('/'),
+                upload.store_uri.trim_start_matches('/')
+            )
+        };
+        let url = if upload.upload_host.starts_with("http://")
+            || upload.upload_host.starts_with("https://")
+        {
+            format!(
+                "{base}/{}?{query}",
+                upload.store_uri.trim_start_matches('/')
+            )
+        } else {
+            format!("{base}?{query}")
+        };
+        Url::parse(&url).map_err(|_| policy_error())
+    }
+
+    async fn commit_upload(&self, auth: &UploadAuth, session_key: &str) -> Result<(), AppError> {
+        let mut url = self
+            .client
+            .base()
+            .join("/top/v1")
+            .map_err(|_| policy_error())?;
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("Action", "CommitUploadInner")
+                .append_pair("Version", "2020-11-19")
+                .append_pair("SpaceName", "tiktok");
+        }
+        let body = serde_json::json!({
+            "SessionKey": session_key,
+            "Functions": [{"name": "GetMeta"}]
+        })
+        .to_string();
+        let signed = aws_sigv4_headers("POST", &url, auth, body.as_bytes());
+        let extra: Vec<(&str, &str)> = signed
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let fetch = self
+            .client
+            .post_with_session_extra(
+                url,
+                &body,
+                "application/json",
+                "https://www.tiktok.com/upload",
+                &extra,
+            )
+            .await?;
+        upload_body(fetch)?;
+        Ok(())
+    }
+
+    async fn publish(
+        &self,
+        creation_id: &str,
+        video_id: &str,
+        caption: &str,
+    ) -> Result<(), AppError> {
+        let mut url = self
+            .client
+            .base()
+            .join("/tiktok/web/project/post/v1/")
+            .map_err(|_| policy_error())?;
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("app_name", "tiktok_web")
+                .append_pair("channel", "tiktok_web")
+                .append_pair("device_platform", "web")
+                .append_pair("aid", "1988");
+        }
+        let body = serde_json::json!({
+            "post_common_info": {
+                "creation_id": creation_id,
+                "enter_post_page_from": 1,
+                "post_type": 3
+            },
+            "feature_common_info_list": [{
+                "geofencing_regions": [],
+                "playlist_name": "",
+                "playlist_id": "",
+                "tcm_params": "{\"commerce_toggle_info\":{}}",
+                "sound_exemption": 0,
+                "anchors": [],
+                "vedit_common_info": {"draft": "", "video_id": video_id},
+                "privacy_setting_info": {
+                    "visibility_type": 0,
+                    "allow_duet": 1,
+                    "allow_stitch": 1,
+                    "allow_comment": 1
+                }
+            }],
+            "single_post_req_list": [{
+                "batch_index": 0,
+                "video_id": video_id,
+                "is_long_video": 0,
+                "single_post_feature_info": {
+                    "text": caption,
+                    "text_extra": [],
+                    "markup_text": caption,
+                    "music_info": {},
+                    "poster_delay": 0
+                }
+            }]
+        })
+        .to_string();
+        let fetch = self
+            .client
+            .signed_post_json(url, &body, "https://www.tiktok.com/upload")
+            .await?;
+        mutation_body(fetch).map(|_| ())
+    }
+}
+
+const UPLOAD_CHUNK_BYTES: usize = 5 * 1024 * 1024;
+
+struct UploadAuth {
+    access_key: String,
+    secret_key: String,
+    session_token: String,
+    region: String,
+}
+
+struct UploadNode {
+    video_id: String,
+    store_uri: String,
+    video_auth: String,
+    upload_host: String,
+    session_key: String,
+}
+
+fn json_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn upload_body(fetch: Fetch) -> Result<String, AppError> {
+    match fetch {
+        Fetch::Empty { .. } => Ok(String::new()),
+        other => {
+            let body = page_body(other)?;
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body)
+                && let Some(code) = value.get("status_code").and_then(|code| code.as_i64())
+                && code != 0
+            {
+                return Err(AppError::Policy(format!(
+                    "upload step rejected (status_code={code})"
+                )));
+            }
+            Ok(body)
+        }
+    }
+}
+
+fn pseudo_bytes(mut seed: u64, len: usize) -> Vec<u8> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mut out = Vec::with_capacity(len);
+    let mut counter = 0_u32;
+    while out.len() < len {
+        let mut hasher = Sha256::new();
+        hasher.update(seed.to_le_bytes());
+        hasher.update(now.to_le_bytes());
+        hasher.update(std::process::id().to_le_bytes());
+        hasher.update(counter.to_le_bytes());
+        let digest = hasher.finalize();
+        let take = (len - out.len()).min(digest.len());
+        out.extend_from_slice(&digest[..take]);
+        seed = seed.wrapping_add(1);
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+fn pseudo_token(len: usize) -> String {
+    const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    pseudo_bytes(0x51a7, len)
+        .into_iter()
+        .map(|byte| ALPHABET[(byte as usize) % ALPHABET.len()] as char)
+        .collect()
+}
+
+fn pseudo_uuid() -> String {
+    let mut bytes = pseudo_bytes(0x9e37, 16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut block = [0_u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        block[..32].copy_from_slice(&digest);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = [0x36_u8; 64];
+    let mut outer_pad = [0x5c_u8; 64];
+    for index in 0..64 {
+        inner_pad[index] ^= block[index];
+        outer_pad[index] ^= block[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_digest);
+    let digest = outer.finalize();
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn aws_uri_encode(input: &str, encode_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::new();
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~')
+            || (!encode_slash && byte == b'/')
+        {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn aws_datetime(seconds: u64) -> (String, String) {
+    let days = (seconds / 86_400) as i64;
+    let seconds_of_day = seconds % 86_400;
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    // Howard Hinnant's civil-from-days conversion.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let date = format!("{year:04}{m:02}{d:02}");
+    let timestamp = format!("{date}T{hour:02}{minute:02}{second:02}Z");
+    (date, timestamp)
+}
+
+fn aws_host(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port)
+            if !((url.scheme() == "https" && port == 443)
+                || (url.scheme() == "http" && port == 80)) =>
+        {
+            format!("{host}:{port}")
+        }
+        _ => host.to_owned(),
+    }
+}
+
+fn aws_sigv4_headers(
+    method: &str,
+    url: &Url,
+    auth: &UploadAuth,
+    payload: &[u8],
+) -> Vec<(String, String)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (date, timestamp) = aws_datetime(now);
+    let host = aws_host(url);
+    let payload_hash = hex_lower(&Sha256::digest(payload));
+    let canonical_uri = aws_uri_encode(url.path(), false);
+    let mut query_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(key, value)| (aws_uri_encode(&key, true), aws_uri_encode(&value, true)))
+        .collect();
+    query_pairs.sort();
+    let canonical_query = query_pairs
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let canonical_headers = format!(
+        "host:{host}\nx-amz-date:{timestamp}\nx-amz-security-token:{}\n",
+        auth.session_token
+    );
+    let signed_headers = "host;x-amz-date;x-amz-security-token";
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let scope = format!("{date}/{}/vod/aws4_request", auth.region);
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
+        hex_lower(&Sha256::digest(canonical_request.as_bytes()))
+    );
+    let k_date = hmac_sha256(
+        format!("AWS4{}", auth.secret_key).as_bytes(),
+        date.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, auth.region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"vod");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+        auth.access_key
+    );
+    vec![
+        ("x-amz-date".to_owned(), timestamp),
+        (
+            "x-amz-security-token".to_owned(),
+            auth.session_token.clone(),
+        ),
+        ("Authorization".to_owned(), authorization),
+    ]
+}
+
+impl ProfileService {
+    /// Authenticated JSON profile detail (`/api/user/detail/`). Falls back to
+    /// the public SSR header if the JSON body is not usable.
+    pub async fn load_detail(&self, handle: &str) -> Result<ProfileHeader, AppError> {
+        ensure_available(self.map.as_ref(), Capability::ProfileMetadata)?;
+        require_signed_in(&self.client)?;
+        let url = profile_detail_url(self.client.base(), handle).map_err(|_| policy_error())?;
+        let fetch = self
+            .client
+            .signed_get(url, "https://www.tiktok.com/")
+            .await?;
+        let body = page_body(fetch)?;
+        parse_profile_json(&body)
+            .or_else(|primary| parse_profile_html(&body).map_err(|_| AppError::Parse(primary)))
+    }
+
+    /// Authenticated profile video grid (`/api/post/item_list/`).
+    pub async fn load_videos(
+        &self,
+        sec_uid: &str,
+        cursor: Option<u64>,
+        count: u32,
+    ) -> Result<FeedPage, AppError> {
+        ensure_available(self.map.as_ref(), Capability::ProfileGrid)?;
+        require_signed_in(&self.client)?;
+        let url = post_list_url(self.client.base(), sec_uid, cursor, count)
+            .map_err(|_| policy_error())?;
+        let fetch = self
+            .client
+            .signed_get(url, "https://www.tiktok.com/")
+            .await?;
+        let body = page_body(fetch)?;
+        Ok(parse_feed_json(&body)?)
     }
 }
 

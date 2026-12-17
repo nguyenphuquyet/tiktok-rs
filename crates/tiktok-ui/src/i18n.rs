@@ -82,6 +82,7 @@ impl Language {
             Route::Gallery => self.pick("Thư viện token", "Gallery"),
             Route::Saved => self.pick("Đã lưu / Lịch sử", "Saved / History"),
             Route::Settings => self.pick("Cài đặt", "Settings"),
+            Route::Upload => self.pick("Đăng video", "Upload video"),
             Route::NotFound => self.pick("Không tìm thấy", "Not found"),
         }
     }

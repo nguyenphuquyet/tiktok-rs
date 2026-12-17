@@ -80,12 +80,28 @@ if grep -REn '^spike-[a-z0-9-]+' crates/*/Cargo.toml >/dev/null 2>&1; then
 fi
 
 # 4b. Forbidden wrapper / automation crates must never be a dependency.
-#     cargo-deny enforces this too; this is the fast, offline guard.
-forbidden_deps='wry|tauri|headless_chrome|chromiumoxide|fantoccini|thirtyfour|webdriver|keyring|oauth2'
+#     cargo-deny enforces this too; this is the fast, offline guard. The
+#     isolated login window's `wry`/`tao`/`rfd`/`url` are the only browser-shell
+#     dependencies and must stay optional under the desktop binary.
+forbidden_deps='tauri|headless_chrome|chromiumoxide|fantoccini|thirtyfour|webdriver|keyring|oauth2'
 if grep -REn "^[[:space:]]*($forbidden_deps)[[:space:]]*=" crates/*/Cargo.toml spikes/*/Cargo.toml Cargo.toml >/dev/null 2>&1; then
     grep -REn "^[[:space:]]*($forbidden_deps)[[:space:]]*=" crates/*/Cargo.toml spikes/*/Cargo.toml Cargo.toml >&2
     err 'a forbidden wrapper/automation crate is declared'
 fi
+
+# 4c. The isolated WebView login window crates are optional and scoped to
+#     tiktok-rs (plus the workspace dependency table).
+for shell_dep in wry tao rfd; do
+    decls=$(grep -REn "^[[:space:]]*${shell_dep}[[:space:]]*=" crates/*/Cargo.toml spikes/*/Cargo.toml Cargo.toml 2>/dev/null || true)
+    bad=$(printf '%s\n' "$decls" \
+        | grep -vE '^Cargo\.toml:[0-9]+:' \
+        | grep -vE "^crates/tiktok-rs/Cargo\.toml:[0-9]+:${shell_dep} = \{ workspace = true, optional = true \}$" \
+        || true)
+    if [ -n "$bad" ]; then
+        printf '%s\n' "$bad" >&2
+        err "$shell_dep may only be an optional dependency of tiktok-rs"
+    fi
+done
 
 # 5. Every shipping crate forbids unsafe.
 for src in crates/*/src/lib.rs crates/tiktok-rs/src/main.rs; do

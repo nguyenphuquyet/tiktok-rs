@@ -28,7 +28,7 @@ pub use i18n::Language;
 pub use shell::{
     CacheStatusUi, CommentThread, CommentView, Environment, FeedCard, LibraryIntent,
     LibraryItemView, NavMode, PlaybackAudioUi, PlaybackSourceUi, PlaybackUiSnapshot, ProfileView,
-    Shell, SuggestionView, VideoFrameData,
+    Shell, SocialIntent, SuggestionView, UploadIntent, VideoFrameData,
 };
 pub use theme::{Theme, install_fonts};
 pub use tokens::ThemeMode;
@@ -48,6 +48,7 @@ pub enum Route {
     Gallery,
     Saved,
     Settings,
+    Upload,
     NotFound,
 }
 
@@ -66,6 +67,7 @@ impl Route {
             (Some("gallery"), None, None) => Route::Gallery,
             (Some("saved"), None, None) => Route::Saved,
             (Some("settings"), None, None) => Route::Settings,
+            (Some("upload"), None, None) => Route::Upload,
             (Some("search"), Some(query), None) => Route::Search(query.to_owned()),
             (Some("item"), Some(id), None) => Route::Item(id.to_owned()),
             (Some("profile"), Some(handle), None) => Route::Profile(handle.to_owned()),
@@ -82,6 +84,7 @@ impl Route {
             Route::Gallery => "/gallery".to_owned(),
             Route::Saved => "/saved".to_owned(),
             Route::Settings => "/settings".to_owned(),
+            Route::Upload => "/upload".to_owned(),
             Route::Search(query) => format!("/search/{query}"),
             Route::Item(id) => format!("/item/{id}"),
             Route::Profile(handle) => format!("/profile/{handle}"),
@@ -100,6 +103,7 @@ impl Route {
             Route::Gallery => "Gallery",
             Route::Saved => "Saved",
             Route::Settings => "Settings",
+            Route::Upload => "Upload",
             Route::NotFound => "Not found",
         }
     }
@@ -200,6 +204,7 @@ mod tests {
             Route::Gallery,
             Route::Saved,
             Route::Settings,
+            Route::Upload,
             Route::Search("cat videos".to_owned()),
             Route::Item("7697248772358769938".to_owned()),
             Route::Profile("somehandle".to_owned()),
@@ -224,6 +229,7 @@ mod tests {
         assert_eq!(state.code(), Some("B2"));
         assert!(state.reason().contains("signed request"));
         assert!(!action_enabled(&map, Capability::SearchResults));
+        assert!(!action_enabled(&map, Capability::ItemDetail));
         assert!(action_enabled(&map, Capability::FeedSample));
     }
 
@@ -239,35 +245,60 @@ mod tests {
     }
 
     #[test]
-    fn authentication_is_rendered_as_authentication_not_as_a_missing_feature() {
+    fn authenticated_surfaces_are_unlocked_in_phase_8() {
         let map = DefaultCapabilityMap;
-        assert_eq!(
-            state_for(&map, Capability::Like),
-            CapabilityState::Gated(Barrier::Authentication)
-        );
+        for capability in [
+            Capability::FollowingFeed,
+            Capability::ProfileMetadata,
+            Capability::ProfileGrid,
+            Capability::SignedInSession,
+            Capability::Like,
+            Capability::Follow,
+            Capability::CommentPublish,
+            Capability::ShareLink,
+            Capability::WebViewLogin,
+            Capability::SessionPersistence,
+        ] {
+            assert!(
+                action_enabled(&map, capability),
+                "{capability:?} must be enabled in Phase 8"
+            );
+        }
+        assert_eq!(state_for(&map, Capability::WebViewLogin).tag(), "available");
         assert_eq!(
             state_for(&map, Capability::Drm),
             CapabilityState::Unavailable("DRM is refused by policy")
         );
+        assert!(matches!(
+            state_for(&map, Capability::SearchResults),
+            CapabilityState::Gated(_)
+        ));
+        assert!(matches!(
+            state_for(&map, Capability::ItemDetail),
+            CapabilityState::Gated(_)
+        ));
     }
 
     #[test]
-    fn the_auth_build_explains_login_but_does_not_enable_gated_rows() {
+    fn the_auth_map_alias_matches_the_default_capability_table() {
         let map = AuthCapabilityMap;
-        let login = state_for(&map, Capability::WebViewLogin);
-        assert_eq!(login.tag(), "sample");
-        assert!(login.reason().contains("isolated window"));
-
-        for capability in [
-            Capability::SearchResults,
-            Capability::Like,
-            Capability::CommentPublish,
-        ] {
-            assert!(
-                matches!(state_for(&map, capability), CapabilityState::Gated(_)),
-                "{capability:?} must stay gated in the auth build"
-            );
-        }
+        let default = DefaultCapabilityMap;
+        assert_eq!(
+            state_for(&map, Capability::WebViewLogin),
+            state_for(&default, Capability::WebViewLogin)
+        );
+        assert_eq!(
+            state_for(&map, Capability::FollowingFeed),
+            CapabilityState::Available
+        );
+        assert_eq!(
+            state_for(&map, Capability::Like),
+            CapabilityState::Available
+        );
+        assert!(matches!(
+            state_for(&map, Capability::SearchResults),
+            CapabilityState::Gated(_)
+        ));
         assert_eq!(
             state_for(&map, Capability::FeedPagination),
             CapabilityState::Available

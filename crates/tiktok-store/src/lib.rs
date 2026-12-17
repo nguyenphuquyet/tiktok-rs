@@ -1,9 +1,10 @@
-//! SQLite persistence and the bounded media cache index. Secrets never enter
-//! this crate.
+//! SQLite persistence and the bounded media cache index.
 //!
 //! Phase 0 stores what the read plane needs: authors, item summaries and a
-//! small key/value table. There is deliberately **no** cookie, token, session
-//! or keyring column, and a test asserts that.
+//! small key/value table. Phase 8 adds an explicit authenticated-session store:
+//! the `session_cookies` table (schema v5) holds only the cookies the isolated
+//! WebView login handed to the app. Every other table remains credential-free,
+//! and a test asserts that.
 //!
 //! Phase 5 adds [`MediaCache`]: the index lives in the `media_cache` table
 //! (schema v3) while the media bytes live in an atomically-written file per
@@ -23,8 +24,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 ///
 /// v2 adds the content cache (`assets`), keyed by a hash of the URL. v3 adds
 /// the on-disk media-cache index (`media_cache`). v4 adds the local-only
-/// saved/liked/watch-history snapshot table (`library_items`).
-pub const SCHEMA_VERSION: i64 = 4;
+/// saved/liked/watch-history snapshot table (`library_items`). v5 adds the
+/// authenticated-session cookie table (`session_cookies`).
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Default media-cache disk budget: 384 MiB, inside the 256–512 MiB range the
 /// roadmap allows for a desktop session.
@@ -123,6 +125,18 @@ CREATE TABLE IF NOT EXISTS library_items (
 CREATE INDEX IF NOT EXISTS library_items_bookmarked_idx ON library_items(bookmarked);
 CREATE INDEX IF NOT EXISTS library_items_liked_idx ON library_items(liked);
 CREATE INDEX IF NOT EXISTS library_items_viewed_idx ON library_items(last_viewed_at);
+"#;
+
+const SCHEMA_V5: &str = r#"
+CREATE TABLE IF NOT EXISTS session_cookies (
+    name       TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    domain     TEXT NOT NULL,
+    path       TEXT NOT NULL DEFAULT '/',
+    secure     INTEGER NOT NULL DEFAULT 1,
+    http_only  INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER
+);
 "#;
 
 #[derive(Debug, thiserror::Error)]
@@ -244,6 +258,20 @@ const LIBRARY_COLUMNS: &str = "id, author_handle, author_name, caption, hashtags
 
 const HASHTAG_SEPARATOR: char = '\u{1f}';
 
+/// One authenticated-session cookie persisted by the isolated WebView login.
+/// This is the only credential-shaped row in the database; it is never attached
+/// to CDN or third-party hosts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    pub expires_at: Option<u64>,
+}
+
 /// The database handle. One connection per process in Phase 0.
 pub struct Store {
     conn: Connection,
@@ -289,6 +317,9 @@ impl Store {
         }
         if current < 4 {
             self.conn.execute_batch(SCHEMA_V4)?;
+        }
+        if current < 5 {
+            self.conn.execute_batch(SCHEMA_V5)?;
         }
         if current < SCHEMA_VERSION {
             self.conn
@@ -393,6 +424,113 @@ impl Store {
                 row.get(0)
             })
             .optional()?)
+    }
+
+    /// Insert or replace one authenticated-session cookie by name.
+    pub fn put_session_cookie(&self, cookie: &SessionCookie) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO session_cookies(name, value, domain, path, secure, http_only, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(name) DO UPDATE SET
+                 value = excluded.value,
+                 domain = excluded.domain,
+                 path = excluded.path,
+                 secure = excluded.secure,
+                 http_only = excluded.http_only,
+                 expires_at = excluded.expires_at",
+            params![
+                cookie.name,
+                cookie.value,
+                cookie.domain,
+                cookie.path,
+                if cookie.secure { 1_i64 } else { 0_i64 },
+                if cookie.http_only { 1_i64 } else { 0_i64 },
+                cookie.expires_at.map(|value| value as i64),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Replace the whole authenticated-session cookie set in one transaction.
+    pub fn put_session_cookies(&mut self, cookies: &[SessionCookie]) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM session_cookies", [])?;
+        for cookie in cookies {
+            tx.execute(
+                "INSERT INTO session_cookies(name, value, domain, path, secure, http_only, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(name) DO UPDATE SET
+                     value = excluded.value,
+                     domain = excluded.domain,
+                     path = excluded.path,
+                     secure = excluded.secure,
+                     http_only = excluded.http_only,
+                     expires_at = excluded.expires_at",
+                params![
+                    cookie.name,
+                    cookie.value,
+                    cookie.domain,
+                    cookie.path,
+                    if cookie.secure { 1_i64 } else { 0_i64 },
+                    if cookie.http_only { 1_i64 } else { 0_i64 },
+                    cookie.expires_at.map(|value| value as i64),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(cookies.len())
+    }
+
+    pub fn session_cookies(&self) -> Result<Vec<SessionCookie>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT name, value, domain, path, secure, http_only, expires_at
+             FROM session_cookies ORDER BY name ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(SessionCookie {
+                name: row.get(0)?,
+                value: row.get(1)?,
+                domain: row.get(2)?,
+                path: row.get(3)?,
+                secure: row.get::<_, i64>(4)? != 0,
+                http_only: row.get::<_, i64>(5)? != 0,
+                expires_at: row
+                    .get::<_, Option<i64>>(6)?
+                    .map(|value| value.max(0) as u64),
+            })
+        })?;
+        let mut cookies = Vec::new();
+        for row in rows {
+            cookies.push(row?);
+        }
+        Ok(cookies)
+    }
+
+    /// The cookie header for `tiktok.com`, in the order stored.
+    pub fn session_cookie_header(&self) -> Result<Option<String>, StoreError> {
+        let cookies = self.session_cookies()?;
+        if cookies.is_empty() {
+            return Ok(None);
+        }
+        let header = cookies
+            .iter()
+            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Ok(Some(header))
+    }
+
+    pub fn count_session_cookies(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM session_cookies", [], |row| {
+                row.get::<_, i64>(0)
+            })? as u64)
+    }
+
+    /// Remove every persisted session cookie. Returns the number of rows.
+    pub fn clear_session_cookies(&mut self) -> Result<u64, StoreError> {
+        Ok(self.conn.execute("DELETE FROM session_cookies", [])? as u64)
     }
 
     /// Insert or replace one cached asset.
@@ -1261,11 +1399,11 @@ mod tests {
     #[test]
     fn migration_is_idempotent_and_versioned() {
         let mut store = Store::open_in_memory().expect("store");
-        assert_eq!(store.schema_version().expect("version"), 4);
+        assert_eq!(store.schema_version().expect("version"), 5);
         store.migrate().expect("second migrate");
-        assert_eq!(store.schema_version().expect("version"), 4);
+        assert_eq!(store.schema_version().expect("version"), 5);
         store.migrate().expect("third migrate");
-        assert_eq!(store.schema_version().expect("version"), 4);
+        assert_eq!(store.schema_version().expect("version"), 5);
     }
 
     #[test]
@@ -1297,12 +1435,13 @@ mod tests {
             .expect("item");
         }
         let mut store = Store::open(&path).expect("reopen");
-        assert_eq!(store.schema_version().expect("version"), 4);
+        assert_eq!(store.schema_version().expect("version"), 5);
         assert_eq!(store.count_items().expect("items"), 1);
         assert!(store.item("1").expect("get").is_some());
         assert_eq!(store.count_assets().expect("assets"), 0);
         assert_eq!(store.count_media_entries().expect("media"), 0);
         assert_eq!(store.count_library_items().expect("library"), 0);
+        assert_eq!(store.count_session_cookies().expect("session cookies"), 0);
         let asset = asset("hash1", "https://example.invalid/a.jpg");
         store.put_asset(&asset).expect("put asset");
         assert_eq!(store.get_asset("hash1").expect("get"), Some(asset));
@@ -1390,7 +1529,7 @@ mod tests {
     }
 
     #[test]
-    fn no_table_can_hold_a_credential() {
+    fn no_table_other_than_session_cookies_can_hold_a_credential() {
         let store = Store::open_in_memory().expect("store");
         let forbidden = [
             "cookie",
@@ -1418,6 +1557,70 @@ mod tests {
                 }
             }
         }
+        let session_columns = store.columns("session_cookies").expect("session columns");
+        assert_eq!(
+            session_columns,
+            vec![
+                "name",
+                "value",
+                "domain",
+                "path",
+                "secure",
+                "http_only",
+                "expires_at"
+            ]
+        );
+    }
+
+    #[test]
+    fn session_cookies_round_trip_replace_and_clear() {
+        let mut store = Store::open_in_memory().expect("store");
+        assert_eq!(store.session_cookie_header().expect("header"), None);
+        let first = SessionCookie {
+            name: "sessionid".to_owned(),
+            value: "abc123".to_owned(),
+            domain: ".tiktok.com".to_owned(),
+            path: "/".to_owned(),
+            secure: true,
+            http_only: true,
+            expires_at: Some(1_900_000_000),
+        };
+        let second = SessionCookie {
+            name: "tt_csrf_token".to_owned(),
+            value: "csrf".to_owned(),
+            domain: ".tiktok.com".to_owned(),
+            path: "/".to_owned(),
+            secure: true,
+            http_only: false,
+            expires_at: None,
+        };
+        store.put_session_cookie(&first).expect("put one");
+        assert_eq!(store.count_session_cookies().expect("count"), 1);
+        assert_eq!(
+            store.session_cookie_header().expect("header").as_deref(),
+            Some("sessionid=abc123")
+        );
+        store
+            .put_session_cookies(&[first.clone(), second.clone()])
+            .expect("replace all");
+        assert_eq!(store.count_session_cookies().expect("count"), 2);
+        let loaded = store.session_cookies().expect("load");
+        assert_eq!(loaded, vec![first.clone(), second.clone()]);
+        assert_eq!(
+            store.session_cookie_header().expect("header").as_deref(),
+            Some("sessionid=abc123; tt_csrf_token=csrf")
+        );
+
+        let mut changed = first;
+        changed.value = "rotated".to_owned();
+        store.put_session_cookie(&changed).expect("update");
+        let loaded = store.session_cookies().expect("load");
+        assert_eq!(loaded[0], changed);
+        assert_eq!(loaded.len(), 2);
+
+        assert_eq!(store.clear_session_cookies().expect("clear"), 2);
+        assert_eq!(store.count_session_cookies().expect("count"), 0);
+        assert_eq!(store.session_cookie_header().expect("header"), None);
     }
 
     fn temp_root(name: &str) -> PathBuf {

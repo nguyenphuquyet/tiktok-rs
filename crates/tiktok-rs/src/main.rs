@@ -1,14 +1,21 @@
-//! Phase 7 binary: the desktop shell, a local-only SQLite saved/liked/watch
-//! library, keyboard shortcuts, the anonymous read data plane, streaming media
-//! through a bounded disk cache, and the native H.264/AAC-LC pipeline. Release
-//! builds are a native Windows GUI subsystem executable with an embedded
-//! multi-resolution icon and no console window; pausing settles the audio/video
-//! workers and the shell stops repainting until input or background work wakes
-//! it.
+//! Phase 8 binary: the desktop shell, a local-only SQLite saved/liked/watch
+//! library, the live read data plane, streaming media through a bounded disk
+//! cache, an isolated WebView sign-in window (`wry` + `tao`/WebView2/WebKitGTK),
+//! SQLite-persisted authenticated sessions, signed reads/mutations/upload and
+//! the native H.264/AAC-LC pipeline. Release builds are a native Windows GUI
+//! subsystem executable with an embedded multi-resolution icon and no console
+//! window; pausing settles the audio/video workers and the shell stops
+//! repainting until input or background work wakes it.
 //!
-//! The default run reads the public anonymous reads (For You, cover
-//! thumbnails, comments, the `@tiktok` profile header, suggestions and
-//! oEmbed) directly from the live edge. When the connection fails or the edge
+//! The default run reads the live data plane directly from the edge: the
+//! public anonymous surfaces (For You sample, cover thumbnails, comments, the
+//! `@tiktok` profile header, suggestions and oEmbed) work without an account,
+//! while Following, the profile video grid, Like/Bookmark/Follow/Comment and
+//! MP4 upload require the explicit isolated sign-in window. Captured TikTok
+//! session cookies are persisted in the local SQLite database and injected
+//! only into `tiktok.com` requests; signing still executes TikTok's public
+//! `webmssdk.js` in QuickJS and the client never solves a CAPTCHA or WAF
+//! challenge or bypasses rate limits. When the connection fails or the edge
 //! refuses, the app shows a localized error instead of silently substituting
 //! saved fixtures or a local clip; `--offline` and `--fixture` remain explicit
 //! ways to read saved fixture data. The active clip streams progressively from
@@ -20,19 +27,18 @@
 //! prioritizes the target keyframe chunk and then resumes filling the remaining
 //! gaps. Up to five upcoming items prefetch covers and media in the background;
 //! switching items cancels the old stream immediately via an `AtomicBool`. A
-//! fully streamed clip is written atomically to
-//! a bounded LRU cache. On an expired URL, challenge or malformed container
-//! the app replays the cached clip if one exists, otherwise it shows a
-//! localized media error and the poster; no automatic local clip is opened.
-//! `--offline` opens no socket (a cache hit may still replay), and `--media`
-//! explicitly opens a local MP4. For You pagination runs TikTok's public
-//! `webmssdk.js` in QuickJS to sign requests; the client never solves a
-//! CAPTCHA or retries a challenge.
+//! fully streamed clip is written atomically to a bounded LRU cache. On an
+//! expired URL, challenge or malformed container the app replays the cached
+//! clip if one exists, otherwise it shows a localized media error and the
+//! poster; no automatic local clip is opened. `--offline` opens no socket (a
+//! cache hit may still replay), and `--media` explicitly opens a local MP4.
 //!
-//! The `window` feature is on by default. CI builds with `--no-default-features`
-//! so no display or GPU is required; `--bench`, `--media-bench` and
-//! `--memory-bench` are headless either way. AAC-LC audio is decoded and sent to
-//! the host output, or to a real-time null sink when no device exists.
+//! The `window` feature is on by default and carries the native window, the
+//! isolated WebView sign-in window and the MP4 picker. CI builds with
+//! `--no-default-features` so no display, GPU, browser engine or WebView
+//! development package is required; `--bench`, `--media-bench` and
+//! `--memory-bench` are headless either way. AAC-LC audio is decoded and sent
+//! to the host output, or to a real-time null sink when no device exists.
 
 #![cfg_attr(
     all(not(debug_assertions), target_os = "windows"),
@@ -46,7 +52,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "window")]
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(feature = "window")]
 use std::sync::Arc;
 #[cfg(feature = "window")]
@@ -59,10 +65,15 @@ use tiktok_app::{
     LiveFeedService, MediaService, OEmbedService, ProfileService, SuggestService, ThumbnailService,
     Url, decode_cover, open_memory_store,
 };
-#[cfg(any(feature = "window", test))]
-use tiktok_app::{LibraryItemRecord, LibraryService};
 #[cfg(feature = "window")]
-use tiktok_app::{MediaCache, MediaPayload, MediaSource, StreamPump};
+use tiktok_app::{
+    FeedMore, MediaCache, MediaPayload, MediaSource, SocialService, StreamPump, UploadResult,
+    UploadService,
+};
+#[cfg(any(feature = "window", test))]
+use tiktok_app::{LibraryItemRecord, LibraryService, SessionCookie};
+#[cfg(any(feature = "window", test))]
+use tiktok_core::Barrier;
 use tiktok_core::{AuthCapabilityMap, Capability, CapabilityMap, DefaultCapabilityMap};
 use tiktok_media::{
     AudioOutputMode, Codec, DEFAULT_READY_FRAMES, Movie, OpenH264Backend, PlaybackEngine,
@@ -82,10 +93,13 @@ use tiktok_ui::{LibraryIntent, LibraryItemView};
 #[cfg(feature = "window")]
 use tiktok_platform::{AppPaths, InstanceLock, PlatformError};
 #[cfg(feature = "window")]
-use tiktok_ui::{CacheStatusUi, PlaybackAudioUi, PlaybackSourceUi, PlaybackUiSnapshot};
+use tiktok_ui::{
+    CacheStatusUi, PlaybackAudioUi, PlaybackSourceUi, PlaybackUiSnapshot, SocialIntent,
+    UploadIntent,
+};
 
 const HELP: &str = "\
-tiktok-rs — Phase 7 desktop shell (native Windows GUI/icon, idle pause, local library, streaming media cache + anonymous public reads)
+tiktok-rs — Phase 8 desktop shell (isolated WebView sign-in, persisted SQLite session, signed reads/mutations/upload, local library, streaming media cache)
 
 USAGE:
     tiktok-rs [--offline] [--fixture <path>] [--media <path> | --no-media]
@@ -103,7 +117,7 @@ OPTIONS:
     -V, --version        Print the workspace version and exit
     -h, --help           Print this help and exit
         --caps           Print the compiled-in capability table
-        --auth-map       Describe the opt-in auth-webview map (design only)
+        --auth-map       Describe the authenticated WebView capability map
         --json           Print the capability table or probe report as JSON
         --offline        Never open a socket; read saved fixtures and replay cached media
         --fixture <path> Read /foryou HTML from a file instead of the live edge
@@ -135,29 +149,33 @@ OPTIONS:
         --frames <n>     Frames to wait before a screenshot (default 16)
         --size <WxH>     Window/screenshot size (default 1280x800, min 960x640)
 
-The default run reads the public anonymous endpoints live and shows a localized
-error when there is no network connection or the edge refuses the read; it does
-not silently substitute saved fixtures or a local clip. Use --offline or
---fixture to read saved fixture data explicitly. The active clip streams from
-the allow-listed CDN progressively over HTTP Range requests: `ftyp`/`moov`
-metadata is parsed first (a trailing `moov` is fetched from the tail), the
-first 1.5-2 MiB chunk starts playback immediately, and the worker downloads
-sequential 1.5-2 MiB chunks continuously from start to end until the whole file
-is buffered and cached (no playback-buffer threshold). Seeking outside the
-buffered region temporarily prioritizes the target keyframe chunk and then
-resumes filling the remaining gaps. Up to five upcoming items prefetch
-covers and media in the background; switching items cancels the old stream
-immediately. A fully streamed clip is written atomically to a bounded
-least-recently-used disk cache. An expired URL (403), challenge or malformed
-container replays the cached clip when available, otherwise it shows a
-localized media error and the poster. `--offline` opens no socket and can
-replay a cached clip; without a cached clip it shows the poster. `--media <path>`
-explicitly plays a local MP4, labeled as a local file. AAC-LC, HE-AAC and
-HE-AACv2 audio is decoded in-process and routed to the default output device,
-or to a real-time null sink when no device is available (headless). The audio
-clock drives video presentation; speed changes resample linearly. For You
-pagination runs TikTok's public webmssdk.js in QuickJS to sign requests; the
-client never solves a CAPTCHA or retries a challenge.
+The default run reads the live data plane directly from the edge: the public
+anonymous surfaces (For You sample, covers, comments, profile header,
+suggestions, oEmbed) work without an account, while Following, the profile
+video grid, Like/Bookmark/Follow/Comment and MP4 upload require the explicit
+isolated sign-in window. Captured TikTok session cookies are stored in the
+local SQLite database and sent only to tiktok.com; signing still executes
+TikTok's public webmssdk.js in QuickJS and the client never solves a CAPTCHA,
+WAF challenge or rate limit. Use --offline or --fixture to read saved fixture
+data explicitly. The active clip streams from the allow-listed CDN
+progressively over HTTP Range requests: `ftyp`/`moov` metadata is parsed first
+(a trailing `moov` is fetched from the tail), the first 1.5-2 MiB chunk starts
+playback immediately, and the worker downloads sequential 1.5-2 MiB chunks
+continuously from start to end until the whole file is buffered and cached (no
+playback-buffer threshold). Seeking outside the buffered region temporarily
+prioritizes the target keyframe chunk and then resumes filling the remaining
+gaps. Up to five upcoming items prefetch covers and media in the background;
+switching items cancels the old stream immediately. A fully streamed clip is
+written atomically to a bounded least-recently-used disk cache. An expired URL
+(403), challenge or malformed container replays the cached clip when available,
+otherwise it shows a localized media error and the poster. `--offline` opens no
+socket and can replay a cached clip; without a cached clip it shows the poster.
+`--media <path>` explicitly plays a local MP4, labeled as a local file. AAC-LC,
+HE-AAC and HE-AACv2 audio is decoded in-process and routed to the default output
+device, or to a real-time null sink when no device is available (headless). The
+audio clock drives video presentation; speed changes resample linearly. The
+window feature carries the native UI, the isolated WebView sign-in window and
+the native MP4 picker; --no-default-features builds headless.
 ";
 
 fn main() -> ExitCode {
@@ -459,13 +477,13 @@ fn run(args: &[String]) -> Result<ExitCode, CliError> {
         if auth {
             print_caps(
                 &AuthCapabilityMap,
-                "auth-webview capability map — design only (Phase 8, not implemented)",
+                "auth-webview capability map — Phase 8 isolated window",
                 json,
             )?;
         } else {
             print_caps(
                 &DefaultCapabilityMap,
-                "default capability map — anonymous build",
+                "default capability map — Phase 8 desktop build",
                 json,
             )?;
         }
@@ -1009,6 +1027,326 @@ fn describe_empty_feed_error(language: Language) -> String {
     }
 }
 
+/// Localized explanation for an authenticated/signed action failure. Unlike
+/// the public read helper, authentication failures never masquerade as a WAF
+/// challenge, and raw service reasons (which may contain URLs or bodies) are
+/// never shown.
+#[cfg(any(feature = "window", test))]
+fn describe_action_error(error: &AppError, language: Language) -> String {
+    let vi = matches!(language, Language::Vi);
+    match error {
+        AppError::Blocked {
+            barrier: Barrier::Authentication,
+            ..
+        } => {
+            if vi {
+                "Phiên đăng nhập TikTok chưa có hoặc đã hết hạn. Hãy đăng nhập lại bằng cửa sổ riêng tư."
+                    .to_owned()
+            } else {
+                "The saved TikTok session is missing or expired. Sign in again through the isolated window."
+                    .to_owned()
+            }
+        }
+        AppError::Blocked { barrier, .. } => match barrier {
+            Barrier::WafChallenge => {
+                if vi {
+                    "TikTok trả về thử thách WAF (B1); client không giải thử thách.".to_owned()
+                } else {
+                    "TikTok returned a WAF challenge (B1); the client does not solve it.".to_owned()
+                }
+            }
+            Barrier::Attestation => {
+                if vi {
+                    "Yêu cầu ký của TikTok không được chấp nhận (B2).".to_owned()
+                } else {
+                    "TikTok rejected the signed request (B2).".to_owned()
+                }
+            }
+            Barrier::Captcha => {
+                if vi {
+                    "TikTok yêu cầu CAPTCHA (B3); client không giải CAPTCHA.".to_owned()
+                } else {
+                    "TikTok requires a CAPTCHA (B3); the client does not solve it.".to_owned()
+                }
+            }
+            Barrier::RateControl => {
+                if vi {
+                    "TikTok đang giới hạn tần suất thao tác (B5).".to_owned()
+                } else {
+                    "TikTok is rate limiting this action (B5).".to_owned()
+                }
+            }
+            Barrier::Drm => {
+                if vi {
+                    "Nội dung được bảo vệ DRM (B6) và không khả dụng.".to_owned()
+                } else {
+                    "The content is DRM protected (B6) and unavailable.".to_owned()
+                }
+            }
+            Barrier::GeoAge => {
+                if vi {
+                    "Nội dung bị giới hạn theo khu vực hoặc độ tuổi (B7).".to_owned()
+                } else {
+                    "The content is restricted by region or age (B7).".to_owned()
+                }
+            }
+            Barrier::Authentication => unreachable!("handled above"),
+        },
+        AppError::RateLimited { retry_after } => {
+            let hint = retry_after
+                .map(|seconds| format!(" Retry-After={seconds}s."))
+                .unwrap_or_default();
+            if vi {
+                format!("TikTok đang giới hạn tần suất (HTTP 429).{hint}")
+            } else {
+                format!("TikTok rate limited the action (HTTP 429).{hint}")
+            }
+        }
+        AppError::Network { .. } => {
+            if vi {
+                "Lỗi kết nối mạng: không thể gửi thao tác tới TikTok (không thử lại).".to_owned()
+            } else {
+                "Network error: the action could not reach TikTok (no retry).".to_owned()
+            }
+        }
+        AppError::Policy(_) => {
+            if vi {
+                "Yêu cầu bị từ chối theo chính sách. Kiểm tra phiên đăng nhập và dữ liệu nhập rồi thử lại."
+                    .to_owned()
+            } else {
+                "The request was rejected by policy. Check the session and input, then try again."
+                    .to_owned()
+            }
+        }
+        AppError::Io(_) => {
+            if vi {
+                "Lỗi cục bộ khi mở cửa sổ hoặc lưu dữ liệu.".to_owned()
+            } else {
+                "A local error occurred while opening the window or saving data.".to_owned()
+            }
+        }
+        AppError::Parse(_) => {
+            if vi {
+                "Phản hồi từ TikTok không hợp lệ.".to_owned()
+            } else {
+                "TikTok returned an invalid response.".to_owned()
+            }
+        }
+        AppError::Transport { status } => {
+            if vi {
+                format!("TikTok trả về lỗi HTTP {status}.")
+            } else {
+                format!("TikTok returned HTTP {status}.")
+            }
+        }
+        AppError::Gated { capability, .. } => {
+            if vi {
+                format!("Tính năng {capability:?} chưa khả dụng trong bản này.")
+            } else {
+                format!("{capability:?} is not available in this build.")
+            }
+        }
+        AppError::Empty => {
+            if vi {
+                "TikTok trả về phản hồi rỗng.".to_owned()
+            } else {
+                "TikTok returned an empty response.".to_owned()
+            }
+        }
+        AppError::TooLarge { .. } => {
+            if vi {
+                "Phản hồi từ TikTok quá lớn.".to_owned()
+            } else {
+                "The TikTok response was too large.".to_owned()
+            }
+        }
+        _ => {
+            if vi {
+                "Không hoàn tất được thao tác với TikTok.".to_owned()
+            } else {
+                "The TikTok action could not be completed.".to_owned()
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "window", test))]
+fn describe_login_error(error: &AppError, language: Language) -> String {
+    let vi = matches!(language, Language::Vi);
+    match error {
+        AppError::Policy(_) => {
+            if vi {
+                "Cửa sổ đăng nhập không trả về phiên TikTok hợp lệ.".to_owned()
+            } else {
+                "The sign-in window did not return a valid TikTok session.".to_owned()
+            }
+        }
+        AppError::Io(_) => {
+            if vi {
+                "Không mở được cửa sổ đăng nhập hoặc không lưu được phiên đăng nhập.".to_owned()
+            } else {
+                "Could not open the sign-in window or save the session.".to_owned()
+            }
+        }
+        other => describe_action_error(other, language),
+    }
+}
+
+/// Names of the authenticated session cookies the isolated WebView must expose
+/// before the window closes itself and the session is persisted.
+#[cfg(any(feature = "window", test))]
+const SESSION_AUTH_COOKIE_NAMES: [&str; 3] = ["sessionid", "sid_tt", "uid_tt"];
+
+#[cfg(any(feature = "window", test))]
+const SESSION_COOKIE_NAME_MAX_BYTES: usize = 128;
+
+#[cfg(any(feature = "window", test))]
+const SESSION_COOKIE_VALUE_MAX_BYTES: usize = 4096;
+
+#[cfg(any(feature = "window", test))]
+const SESSION_COOKIE_PATH_MAX_BYTES: usize = 512;
+
+#[cfg(any(feature = "window", test))]
+fn valid_session_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= SESSION_COOKIE_NAME_MAX_BYTES
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+#[cfg(any(feature = "window", test))]
+fn valid_session_cookie_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= SESSION_COOKIE_VALUE_MAX_BYTES
+        && value
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b';' && byte != b',')
+}
+
+/// Keep only `tiktok.com` and its subdomains. A missing/empty domain (a
+/// host-only cookie from the WebView) maps to `tiktok.com`. The stored value
+/// is lowercase and has no leading dot.
+#[cfg(any(feature = "window", test))]
+fn normalize_session_cookie_domain(domain: Option<&str>) -> Option<String> {
+    let raw = domain.unwrap_or("tiktok.com").trim();
+    let raw = raw.trim_start_matches('.').to_ascii_lowercase();
+    let raw = raw.trim_end_matches('.');
+    if raw.is_empty() {
+        return Some("tiktok.com".to_owned());
+    }
+    if raw != "tiktok.com" && !raw.ends_with(".tiktok.com") {
+        return None;
+    }
+    if raw.len() > 253 {
+        return None;
+    }
+    if !raw.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+#[cfg(any(feature = "window", test))]
+fn session_cookie_path(path: Option<&str>) -> String {
+    let value = path.unwrap_or("/").trim();
+    if !value.is_empty()
+        && value.len() <= SESSION_COOKIE_PATH_MAX_BYTES
+        && value.starts_with('/')
+        && value
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b';' && byte != b',')
+    {
+        value.to_owned()
+    } else {
+        "/".to_owned()
+    }
+}
+
+#[cfg(any(feature = "window", test))]
+#[allow(clippy::too_many_arguments)]
+fn session_cookie_from_parts(
+    name: &str,
+    value: &str,
+    domain: Option<&str>,
+    path: Option<&str>,
+    secure: bool,
+    http_only: bool,
+    expires_at: Option<u64>,
+    now: u64,
+) -> Option<SessionCookie> {
+    if !valid_session_cookie_name(name) || !valid_session_cookie_value(value) {
+        return None;
+    }
+    let domain = normalize_session_cookie_domain(domain)?;
+    if expires_at.is_some_and(|expires| expires <= now) {
+        return None;
+    }
+    Some(SessionCookie {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        domain,
+        path: session_cookie_path(path),
+        secure,
+        http_only,
+        expires_at,
+    })
+}
+
+#[cfg(any(feature = "window", test))]
+fn session_cookies_signed_in(cookies: &[SessionCookie]) -> bool {
+    cookies.iter().any(|cookie| {
+        !cookie.value.is_empty() && SESSION_AUTH_COOKIE_NAMES.contains(&cookie.name.as_str())
+    })
+}
+
+#[cfg(feature = "window")]
+fn session_cookies_from_wry(
+    cookies: &[wry::cookie::Cookie<'static>],
+    now: u64,
+) -> Vec<SessionCookie> {
+    let mut out: Vec<SessionCookie> = Vec::with_capacity(cookies.len());
+    for cookie in cookies {
+        let expires_at = match cookie.expires_datetime() {
+            Some(expires) => {
+                let timestamp = expires.unix_timestamp();
+                if timestamp <= 0 {
+                    continue;
+                }
+                Some(timestamp as u64)
+            }
+            None => None,
+        };
+        let Some(session) = session_cookie_from_parts(
+            cookie.name(),
+            cookie.value(),
+            cookie.domain(),
+            cookie.path(),
+            cookie.secure().unwrap_or(false),
+            cookie.http_only().unwrap_or(false),
+            expires_at,
+            now,
+        ) else {
+            continue;
+        };
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|existing| existing.name == session.name)
+        {
+            *existing = session;
+        } else {
+            out.push(session);
+        }
+    }
+    out
+}
+
 fn load_fixture_page(path: &Path) -> Result<FeedPage, AppError> {
     let service = FeedService::new(
         Box::new(FixtureFeed::new(path)),
@@ -1046,6 +1384,8 @@ fn comment_thread_from_page(item_id: &str, page: &CommentPage) -> CommentThread 
 
 fn profile_view_from_header(header: ProfileHeader, fallback_handle: &str) -> ProfileView {
     let author = header.author;
+    let user_id = author.id.trim().to_owned();
+    let sec_uid = author.sec_uid.as_deref().unwrap_or("").trim().to_owned();
     let handle = {
         let value = author.unique_id.trim().trim_start_matches('@');
         if value.is_empty() {
@@ -1056,6 +1396,8 @@ fn profile_view_from_header(header: ProfileHeader, fallback_handle: &str) -> Pro
     };
     ProfileView {
         handle,
+        user_id,
+        sec_uid,
         nickname: keep_glyphs(author.nickname.trim(), true),
         verified: author.verified,
         signature: keep_glyphs(author.signature.trim(), true),
@@ -1397,18 +1739,33 @@ async fn load_live_data_with_client(client: AnonymousClient, options: &Options) 
         notes.push("comments=skipped".to_owned());
     }
 
-    match ProfileService::new(client.clone())
-        .load_header("tiktok")
-        .await
-    {
-        Ok(header) => {
-            loaded.profile = Some(profile_view_from_header(header, "tiktok"));
-            notes.push("profile=live".to_owned());
+    let profile_service = ProfileService::new(client.clone());
+    let mut profile_header: Option<ProfileHeader> = None;
+    if client.is_signed_in() {
+        match profile_service.load_detail("tiktok").await {
+            Ok(header) => {
+                notes.push("profile=live-detail".to_owned());
+                profile_header = Some(header);
+            }
+            Err(error) => {
+                notes.push(format!("profile=detail-error({})", error_category(&error)));
+            }
         }
-        Err(error) => {
-            notes.push(format!("profile=fixture({})", error_category(&error)));
-            loaded.profile = load_offline_profile();
+    }
+    if profile_header.is_none() {
+        match profile_service.load_header("tiktok").await {
+            Ok(header) => {
+                notes.push("profile=live".to_owned());
+                profile_header = Some(header);
+            }
+            Err(error) => {
+                notes.push(format!("profile=fixture({})", error_category(&error)));
+            }
         }
+    }
+    match profile_header {
+        Some(header) => loaded.profile = Some(profile_view_from_header(header, "tiktok")),
+        None => loaded.profile = load_offline_profile(),
     }
 
     match SuggestService::new(client.clone(), map())
@@ -1877,6 +2234,28 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     let local_media = local_media_candidate(options)?;
     let path = fixture_path(options);
     let loaded = load_data(options)?;
+    // Keep a persistent client for sign-in, session persistence, signed reads,
+    // mutations and upload. Live runs share the media/feed client (and its
+    // auth-cookie slot); screenshots and offline/fixture runs use an in-memory
+    // client so captures and fixture demos never mutate the real session.
+    let memory_app_client = || {
+        open_memory_store()
+            .ok()
+            .and_then(|store| AnonymousClient::new(Some(store)).ok())
+    };
+    let app_client = if is_screenshot || options.offline || options.fixture.is_some() {
+        memory_app_client()
+    } else {
+        loaded
+            .media
+            .as_ref()
+            .and_then(|media| media.feed_client.clone())
+            .or_else(|| {
+                let (store, _) = open_client_store();
+                AnonymousClient::new(store).ok()
+            })
+            .or_else(memory_app_client)
+    };
     let (media_service, feed_client, media_urls, media_covers, allow_streaming) = match loaded.media
     {
         Some(LoadedMedia {
@@ -2009,6 +2388,12 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     });
     let failed = screenshot_job.as_ref().map(|job| Arc::clone(&job.failed));
 
+    let signed_in = app_client
+        .as_ref()
+        .is_some_and(|client| client.is_signed_in());
+    shell.set_signed_in(signed_in);
+    let (app_tx, app_rx) = mpsc::channel();
+
     let mut app = WindowApp {
         shell,
         screenshot: screenshot_job,
@@ -2022,10 +2407,22 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
         library,
         last_search_query: None,
         marked_cached: HashSet::new(),
+        app_client,
+        app_tx,
+        app_rx,
+        session_epoch: 0,
+        login_active: false,
+        logout_active: false,
+        following_active: false,
+        following_more_active: false,
+        profile_request_seq: 0,
+        social_queue: VecDeque::new(),
+        social_active: false,
+        upload_active: false,
     };
     app.refresh_library();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("tiktok-rs — Phase 7")
+        .with_title("tiktok-rs — Phase 8")
         .with_inner_size([options.size.0 as f32, options.size.1 as f32])
         .with_min_inner_size([960.0, 640.0])
         .with_decorations(false);
@@ -2472,6 +2869,574 @@ fn spawn_feed_more_job(
                 language,
             ),
         });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8 app jobs: isolated WebView sign-in, persisted session, Following,
+// profile grid, signed social mutations and MP4 upload
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "window")]
+const PROFILE_VIDEO_PAGE_COUNT: u32 = 12;
+
+#[cfg(feature = "window")]
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+#[cfg(feature = "window")]
+const LOGIN_COOKIE_POLL_INTERVAL: Duration = Duration::from_millis(350);
+
+/// Results of background app jobs, delivered to the UI thread over a channel.
+#[cfg(feature = "window")]
+enum AppJobMessage {
+    Login(Result<bool, AppError>),
+    Logout(Result<u64, AppError>),
+    Following {
+        epoch: u64,
+        result: Result<FeedPage, AppError>,
+    },
+    FollowingMore {
+        epoch: u64,
+        result: Result<FeedMore, AppError>,
+    },
+    ProfileVideos {
+        epoch: u64,
+        seq: u64,
+        handle: String,
+        result: Result<Vec<FeedCard>, AppError>,
+    },
+    Social {
+        epoch: u64,
+        intent: SocialIntent,
+        result: Result<(), AppError>,
+    },
+    Upload {
+        epoch: u64,
+        result: Result<UploadResult, AppError>,
+    },
+}
+
+#[cfg(feature = "window")]
+fn remove_dir_best_effort(path: &Path) {
+    for attempt in 0..5 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 4 => std::thread::sleep(Duration::from_millis(40)),
+            Err(_) => return,
+        }
+    }
+}
+
+#[cfg(feature = "window")]
+fn login_webview_profile_dir() -> Result<PathBuf, String> {
+    let paths = AppPaths::for_app("tiktok-rs").map_err(|error| error.to_string())?;
+    paths.ensure_dirs().map_err(|error| error.to_string())?;
+    Ok(paths.login_profile("webview-login"))
+}
+
+#[cfg(feature = "window")]
+fn reset_login_webview_profile() -> Result<PathBuf, String> {
+    let dir = login_webview_profile_dir()?;
+    remove_dir_best_effort(&dir);
+    std::fs::create_dir_all(&dir).map_err(|error| format!("create sign-in profile: {error}"))?;
+    Ok(dir)
+}
+
+#[cfg(feature = "window")]
+fn clear_login_webview_profile() {
+    if let Ok(paths) = AppPaths::for_app("tiktok-rs") {
+        remove_dir_best_effort(&paths.login_profile("webview-login"));
+    }
+}
+
+#[cfg(feature = "window")]
+fn login_cookies_from_webview(webview: &wry::WebView, now: u64) -> Option<Vec<SessionCookie>> {
+    let cookies = webview.cookies_for_url("https://www.tiktok.com").ok()?;
+    let converted = session_cookies_from_wry(&cookies, now);
+    if session_cookies_signed_in(&converted) {
+        Some(converted)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(feature = "window", target_os = "windows"))]
+fn run_login_window_windows(profile: PathBuf) -> Result<Option<Vec<SessionCookie>>, String> {
+    use tao::dpi::LogicalSize;
+    use tao::event::{Event, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
+    use tao::platform::run_return::EventLoopExtRunReturn;
+    use tao::platform::windows::EventLoopBuilderExtWindows;
+    use tao::window::WindowBuilder;
+
+    let mut event_loop: tao::event_loop::EventLoop<()> = EventLoopBuilder::<()>::with_user_event()
+        .with_any_thread(true)
+        .build();
+    let window = WindowBuilder::new()
+        .with_title("TikTok — Đăng nhập | Sign in")
+        .with_inner_size(LogicalSize::new(1024.0_f64, 760.0_f64))
+        .with_min_inner_size(LogicalSize::new(480.0_f64, 560.0_f64))
+        .build(&event_loop)
+        .map_err(|error| format!("create sign-in window: {error}"))?;
+    let mut context = wry::WebContext::new(Some(profile));
+    let webview = wry::WebViewBuilder::new_with_web_context(&mut context)
+        .with_url("https://www.tiktok.com/")
+        .build_as_child(&window)
+        .map_err(|error| format!("create sign-in webview: {error}"))?;
+
+    let mut found: Option<Vec<SessionCookie>> = None;
+    let mut timed_out = false;
+    let deadline = Instant::now() + LOGIN_TIMEOUT;
+    let mut last_poll: Option<Instant> = None;
+
+    let exit_code = event_loop.run_return(|event, _, control_flow| {
+        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(120));
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::MainEventsCleared
+                if last_poll
+                    .is_none_or(|at: Instant| at.elapsed() >= LOGIN_COOKIE_POLL_INTERVAL) =>
+            {
+                last_poll = Some(Instant::now());
+                if let Some(cookies) = login_cookies_from_webview(&webview, unix_now()) {
+                    found = Some(cookies);
+                    *control_flow = ControlFlow::Exit;
+                } else if Instant::now() >= deadline {
+                    timed_out = true;
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            _ => {}
+        }
+    });
+
+    // Let the WebView/WebContext stop before the caller removes the profile.
+    drop(webview);
+    drop(context);
+    drop(window);
+
+    if let Some(cookies) = found {
+        Ok(Some(cookies))
+    } else if timed_out {
+        Err("sign-in window timed out".to_owned())
+    } else if exit_code != 0 {
+        Err(format!("sign-in window closed unexpectedly ({exit_code})"))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(all(feature = "window", target_os = "linux"))]
+fn run_login_window_linux(profile: PathBuf) -> Result<Option<Vec<SessionCookie>>, String> {
+    use tao::dpi::LogicalSize;
+    use tao::event::{Event, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
+    use tao::platform::run_return::EventLoopExtRunReturn;
+    use tao::platform::unix::{EventLoopBuilderExtUnix, WindowExtUnix};
+    use tao::window::WindowBuilder;
+    use wry::WebViewBuilderExtUnix;
+
+    let mut event_loop: tao::event_loop::EventLoop<()> = EventLoopBuilder::<()>::with_user_event()
+        .with_any_thread(true)
+        .build();
+    let window = WindowBuilder::new()
+        .with_title("TikTok — Đăng nhập | Sign in")
+        .with_inner_size(LogicalSize::new(1024.0_f64, 760.0_f64))
+        .with_min_inner_size(LogicalSize::new(480.0_f64, 560.0_f64))
+        .build(&event_loop)
+        .map_err(|error| format!("create sign-in window: {error}"))?;
+    let mut context = wry::WebContext::new(Some(profile));
+    let webview = wry::WebViewBuilder::new_with_web_context(&mut context)
+        .with_url("https://www.tiktok.com/")
+        .build_gtk(window.gtk_window())
+        .map_err(|error| format!("create sign-in webview: {error}"))?;
+
+    let mut found: Option<Vec<SessionCookie>> = None;
+    let mut timed_out = false;
+    let deadline = Instant::now() + LOGIN_TIMEOUT;
+    let mut last_poll: Option<Instant> = None;
+
+    let exit_code = event_loop.run_return(|event, _, control_flow| {
+        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(120));
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::MainEventsCleared
+                if last_poll
+                    .is_none_or(|at: Instant| at.elapsed() >= LOGIN_COOKIE_POLL_INTERVAL) =>
+            {
+                last_poll = Some(Instant::now());
+                if let Some(cookies) = login_cookies_from_webview(&webview, unix_now()) {
+                    found = Some(cookies);
+                    *control_flow = ControlFlow::Exit;
+                } else if Instant::now() >= deadline {
+                    timed_out = true;
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            _ => {}
+        }
+    });
+
+    drop(webview);
+    drop(context);
+    drop(window);
+
+    if let Some(cookies) = found {
+        Ok(Some(cookies))
+    } else if timed_out {
+        Err("sign-in window timed out".to_owned())
+    } else if exit_code != 0 {
+        Err(format!("sign-in window closed unexpectedly ({exit_code})"))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "window")]
+fn run_login_window() -> Result<Option<Vec<SessionCookie>>, String> {
+    let profile = reset_login_webview_profile()?;
+    #[cfg(target_os = "windows")]
+    {
+        run_login_window_windows(profile)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        run_login_window_linux(profile)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = profile;
+        Err("the isolated sign-in window is available on Windows and Linux".to_owned())
+    }
+}
+
+#[cfg(feature = "window")]
+fn spawn_login_job(tx: mpsc::Sender<AppJobMessage>, client: AnonymousClient, ctx: egui::Context) {
+    let fallback = tx.clone();
+    let repaint = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tiktok-login".to_owned())
+        .spawn(move || {
+            let window_result = run_login_window();
+            clear_login_webview_profile();
+            let outcome = match window_result {
+                Ok(Some(cookies)) if session_cookies_signed_in(&cookies) => {
+                    client.save_session_cookies(&cookies).map(|()| true)
+                }
+                Ok(Some(_)) => Err(AppError::Policy(
+                    "sign-in window returned no authenticated cookie".to_owned(),
+                )),
+                Ok(None) => Ok(false),
+                Err(message) => Err(AppError::Io(message)),
+            };
+            let _ = tx.send(AppJobMessage::Login(outcome));
+            ctx.request_repaint();
+        });
+    if spawned.is_err() {
+        let _ = fallback.send(AppJobMessage::Login(Err(AppError::Io(
+            "sign-in thread unavailable".to_owned(),
+        ))));
+        repaint.request_repaint();
+    }
+}
+
+#[cfg(feature = "window")]
+fn spawn_logout_job(tx: mpsc::Sender<AppJobMessage>, client: AnonymousClient, ctx: egui::Context) {
+    let fallback = tx.clone();
+    let repaint = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tiktok-logout".to_owned())
+        .spawn(move || {
+            let result = match client.sign_out() {
+                Ok(count) => {
+                    clear_login_webview_profile();
+                    Ok(count)
+                }
+                Err(error) => Err(error),
+            };
+            let _ = tx.send(AppJobMessage::Logout(result));
+            ctx.request_repaint();
+        });
+    if spawned.is_err() {
+        let _ = fallback.send(AppJobMessage::Logout(Err(AppError::Io(
+            "sign-out thread unavailable".to_owned(),
+        ))));
+        repaint.request_repaint();
+    }
+}
+
+#[cfg(feature = "window")]
+fn spawn_following_job(
+    tx: mpsc::Sender<AppJobMessage>,
+    client: AnonymousClient,
+    ctx: egui::Context,
+    epoch: u64,
+) {
+    let fallback = tx.clone();
+    let repaint = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tiktok-following".to_owned())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    LiveFeedService::new(client, Box::new(DefaultCapabilityMap))
+                        .load_following()
+                        .await
+                }),
+                Err(error) => Err(AppError::Io(format!("following runtime: {error}"))),
+            };
+            let _ = tx.send(AppJobMessage::Following { epoch, result });
+            ctx.request_repaint();
+        });
+    if spawned.is_err() {
+        let _ = fallback.send(AppJobMessage::Following {
+            epoch,
+            result: Err(AppError::Io("following thread unavailable".to_owned())),
+        });
+        repaint.request_repaint();
+    }
+}
+
+#[cfg(feature = "window")]
+fn spawn_following_more_job(
+    tx: mpsc::Sender<AppJobMessage>,
+    client: AnonymousClient,
+    ctx: egui::Context,
+    epoch: u64,
+    seen: HashSet<String>,
+) {
+    let fallback = tx.clone();
+    let repaint = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tiktok-following-more".to_owned())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    LiveFeedService::new(client, Box::new(DefaultCapabilityMap))
+                        .load_following_more(&seen)
+                        .await
+                }),
+                Err(error) => Err(AppError::Io(format!("following runtime: {error}"))),
+            };
+            let _ = tx.send(AppJobMessage::FollowingMore { epoch, result });
+            ctx.request_repaint();
+        });
+    if spawned.is_err() {
+        let _ = fallback.send(AppJobMessage::FollowingMore {
+            epoch,
+            result: Err(AppError::Io("following thread unavailable".to_owned())),
+        });
+        repaint.request_repaint();
+    }
+}
+
+#[cfg(feature = "window")]
+fn spawn_profile_videos_job(
+    tx: mpsc::Sender<AppJobMessage>,
+    client: AnonymousClient,
+    ctx: egui::Context,
+    epoch: u64,
+    seq: u64,
+    handle: String,
+    sec_uid: String,
+) {
+    let fallback = tx.clone();
+    let repaint = ctx.clone();
+    let fallback_handle = handle.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tiktok-profile-videos".to_owned())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    ProfileService::new(client)
+                        .load_videos(&sec_uid, None, PROFILE_VIDEO_PAGE_COUNT)
+                        .await
+                        .map(|page| page.items.iter().map(card_from_item).collect())
+                }),
+                Err(error) => Err(AppError::Io(format!("profile runtime: {error}"))),
+            };
+            let _ = tx.send(AppJobMessage::ProfileVideos {
+                epoch,
+                seq,
+                handle,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    if spawned.is_err() {
+        let _ = fallback.send(AppJobMessage::ProfileVideos {
+            epoch,
+            seq,
+            handle: fallback_handle,
+            result: Err(AppError::Io("profile thread unavailable".to_owned())),
+        });
+        repaint.request_repaint();
+    }
+}
+
+#[cfg(feature = "window")]
+async fn perform_social_intent(
+    client: AnonymousClient,
+    intent: &SocialIntent,
+) -> Result<(), AppError> {
+    let service = SocialService::new(client, Box::new(DefaultCapabilityMap));
+    match intent {
+        SocialIntent::Like { aweme_id, liked } => service.set_liked(aweme_id, *liked).await,
+        SocialIntent::Bookmark {
+            aweme_id,
+            bookmarked,
+        } => service.set_bookmarked(aweme_id, *bookmarked).await,
+        SocialIntent::Follow {
+            user_id,
+            sec_uid,
+            follow,
+        } => service.set_followed(user_id, sec_uid, *follow).await,
+        SocialIntent::CommentPublish { aweme_id, text } => {
+            service.publish_comment(aweme_id, text).await.map(|_| ())
+        }
+    }
+}
+
+#[cfg(feature = "window")]
+fn spawn_social_job(
+    tx: mpsc::Sender<AppJobMessage>,
+    client: AnonymousClient,
+    ctx: egui::Context,
+    epoch: u64,
+    intent: SocialIntent,
+) {
+    let fallback = tx.clone();
+    let repaint = ctx.clone();
+    let fallback_intent = intent.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tiktok-social".to_owned())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(perform_social_intent(client, &intent)),
+                Err(error) => Err(AppError::Io(format!("social runtime: {error}"))),
+            };
+            let _ = tx.send(AppJobMessage::Social {
+                epoch,
+                intent,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    if spawned.is_err() {
+        let _ = fallback.send(AppJobMessage::Social {
+            epoch,
+            intent: fallback_intent,
+            result: Err(AppError::Io("social thread unavailable".to_owned())),
+        });
+        repaint.request_repaint();
+    }
+}
+
+#[cfg(feature = "window")]
+fn spawn_upload_job(
+    tx: mpsc::Sender<AppJobMessage>,
+    client: AnonymousClient,
+    ctx: egui::Context,
+    epoch: u64,
+    path: String,
+    caption: String,
+) {
+    let fallback = tx.clone();
+    let repaint = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tiktok-upload".to_owned())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    UploadService::new(client, Box::new(DefaultCapabilityMap))
+                        .upload(Path::new(&path), &caption)
+                        .await
+                }),
+                Err(error) => Err(AppError::Io(format!("upload runtime: {error}"))),
+            };
+            let _ = tx.send(AppJobMessage::Upload { epoch, result });
+            ctx.request_repaint();
+        });
+    if spawned.is_err() {
+        let _ = fallback.send(AppJobMessage::Upload {
+            epoch,
+            result: Err(AppError::Io("upload thread unavailable".to_owned())),
+        });
+        repaint.request_repaint();
+    }
+}
+
+#[cfg(feature = "window")]
+fn social_success_message(intent: &SocialIntent, language: Language) -> String {
+    match (language, intent) {
+        (Language::Vi, SocialIntent::Like { liked: true, .. }) => "Đã thích video".to_owned(),
+        (Language::Vi, SocialIntent::Like { liked: false, .. }) => "Đã bỏ thích video".to_owned(),
+        (
+            Language::Vi,
+            SocialIntent::Bookmark {
+                bookmarked: true, ..
+            },
+        ) => "Đã lưu video".to_owned(),
+        (
+            Language::Vi,
+            SocialIntent::Bookmark {
+                bookmarked: false, ..
+            },
+        ) => "Đã bỏ lưu video".to_owned(),
+        (Language::Vi, SocialIntent::Follow { follow: true, .. }) => {
+            "Đã theo dõi tài khoản".to_owned()
+        }
+        (Language::Vi, SocialIntent::Follow { follow: false, .. }) => {
+            "Đã bỏ theo dõi tài khoản".to_owned()
+        }
+        (Language::Vi, SocialIntent::CommentPublish { .. }) => "Đã đăng bình luận".to_owned(),
+        (Language::En, SocialIntent::Like { liked: true, .. }) => "Liked the video".to_owned(),
+        (Language::En, SocialIntent::Like { liked: false, .. }) => "Removed the like".to_owned(),
+        (
+            Language::En,
+            SocialIntent::Bookmark {
+                bookmarked: true, ..
+            },
+        ) => "Saved the video".to_owned(),
+        (
+            Language::En,
+            SocialIntent::Bookmark {
+                bookmarked: false, ..
+            },
+        ) => "Removed the saved video".to_owned(),
+        (Language::En, SocialIntent::Follow { follow: true, .. }) => {
+            "Following the account".to_owned()
+        }
+        (Language::En, SocialIntent::Follow { follow: false, .. }) => {
+            "Unfollowed the account".to_owned()
+        }
+        (Language::En, SocialIntent::CommentPublish { .. }) => "Comment published".to_owned(),
     }
 }
 
@@ -3197,6 +4162,22 @@ struct WindowApp {
     last_search_query: Option<String>,
     /// Items already marked cached in this session's library row.
     marked_cached: HashSet<String>,
+    /// Persistent client used for sign-in/out, authenticated reads, social
+    /// mutations and upload.
+    app_client: Option<AnonymousClient>,
+    app_tx: mpsc::Sender<AppJobMessage>,
+    app_rx: mpsc::Receiver<AppJobMessage>,
+    /// Incremented on every session transition so stale background results are
+    /// dropped instead of mutating the new session's state.
+    session_epoch: u64,
+    login_active: bool,
+    logout_active: bool,
+    following_active: bool,
+    following_more_active: bool,
+    profile_request_seq: u64,
+    social_queue: VecDeque<SocialIntent>,
+    social_active: bool,
+    upload_active: bool,
 }
 
 #[cfg(feature = "window")]
@@ -3313,16 +4294,314 @@ impl WindowApp {
             self.refresh_library();
         }
     }
+
+    /// Apply completed background app jobs before drawing the next frame.
+    fn poll_app_jobs(&mut self) {
+        while let Ok(message) = self.app_rx.try_recv() {
+            match message {
+                AppJobMessage::Login(result) => {
+                    if !self.login_active {
+                        continue;
+                    }
+                    self.login_active = false;
+                    let language = self.shell.language;
+                    match result {
+                        Ok(true) => {
+                            self.session_epoch = self.session_epoch.wrapping_add(1);
+                            self.reset_session_state();
+                            self.shell.set_signed_in(true);
+                            self.shell.status_message = Some(match language {
+                                Language::Vi => {
+                                    "Đã đăng nhập TikTok. Phiên đã được lưu trên thiết bị."
+                                        .to_owned()
+                                }
+                                Language::En => {
+                                    "Signed in to TikTok. The session is saved on this device."
+                                        .to_owned()
+                                }
+                            });
+                        }
+                        Ok(false) => {
+                            self.shell.status_message = Some(match language {
+                                Language::Vi => "Đã hủy đăng nhập.".to_owned(),
+                                Language::En => "Sign-in cancelled.".to_owned(),
+                            });
+                        }
+                        Err(error) => {
+                            self.shell.status_message =
+                                Some(describe_login_error(&error, language));
+                        }
+                    }
+                }
+                AppJobMessage::Logout(result) => {
+                    if !self.logout_active {
+                        continue;
+                    }
+                    self.logout_active = false;
+                    let language = self.shell.language;
+                    match result {
+                        Ok(_cleared) => {
+                            self.session_epoch = self.session_epoch.wrapping_add(1);
+                            self.reset_session_state();
+                            self.shell.set_signed_in(false);
+                            self.shell.status_message = Some(match language {
+                                Language::Vi => "Đã đăng xuất. Chế độ ẩn danh đang bật.".to_owned(),
+                                Language::En => "Signed out. Anonymous mode is active.".to_owned(),
+                            });
+                        }
+                        Err(error) => {
+                            self.shell.status_message =
+                                Some(describe_action_error(&error, language));
+                        }
+                    }
+                }
+                AppJobMessage::Following { epoch, result } => {
+                    if epoch != self.session_epoch {
+                        continue;
+                    }
+                    self.following_active = false;
+                    let language = self.shell.language;
+                    match result {
+                        Ok(page) => {
+                            let cards: Vec<FeedCard> =
+                                page.items.iter().map(card_from_item).collect();
+                            let has_more = page.has_more.unwrap_or(false);
+                            self.shell.set_following_feed(cards, has_more);
+                        }
+                        Err(error) => {
+                            self.shell
+                                .fail_following(describe_action_error(&error, language));
+                        }
+                    }
+                }
+                AppJobMessage::FollowingMore { epoch, result } => {
+                    if epoch != self.session_epoch {
+                        continue;
+                    }
+                    self.following_more_active = false;
+                    let language = self.shell.language;
+                    match result {
+                        Ok(more) => {
+                            let cards: Vec<FeedCard> =
+                                more.items.iter().map(card_from_item).collect();
+                            self.shell.append_following_feed(cards, more.has_more);
+                        }
+                        Err(error) => {
+                            self.shell
+                                .fail_following(describe_action_error(&error, language));
+                        }
+                    }
+                }
+                AppJobMessage::ProfileVideos {
+                    epoch,
+                    seq,
+                    handle,
+                    result,
+                } => {
+                    if epoch != self.session_epoch || seq != self.profile_request_seq {
+                        continue;
+                    }
+                    let language = self.shell.language;
+                    match result {
+                        Ok(cards) => self.shell.set_profile_videos(&handle, cards),
+                        Err(error) => self
+                            .shell
+                            .fail_profile_videos(&handle, describe_action_error(&error, language)),
+                    }
+                }
+                AppJobMessage::Social {
+                    epoch,
+                    intent,
+                    result,
+                } => {
+                    if epoch != self.session_epoch {
+                        continue;
+                    }
+                    self.social_active = false;
+                    let language = self.shell.language;
+                    self.shell.status_message = Some(match result {
+                        Ok(()) => social_success_message(&intent, language),
+                        Err(error) => describe_action_error(&error, language),
+                    });
+                }
+                AppJobMessage::Upload { epoch, result } => {
+                    if epoch != self.session_epoch {
+                        continue;
+                    }
+                    self.upload_active = false;
+                    let language = self.shell.language;
+                    match result {
+                        Ok(upload) => {
+                            self.shell.set_upload_status(match language {
+                                Language::Vi => format!(
+                                    "Đã đăng video (project {}, video {})",
+                                    upload.project_id, upload.video_id
+                                ),
+                                Language::En => format!(
+                                    "Video uploaded (project {}, video {})",
+                                    upload.project_id, upload.video_id
+                                ),
+                            });
+                        }
+                        Err(error) => {
+                            self.shell
+                                .set_upload_error(describe_action_error(&error, language));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn reset_session_state(&mut self) {
+        self.following_active = false;
+        self.following_more_active = false;
+        self.profile_request_seq = self.profile_request_seq.wrapping_add(1);
+        self.social_queue.clear();
+        self.social_active = false;
+        self.upload_active = false;
+    }
+
+    /// Consume one-shot shell intents and dispatch background workers.
+    fn handle_app_requests(&mut self, ctx: egui::Context) {
+        let login_requested = self.shell.take_login_request();
+        let logout_requested = self.shell.take_logout_request();
+        let signed_in = self.shell.is_signed_in();
+
+        if self.login_active || self.logout_active {
+            let _ = self.shell.take_social_intents();
+            let _ = self.shell.take_following_request();
+            let _ = self.shell.take_following_more_request();
+            let _ = self.shell.take_profile_videos_request();
+            let _ = self.shell.take_upload_intents();
+            return;
+        }
+
+        if login_requested && !signed_in {
+            let Some(client) = self.app_client.clone() else {
+                return;
+            };
+            self.login_active = true;
+            spawn_login_job(self.app_tx.clone(), client, ctx);
+            return;
+        }
+        if logout_requested && signed_in {
+            let Some(client) = self.app_client.clone() else {
+                return;
+            };
+            self.logout_active = true;
+            spawn_logout_job(self.app_tx.clone(), client, ctx);
+            return;
+        }
+
+        let following_request = self.shell.take_following_request();
+        let following_more_request = self.shell.take_following_more_request();
+        let profile_request = self.shell.take_profile_videos_request();
+        let social_intents = self.shell.take_social_intents();
+        let upload_intents = self.shell.take_upload_intents();
+
+        if signed_in && !social_intents.is_empty() {
+            self.social_queue.extend(social_intents);
+        }
+
+        if !signed_in {
+            return;
+        }
+        let Some(client) = self.app_client.clone() else {
+            return;
+        };
+        if !client.is_signed_in() {
+            return;
+        }
+
+        if following_request && !self.following_active && !self.following_more_active {
+            self.following_active = true;
+            self.shell.set_following_loading(true);
+            spawn_following_job(
+                self.app_tx.clone(),
+                client.clone(),
+                ctx.clone(),
+                self.session_epoch,
+            );
+        }
+        if following_more_request && !self.following_active && !self.following_more_active {
+            let seen: HashSet<String> = self
+                .shell
+                .following_feed()
+                .iter()
+                .filter(|card| !card.id.is_empty())
+                .map(|card| card.id.clone())
+                .collect();
+            self.following_more_active = true;
+            self.shell.set_following_loading(true);
+            spawn_following_more_job(
+                self.app_tx.clone(),
+                client.clone(),
+                ctx.clone(),
+                self.session_epoch,
+                seen,
+            );
+        }
+        if let Some((handle, sec_uid)) = profile_request {
+            self.profile_request_seq = self.profile_request_seq.wrapping_add(1);
+            spawn_profile_videos_job(
+                self.app_tx.clone(),
+                client.clone(),
+                ctx.clone(),
+                self.session_epoch,
+                self.profile_request_seq,
+                handle,
+                sec_uid,
+            );
+        }
+        for intent in upload_intents {
+            match intent {
+                UploadIntent::PickFile => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("MP4 video", &["mp4"])
+                        .pick_file()
+                    {
+                        self.shell
+                            .set_upload_path(path.to_string_lossy().into_owned());
+                    }
+                }
+                UploadIntent::Upload { path, caption } => {
+                    if !self.upload_active {
+                        self.upload_active = true;
+                        self.shell.set_upload_busy(true);
+                        spawn_upload_job(
+                            self.app_tx.clone(),
+                            client.clone(),
+                            ctx.clone(),
+                            self.session_epoch,
+                            path,
+                            caption,
+                        );
+                    }
+                }
+            }
+        }
+        if self.social_active {
+            return;
+        }
+        let Some(intent) = self.social_queue.pop_front() else {
+            return;
+        };
+        self.social_active = true;
+        spawn_social_job(self.app_tx.clone(), client, ctx, self.session_epoch, intent);
+    }
 }
 
 #[cfg(feature = "window")]
 impl eframe::App for WindowApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.media.update(&mut self.shell);
+        self.poll_app_jobs();
         self.sync_local_search();
         self.shell.ui(ui);
         self.apply_library_intents();
         self.apply_cached_media();
+        self.handle_app_requests(ui.ctx().clone());
 
         if let Some(job) = &mut self.screenshot {
             job.frames += 1;
@@ -4025,6 +5304,175 @@ fn percentile(sorted: &[f64], percent: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_cookie_validation_normalizes_domains_and_rejects_bad_values() {
+        assert_eq!(
+            normalize_session_cookie_domain(None).as_deref(),
+            Some("tiktok.com")
+        );
+        assert_eq!(
+            normalize_session_cookie_domain(Some(".www.TikTok.com")).as_deref(),
+            Some("www.tiktok.com")
+        );
+        assert_eq!(
+            normalize_session_cookie_domain(Some("tiktok.com.")).as_deref(),
+            Some("tiktok.com")
+        );
+        assert_eq!(
+            normalize_session_cookie_domain(Some(".")).as_deref(),
+            Some("tiktok.com")
+        );
+        assert_eq!(normalize_session_cookie_domain(Some("evil.com")), None);
+        assert_eq!(normalize_session_cookie_domain(Some("badtiktok.com")), None);
+        assert_eq!(
+            normalize_session_cookie_domain(Some("tiktok.com.evil")),
+            None
+        );
+        assert!(valid_session_cookie_name("sessionid"));
+        assert!(valid_session_cookie_name("tt_csrf_token"));
+        assert!(!valid_session_cookie_name(""));
+        assert!(!valid_session_cookie_name("bad name"));
+        assert!(!valid_session_cookie_name("bad;name"));
+        assert!(valid_session_cookie_value("abc123-_.~"));
+        assert!(!valid_session_cookie_value(""));
+        assert!(!valid_session_cookie_value("has space"));
+        assert!(!valid_session_cookie_value("bad;value"));
+        assert!(!valid_session_cookie_value("bad,value"));
+        assert!(!valid_session_cookie_value("line\nbreak"));
+    }
+
+    #[test]
+    fn session_cookie_parts_normalize_and_detect_signed_in_cookies() {
+        let cookie = session_cookie_from_parts(
+            "sessionid",
+            "abc123",
+            Some(".tiktok.com"),
+            Some(""),
+            true,
+            true,
+            Some(2_000),
+            1_000,
+        )
+        .expect("valid session cookie");
+        assert_eq!(cookie.domain, "tiktok.com");
+        assert_eq!(cookie.path, "/");
+        assert!(cookie.secure);
+        assert!(cookie.http_only);
+        assert_eq!(cookie.expires_at, Some(2_000));
+
+        assert!(
+            session_cookie_from_parts(
+                "sessionid",
+                "abc123",
+                Some(".tiktok.com"),
+                None,
+                true,
+                true,
+                Some(1_000),
+                1_000,
+            )
+            .is_none(),
+            "an expired cookie must be dropped"
+        );
+        assert!(
+            session_cookie_from_parts(
+                "sessionid",
+                "abc123",
+                Some("evil.example"),
+                None,
+                true,
+                true,
+                None,
+                1_000,
+            )
+            .is_none(),
+            "a third-party cookie must be dropped"
+        );
+        assert!(
+            session_cookie_from_parts("bad name", "abc123", None, None, false, false, None, 1_000,)
+                .is_none()
+        );
+        assert!(
+            session_cookie_from_parts(
+                "sessionid",
+                "bad;value",
+                None,
+                None,
+                false,
+                false,
+                None,
+                1_000,
+            )
+            .is_none()
+        );
+
+        let ttwid =
+            session_cookie_from_parts("ttwid", "device", None, None, false, false, None, 1_000)
+                .expect("ttwid cookie");
+        assert!(!session_cookies_signed_in(&[]));
+        assert!(!session_cookies_signed_in(&[ttwid]));
+        for name in SESSION_AUTH_COOKIE_NAMES {
+            let cookie =
+                session_cookie_from_parts(name, "value", None, None, true, true, None, 1_000)
+                    .expect("auth cookie");
+            assert!(session_cookies_signed_in(&[cookie]), "{name}");
+        }
+    }
+
+    #[test]
+    fn action_and_login_errors_are_localized_without_leaking_raw_text() {
+        let auth = AppError::Blocked {
+            barrier: Barrier::Authentication,
+            note: "raw-auth-note",
+        };
+        let vi = describe_action_error(&auth, Language::Vi);
+        let en = describe_action_error(&auth, Language::En);
+        assert!(vi.contains("Phiên đăng nhập"), "{vi}");
+        assert!(en.contains("session is missing"), "{en}");
+        assert!(!vi.contains("raw-auth-note") && !en.contains("raw-auth-note"));
+
+        let waf = AppError::Blocked {
+            barrier: Barrier::WafChallenge,
+            note: "raw-waf-note",
+        };
+        let vi = describe_action_error(&waf, Language::Vi);
+        let en = describe_action_error(&waf, Language::En);
+        assert!(vi.contains("WAF"), "{vi}");
+        assert!(en.contains("WAF"), "{en}");
+        assert!(!en.contains("raw-waf-note"));
+
+        let limited = AppError::RateLimited {
+            retry_after: Some(7),
+        };
+        let vi = describe_action_error(&limited, Language::Vi);
+        let en = describe_action_error(&limited, Language::En);
+        assert!(vi.contains("429") && vi.contains("Retry-After=7s."), "{vi}");
+        assert!(en.contains("429") && en.contains("Retry-After=7s."), "{en}");
+
+        let network = AppError::Network {
+            message: "raw-network-detail",
+        };
+        let vi = describe_action_error(&network, Language::Vi);
+        let en = describe_action_error(&network, Language::En);
+        assert!(vi.contains("kết nối mạng"), "{vi}");
+        assert!(en.contains("Network error"), "{en}");
+        assert!(!en.contains("raw-network-detail"));
+
+        let policy = AppError::Policy("raw-policy-detail".to_owned());
+        let login_vi = describe_login_error(&policy, Language::Vi);
+        let login_en = describe_login_error(&policy, Language::En);
+        assert!(login_vi.contains("phiên TikTok hợp lệ"), "{login_vi}");
+        assert!(login_en.contains("valid TikTok session"), "{login_en}");
+        assert!(!login_en.contains("raw-policy-detail"));
+
+        let io = AppError::Io("raw-io-detail".to_owned());
+        let login_vi = describe_login_error(&io, Language::Vi);
+        let login_en = describe_login_error(&io, Language::En);
+        assert!(login_vi.contains("cửa sổ đăng nhập"), "{login_vi}");
+        assert!(login_en.contains("sign-in window"), "{login_en}");
+        assert!(!login_en.contains("raw-io-detail"));
+    }
 
     #[test]
     fn the_fixture_maps_to_two_cards_with_real_dimensions() {

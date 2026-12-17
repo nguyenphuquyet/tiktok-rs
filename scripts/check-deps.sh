@@ -46,11 +46,30 @@ check_edges tiktok-app tiktok-core tiktok-parser tiktok-store tiktok-web tiktok-
 check_edges tiktok-ui tiktok-core
 check_edges tiktok-rs tiktok-app tiktok-core tiktok-media tiktok-parser tiktok-platform tiktok-telemetry tiktok-ui
 
-# The default build must never pull a spike.
+# The default build must never pull a spike or an automation wrapper.
 default_tree=$(cargo tree --edges normal --prefix none 2>/dev/null || true)
 if printf '%s\n' "$default_tree" | grep -q '^spike-'; then
     printf '%s\n' "$default_tree" | grep '^spike-' >&2
     err 'a spike is reachable from the default-members build'
+fi
+if printf '%s\n' "$default_tree" | grep -Eq '^(tauri|headless_chrome|chromiumoxide|fantoccini|thirtyfour|webdriver|keyring|oauth2) '; then
+    printf '%s\n' "$default_tree" | grep -E '^(tauri|headless_chrome|chromiumoxide|fantoccini|thirtyfour|webdriver|keyring|oauth2) ' >&2
+    err 'a forbidden automation/keyring crate is reachable from the default build'
+fi
+
+# The headless (--no-default-features) build must stay free of the desktop
+# login window stack; only the `window` feature may pull wry/tao/rfd.
+headless_tree=$(cargo tree -p tiktok-rs --no-default-features --edges normal --prefix none 2>/dev/null || true)
+if [ -z "$headless_tree" ]; then
+    err 'cargo tree produced no headless tiktok-rs graph'
+fi
+if printf '%s\n' "$headless_tree" | grep -Eq '^(wry|tao|rfd) '; then
+    printf '%s\n' "$headless_tree" | grep -E '^(wry|tao|rfd) ' >&2
+    err 'the headless build pulled the WebView login dependencies'
+fi
+window_tree=$(cargo tree -p tiktok-rs --features window --edges normal --prefix none 2>/dev/null || true)
+if ! printf '%s\n' "$window_tree" | grep -Eq '^wry '; then
+    err 'the window feature does not resolve the isolated WebView dependency'
 fi
 
 if [ "$fail" -ne 0 ]; then

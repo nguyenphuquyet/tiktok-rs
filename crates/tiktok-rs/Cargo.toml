@@ -13,9 +13,18 @@ path = "src/main.rs"
 
 [features]
 default = ["window"]
-# `window` pulls eframe/glow/png. CI builds and tests with --no-default-features
-# so no display or GPU is required. Release builds keep it on.
-window = ["dep:eframe", "dep:png", "dep:tiktok-platform"]
+# `window` pulls eframe/glow/png plus the isolated WebView login window
+# (wry/tao) and the native MP4 picker (rfd). CI builds and tests with
+# --no-default-features so no display, GPU or browser engine is required.
+window = [
+    "dep:eframe",
+    "dep:png",
+    "dep:tiktok-platform",
+    "dep:wry",
+    "dep:tao",
+    "dep:rfd",
+    "dep:url",
+]
 
 [dependencies]
 tiktok-core = { workspace = true }
@@ -31,6 +40,10 @@ tokio.workspace = true
 unicode-normalization.workspace = true
 eframe = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
+wry = { workspace = true, optional = true }
+tao = { workspace = true, optional = true }
+rfd = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 memory-stats = "1.2"
 
 [build-dependencies]

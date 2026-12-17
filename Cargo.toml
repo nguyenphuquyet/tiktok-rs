@@ -61,6 +61,14 @@ egui = "0.38"
 openh264 = "0.9.10"
 png = "0.18"
 
+# Phase 8: isolated WebView login window + native MP4 file picker. These are
+# optional dependencies of the `window` feature only; `--no-default-features`
+# stays headless and never pulls a browser engine.
+wry = "0.57.4"
+tao = "0.37.3"
+rfd = "0.17.2"
+url = "2"
+
 [profile.release]
 panic = "abort"
 codegen-units = 1

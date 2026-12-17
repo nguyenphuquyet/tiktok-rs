@@ -76,6 +76,8 @@
   }
 
   seedCookieString(cfg.cookie || '');
+  if (cfg.csrfToken) seedCookieString('tt_csrf_token=' + String(cfg.csrfToken));
+  if (cfg.ttwid) seedCookieString('ttwid=' + String(cfg.ttwid));
 
   function makeStorage(name) {
     var data = {};

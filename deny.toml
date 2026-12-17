@@ -45,10 +45,10 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# The attestation boundary (ADR-0011): no browser-automation, WebView-wrapper,
-# keyring or OAuth crate may enter the graph.
+# The attestation boundary (ADR-0011): the approved isolated login window uses
+# optional `wry`/`tao` in tiktok-rs only; automation wrappers, browser drivers,
+# keyring and OAuth crates may never enter the graph.
 deny = [
-    { name = "wry" },
     { name = "tauri" },
     { name = "headless_chrome" },
     { name = "chromiumoxide" },

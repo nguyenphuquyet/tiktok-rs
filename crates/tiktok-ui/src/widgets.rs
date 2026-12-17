@@ -328,8 +328,8 @@ pub fn icon_label_button(
     response
 }
 
-/// The red "Đăng nhập" button in the header. Phase 1 has no session, so the
-/// control is painted in its disabled treatment and explains itself on hover.
+/// The red sign-in/sign-out button in the header. It is clickable and carries
+/// the shared focus ring; the shell owns the explicit user-action gate.
 pub fn login_button(ui: &mut Ui, theme: &Theme, label: &str, tooltip: &str) -> Response {
     let font = crate::theme::semibold(12.0);
     let text_width = ui.ctx().fonts_mut(|fonts| {
@@ -339,14 +339,15 @@ pub fn login_button(ui: &mut Ui, theme: &Theme, label: &str, tooltip: &str) -> R
             .x
     });
     let width = (16.0 + 4.0 + text_width + 16.0).max(84.0);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(8),
-            theme.colours.accent_brand.gamma_multiply(0.88),
-        );
+        let fill = if response.hovered() {
+            theme.colours.accent_brand
+        } else {
+            theme.colours.accent_brand.gamma_multiply(0.88)
+        };
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
         let icon_rect = Rect::from_center_size(
             egui::pos2(rect.left() + 8.0 + 8.0, rect.center().y),
             Vec2::splat(16.0),
@@ -360,7 +361,11 @@ pub fn login_button(ui: &mut Ui, theme: &Theme, label: &str, tooltip: &str) -> R
             Color32::WHITE,
         );
     }
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, false, label));
+    focus_ring(ui, theme, &response);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     response.on_hover_text(tooltip)
 }
 

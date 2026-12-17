@@ -93,6 +93,36 @@ pub enum LibraryIntent {
     ClearHistory,
 }
 
+/// One signed-in social mutation raised by the shell. The binary drains these
+/// and signs/posts them with the persisted TikTok session cookies and
+/// `tt_csrf_token`. The local library mutation is always queued alongside as
+/// the offline fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SocialIntent {
+    /// Like or unlike one item on TikTok.
+    Like { aweme_id: String, liked: bool },
+    /// Bookmark or unbookmark one item on TikTok.
+    Bookmark { aweme_id: String, bookmarked: bool },
+    /// Follow or unfollow one account on TikTok.
+    Follow {
+        user_id: String,
+        sec_uid: String,
+        follow: bool,
+    },
+    /// Publish a comment on one item.
+    CommentPublish { aweme_id: String, text: String },
+}
+
+/// One upload-route action raised by the shell. The binary owns the native
+/// file picker and the authenticated upload flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadIntent {
+    /// Open the native MP4 picker.
+    PickFile,
+    /// Upload the chosen MP4 with the caption.
+    Upload { path: String, caption: String },
+}
+
 /// The keyboard presses read once per frame by [`Shell::handle_shortcuts`].
 #[derive(Debug, Clone, Copy, Default)]
 struct ShortcutPresses {
@@ -131,10 +161,14 @@ pub struct CommentThread {
     pub comments: Vec<CommentView>,
 }
 
-/// The public SSR profile header, already mapped by the binary.
+/// The profile header, already mapped by the binary. The first fields come
+/// from the public SSR page; `user_id` and `sec_uid` let authenticated actions
+/// (follow and the video grid) address the account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileView {
     pub handle: String,
+    pub user_id: String,
+    pub sec_uid: String,
     pub nickname: String,
     pub verified: bool,
     pub signature: String,
@@ -282,7 +316,13 @@ impl HeaderAction {
 pub enum HeaderEvent {
     /// Enter in the field or the "Tìm kiếm" button.
     Search(String),
-    /// An icon that needs a session or a Phase 2 service.
+    /// The explicit sign-in button.
+    Login,
+    /// The explicit sign-out button.
+    Logout,
+    /// The header upload action navigates to the upload route.
+    Upload,
+    /// An icon that is not implemented in this shell yet.
     Gated(HeaderAction),
 }
 
@@ -513,6 +553,39 @@ pub struct Shell {
     pub comments_error: Option<String>,
     /// Real profile header, when loaded from the public SSR page.
     pub profile: Option<ProfileView>,
+    /// Whether a persisted TikTok session is active.
+    signed_in: bool,
+    /// One-shot explicit header/CTA sign-in and sign-out requests.
+    login_requested: bool,
+    logout_requested: bool,
+    /// Authenticated Following feed state.
+    following_feed: Vec<FeedCard>,
+    following_loaded: bool,
+    following_loading: bool,
+    following_more_exhausted: bool,
+    following_error: Option<String>,
+    following_status: Option<String>,
+    following_requested: bool,
+    following_more_requested: bool,
+    /// Authenticated profile video grid state for `profile_videos_for`.
+    profile_videos: Vec<FeedCard>,
+    profile_videos_for: Option<String>,
+    profile_videos_loading: bool,
+    profile_videos_error: Option<String>,
+    profile_videos_request: Option<(String, String)>,
+    /// Accounts followed in this session, keyed by user id (or handle).
+    followed_accounts: HashSet<String>,
+    /// Pending signed-in social mutations drained by the binary.
+    pending_social: Vec<SocialIntent>,
+    /// Draft text of the comment drawer's composer.
+    comment_draft: String,
+    /// Upload route state.
+    upload_path: Option<String>,
+    upload_caption: String,
+    upload_busy: bool,
+    upload_status: Option<String>,
+    upload_error: Option<String>,
+    pending_upload: Vec<UploadIntent>,
     /// Trending suggestions, when loaded from the public suggest route.
     pub suggestions: Vec<SuggestionView>,
     /// Honest failure/gated note for the suggestions request, when it failed.
@@ -806,6 +879,31 @@ impl Shell {
             comment_thread: None,
             comments_error: None,
             profile: None,
+            signed_in: false,
+            login_requested: false,
+            logout_requested: false,
+            following_feed: Vec::new(),
+            following_loaded: false,
+            following_loading: false,
+            following_more_exhausted: false,
+            following_error: None,
+            following_status: None,
+            following_requested: false,
+            following_more_requested: false,
+            profile_videos: Vec::new(),
+            profile_videos_for: None,
+            profile_videos_loading: false,
+            profile_videos_error: None,
+            profile_videos_request: None,
+            followed_accounts: HashSet::new(),
+            pending_social: Vec::new(),
+            comment_draft: String::new(),
+            upload_path: None,
+            upload_caption: String::new(),
+            upload_busy: false,
+            upload_status: None,
+            upload_error: None,
+            pending_upload: Vec::new(),
             suggestions: Vec::new(),
             suggestions_error: None,
             environment: Environment::phase1(),
@@ -1114,6 +1212,340 @@ impl Shell {
         std::mem::take(&mut self.pending_library)
     }
 
+    /// Whether a persisted TikTok session is active.
+    pub fn is_signed_in(&self) -> bool {
+        self.signed_in
+    }
+
+    /// Update the signed-in state from the binary. Signing out clears every
+    /// signed-in surface and raises no network request by itself.
+    pub fn set_signed_in(&mut self, signed: bool) {
+        self.signed_in = signed;
+        self.login_requested = false;
+        self.logout_requested = false;
+        if !signed {
+            self.following_feed.clear();
+            self.following_loaded = false;
+            self.following_loading = false;
+            self.following_more_exhausted = false;
+            self.following_error = None;
+            self.following_status = None;
+            self.following_requested = false;
+            self.following_more_requested = false;
+            self.profile_videos.clear();
+            self.profile_videos_for = None;
+            self.profile_videos_loading = false;
+            self.profile_videos_error = None;
+            self.profile_videos_request = None;
+            self.followed_accounts.clear();
+            self.pending_social.clear();
+            self.comment_draft.clear();
+            self.upload_path = None;
+            self.upload_caption.clear();
+            self.upload_busy = false;
+            self.upload_status = None;
+            self.upload_error = None;
+            self.pending_upload.clear();
+        }
+    }
+
+    /// Raise the explicit sign-in request consumed by the binary's WebView login.
+    pub fn request_login(&mut self) {
+        if !self.signed_in {
+            self.login_requested = true;
+        }
+    }
+
+    /// Consume the one-shot sign-in request.
+    pub fn take_login_request(&mut self) -> bool {
+        std::mem::take(&mut self.login_requested)
+    }
+
+    /// Consume the one-shot sign-out request.
+    pub fn take_logout_request(&mut self) -> bool {
+        std::mem::take(&mut self.logout_requested)
+    }
+
+    /// Drain signed-in social mutations raised since the last call.
+    pub fn take_social_intents(&mut self) -> Vec<SocialIntent> {
+        std::mem::take(&mut self.pending_social)
+    }
+
+    /// Drain upload-route actions raised since the last call.
+    pub fn take_upload_intents(&mut self) -> Vec<UploadIntent> {
+        std::mem::take(&mut self.pending_upload)
+    }
+
+    /// The loaded authenticated Following feed cards.
+    pub fn following_feed(&self) -> &[FeedCard] {
+        &self.following_feed
+    }
+
+    /// Consume the one-shot initial Following feed request.
+    pub fn take_following_request(&mut self) -> bool {
+        std::mem::take(&mut self.following_requested)
+    }
+
+    /// Consume the one-shot Following "load more" request.
+    pub fn take_following_more_request(&mut self) -> bool {
+        std::mem::take(&mut self.following_more_requested)
+    }
+
+    /// Mark the Following request in flight (suppresses auto-retry and clears
+    /// stale error/status labels).
+    pub fn set_following_loading(&mut self, loading: bool) {
+        self.following_loading = loading;
+        if loading {
+            self.following_error = None;
+            self.following_status = None;
+        }
+    }
+
+    /// Install the first page of the authenticated Following feed.
+    pub fn set_following_feed(&mut self, cards: Vec<FeedCard>, has_more: bool) {
+        self.following_feed = cards;
+        self.following_loaded = true;
+        self.following_loading = false;
+        self.following_error = None;
+        self.following_status = None;
+        self.following_more_exhausted = !has_more;
+        self.following_requested = false;
+        self.following_more_requested = false;
+    }
+
+    /// Append a Following page, dropping ids already shown. Returns how many
+    /// fresh cards were added.
+    pub fn append_following_feed(&mut self, cards: Vec<FeedCard>, has_more: bool) -> usize {
+        let mut added = 0;
+        for card in cards {
+            if card.id.is_empty()
+                || self
+                    .following_feed
+                    .iter()
+                    .any(|existing| existing.id == card.id)
+            {
+                continue;
+            }
+            self.following_feed.push(card);
+            added += 1;
+        }
+        self.following_loaded = true;
+        self.following_loading = false;
+        self.following_more_exhausted = !has_more;
+        self.following_more_requested = false;
+        self.following_error = None;
+        self.following_status = if added == 0 {
+            Some(
+                self.language
+                    .pick(
+                        "Không có video mới trong lần tải này",
+                        "No new videos in this page",
+                    )
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        added
+    }
+
+    /// Record why the Following request failed. With an empty feed the error
+    /// replaces the list and the Retry button clears it; with cards already on
+    /// screen it becomes a status line so the visible feed stays usable.
+    pub fn fail_following(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.following_loading = false;
+        self.following_requested = false;
+        self.following_more_requested = false;
+        self.following_more_exhausted = false;
+        self.following_status = None;
+        if self.following_feed.is_empty() {
+            self.following_loaded = false;
+            self.following_error = Some(message);
+        } else {
+            self.following_error = None;
+            self.following_status = Some(message);
+        }
+    }
+
+    fn retry_following(&mut self) {
+        self.following_error = None;
+        self.following_status = None;
+        self.following_loaded = false;
+        self.following_loading = false;
+        self.following_requested = false;
+    }
+
+    /// The loaded profile video cards.
+    pub fn profile_videos(&self) -> &[FeedCard] {
+        &self.profile_videos
+    }
+
+    /// Consume the one-shot profile video request `(handle, sec_uid)`.
+    pub fn take_profile_videos_request(&mut self) -> Option<(String, String)> {
+        self.profile_videos_request.take()
+    }
+
+    /// Install profile videos for `handle` (ignored when the viewer moved on).
+    pub fn set_profile_videos(&mut self, handle: &str, cards: Vec<FeedCard>) {
+        if self.profile_videos_for.as_deref() != Some(handle) {
+            return;
+        }
+        self.profile_videos = cards;
+        self.profile_videos_loading = false;
+        self.profile_videos_error = None;
+    }
+
+    /// Record why profile videos failed for `handle`.
+    pub fn fail_profile_videos(&mut self, handle: &str, message: impl Into<String>) {
+        if self.profile_videos_for.as_deref() != Some(handle) {
+            return;
+        }
+        self.profile_videos_loading = false;
+        self.profile_videos_error = Some(message.into());
+    }
+
+    fn retry_profile_videos(&mut self, handle: &str) {
+        let Some(profile) = self
+            .profile
+            .as_ref()
+            .filter(|profile| profile.handle.eq_ignore_ascii_case(handle))
+            .cloned()
+        else {
+            return;
+        };
+        if profile.sec_uid.is_empty() {
+            return;
+        }
+        self.profile_videos.clear();
+        self.profile_videos_for = Some(handle.to_owned());
+        self.profile_videos_loading = true;
+        self.profile_videos_error = None;
+        self.profile_videos_request = Some((handle.to_owned(), profile.sec_uid));
+    }
+
+    /// Install the selected MP4 path from the native file picker.
+    pub fn set_upload_path(&mut self, path: impl Into<String>) {
+        self.upload_path = Some(path.into());
+        self.upload_error = None;
+        self.upload_status = None;
+    }
+
+    /// Mark the upload worker busy/idle.
+    pub fn set_upload_busy(&mut self, busy: bool) {
+        self.upload_busy = busy;
+        if busy {
+            self.upload_error = None;
+            self.upload_status = None;
+        }
+    }
+
+    /// Report a completed upload.
+    pub fn set_upload_status(&mut self, message: impl Into<String>) {
+        self.upload_busy = false;
+        self.upload_error = None;
+        self.upload_status = Some(message.into());
+    }
+
+    /// Report a failed upload.
+    pub fn set_upload_error(&mut self, message: impl Into<String>) {
+        self.upload_busy = false;
+        self.upload_status = None;
+        self.upload_error = Some(message.into());
+    }
+
+    fn submit_comment(&mut self, aweme_id: &str) {
+        if !self.signed_in {
+            self.request_login();
+            return;
+        }
+        let text = self.comment_draft.trim().to_owned();
+        if text.is_empty() || text.chars().count() > 2400 {
+            return;
+        }
+        self.comment_draft.clear();
+        self.pending_social.push(SocialIntent::CommentPublish {
+            aweme_id: aweme_id.to_owned(),
+            text,
+        });
+        self.status_message = Some(
+            self.language
+                .pick("Đang gửi bình luận...", "Publishing comment...")
+                .to_owned(),
+        );
+    }
+
+    fn pick_upload_file(&mut self) {
+        self.pending_upload.push(UploadIntent::PickFile);
+    }
+
+    fn submit_upload(&mut self) {
+        if !self.signed_in || self.upload_busy {
+            return;
+        }
+        let Some(path) = self.upload_path.clone() else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        self.pending_upload.push(UploadIntent::Upload {
+            path,
+            caption: self.upload_caption.trim().to_owned(),
+        });
+    }
+
+    fn toggle_follow_profile(&mut self, handle: &str) {
+        if !self.signed_in {
+            self.request_login();
+            return;
+        }
+        let Some(profile) = self
+            .profile
+            .as_ref()
+            .filter(|profile| profile.handle.eq_ignore_ascii_case(handle))
+            .cloned()
+        else {
+            return;
+        };
+        if profile.user_id.is_empty() && profile.sec_uid.is_empty() {
+            return;
+        }
+        let key = if profile.user_id.is_empty() {
+            profile.sec_uid.clone()
+        } else {
+            profile.user_id.clone()
+        };
+        let follow = if self.followed_accounts.contains(&key) {
+            self.followed_accounts.remove(&key);
+            false
+        } else {
+            self.followed_accounts.insert(key);
+            true
+        };
+        self.pending_social.push(SocialIntent::Follow {
+            user_id: profile.user_id,
+            sec_uid: profile.sec_uid,
+            follow,
+        });
+        self.status_message = Some(match self.language {
+            Language::Vi => {
+                if follow {
+                    format!("Đang theo dõi @{handle}")
+                } else {
+                    format!("Đã bỏ theo dõi @{handle}")
+                }
+            }
+            Language::En => {
+                if follow {
+                    format!("Following @{handle}")
+                } else {
+                    format!("Unfollowed @{handle}")
+                }
+            }
+        });
+    }
+
     /// Give one feed item its real decoded cover pixels. The next frame
     /// rebuilds that item's texture and ambient accent from the image; the
     /// deterministic placeholder stays the fallback when no cover is set.
@@ -1305,22 +1737,25 @@ impl Shell {
         if !liked {
             self.library_liked.retain(|item| item.card.id != card.id);
         }
-        self.status_message = Some(match self.language {
-            Language::Vi => {
-                if liked {
-                    "Đã thích (chỉ lưu trên thiết bị)".to_owned()
-                } else {
-                    "Đã bỏ thích (chỉ lưu trên thiết bị)".to_owned()
-                }
+        let signed_in = self.signed_in;
+        self.status_message = Some(match (self.language, signed_in, liked) {
+            (Language::Vi, true, true) => "Đã thích (lưu cục bộ + đồng bộ máy chủ)".to_owned(),
+            (Language::Vi, true, false) => "Đã bỏ thích (lưu cục bộ + đồng bộ máy chủ)".to_owned(),
+            (Language::Vi, false, true) => "Đã thích (chỉ lưu trên thiết bị)".to_owned(),
+            (Language::Vi, false, false) => "Đã bỏ thích (chỉ lưu trên thiết bị)".to_owned(),
+            (Language::En, true, true) => "Liked (saved locally + synced to server)".to_owned(),
+            (Language::En, true, false) => {
+                "Like removed (saved locally + synced to server)".to_owned()
             }
-            Language::En => {
-                if liked {
-                    "Liked (local only)".to_owned()
-                } else {
-                    "Like removed (local only)".to_owned()
-                }
-            }
+            (Language::En, false, true) => "Liked (local only)".to_owned(),
+            (Language::En, false, false) => "Like removed (local only)".to_owned(),
         });
+        if signed_in {
+            self.pending_social.push(SocialIntent::Like {
+                aweme_id: card.id.clone(),
+                liked,
+            });
+        }
         self.pending_library
             .push(LibraryIntent::SetLiked { card, liked });
     }
@@ -1344,22 +1779,25 @@ impl Shell {
         if !bookmarked {
             self.library_saved.retain(|item| item.card.id != card.id);
         }
-        self.status_message = Some(match self.language {
-            Language::Vi => {
-                if bookmarked {
-                    "Đã lưu (chỉ lưu trên thiết bị)".to_owned()
-                } else {
-                    "Đã bỏ lưu (chỉ lưu trên thiết bị)".to_owned()
-                }
+        let signed_in = self.signed_in;
+        self.status_message = Some(match (self.language, signed_in, bookmarked) {
+            (Language::Vi, true, true) => "Đã lưu (lưu cục bộ + đồng bộ máy chủ)".to_owned(),
+            (Language::Vi, true, false) => "Đã bỏ lưu (lưu cục bộ + đồng bộ máy chủ)".to_owned(),
+            (Language::Vi, false, true) => "Đã lưu (chỉ lưu trên thiết bị)".to_owned(),
+            (Language::Vi, false, false) => "Đã bỏ lưu (chỉ lưu trên thiết bị)".to_owned(),
+            (Language::En, true, true) => "Saved (saved locally + synced to server)".to_owned(),
+            (Language::En, true, false) => {
+                "Save removed (saved locally + synced to server)".to_owned()
             }
-            Language::En => {
-                if bookmarked {
-                    "Saved (local only)".to_owned()
-                } else {
-                    "Save removed (local only)".to_owned()
-                }
-            }
+            (Language::En, false, true) => "Saved (local only)".to_owned(),
+            (Language::En, false, false) => "Save removed (local only)".to_owned(),
         });
+        if signed_in {
+            self.pending_social.push(SocialIntent::Bookmark {
+                aweme_id: card.id.clone(),
+                bookmarked,
+            });
+        }
         self.pending_library
             .push(LibraryIntent::SetBookmarked { card, bookmarked });
     }
@@ -1559,6 +1997,7 @@ impl Shell {
                     Route::Search(query) => self.search_view(ui, &query),
                     Route::Saved => self.saved_view(ui),
                     Route::Settings => self.settings_view(ui),
+                    Route::Upload => self.upload_view(ui),
                     Route::NotFound => self.not_found_view(ui),
                 }
             });
@@ -2170,12 +2609,28 @@ impl Shell {
                 });
 
                 ui.add_space(6.0);
-                widgets::login_button(
-                    ui,
-                    &theme,
-                    l.pick("Đăng nhập", "Log in"),
-                    l.pick("Chưa khả dụng ở giai đoạn 1", "Not available in Phase 1"),
-                );
+                let (login_label, login_tip, login_event) = if self.signed_in {
+                    (
+                        l.pick("Đăng xuất", "Log out"),
+                        l.pick(
+                            "Đăng xuất và xóa cookie phiên đã lưu khỏi thiết bị",
+                            "Log out and remove the persisted session cookies from this device",
+                        ),
+                        HeaderEvent::Logout,
+                    )
+                } else {
+                    (
+                        l.pick("Đăng nhập", "Log in"),
+                        l.pick(
+                            "Mở cửa sổ đăng nhập TikTok riêng tư",
+                            "Open the isolated TikTok sign-in window",
+                        ),
+                        HeaderEvent::Login,
+                    )
+                };
+                if widgets::login_button(ui, &theme, login_label, login_tip).clicked() {
+                    events.push(login_event);
+                }
 
                 ui.add_space(8.0);
                 let available = ui.available_width().max(0.0);
@@ -2233,7 +2688,11 @@ impl Shell {
                         action.badge(),
                     );
                     if response.clicked() {
-                        events.push(HeaderEvent::Gated(*action));
+                        events.push(if *action == HeaderAction::Upload {
+                            HeaderEvent::Upload
+                        } else {
+                            HeaderEvent::Gated(*action)
+                        });
                     }
                     response.on_hover_text(action.label(l));
                 }
@@ -2250,12 +2709,19 @@ impl Shell {
                 self.search_query = query.clone();
                 self.navigate(Route::Search(query));
             }
+            HeaderEvent::Login => self.request_login(),
+            HeaderEvent::Logout => {
+                if self.signed_in {
+                    self.logout_requested = true;
+                }
+            }
+            HeaderEvent::Upload => self.navigate(Route::Upload),
             HeaderEvent::Gated(action) => {
                 let language = self.language;
                 let label = action.label(language);
                 self.status_message = Some(match language {
-                    Language::Vi => format!("{label} chưa khả dụng ở giai đoạn 1"),
-                    Language::En => format!("{label} is not available in Phase 1"),
+                    Language::Vi => format!("{label} chưa khả dụng trong bản này"),
+                    Language::En => format!("{label} is not available in this build"),
                 });
             }
         }
@@ -2410,11 +2876,15 @@ impl Shell {
                     if expanded {
                         let version = match l {
                             Language::Vi => {
-                                format!("v{} · giai đoạn 7", self.environment.version)
+                                format!("v{} · giai đoạn 8", self.environment.version)
                             }
-                            Language::En => format!("v{} · phase 7", self.environment.version),
+                            Language::En => format!("v{} · phase 8", self.environment.version),
                         };
-                        let session = l.pick("Phiên ẩn danh", "Anonymous session");
+                        let session = if self.signed_in {
+                            l.pick("Đã đăng nhập", "Signed in")
+                        } else {
+                            l.pick("Phiên ẩn danh", "Anonymous session")
+                        };
                         ui.add(
                             egui::Label::new(
                                 RichText::new(session)
@@ -2434,9 +2904,13 @@ impl Shell {
                     } else {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(l.pick("Ẩn danh", "Anon"))
-                                    .size(12.0)
-                                    .color(theme.colours.text_secondary),
+                                RichText::new(if self.signed_in {
+                                    l.pick("Đã ĐN", "Signed")
+                                } else {
+                                    l.pick("Ẩn danh", "Anon")
+                                })
+                                .size(12.0)
+                                .color(theme.colours.text_secondary),
                             )
                             .truncate(),
                         );
@@ -2518,9 +2992,9 @@ impl Shell {
                 ui.label(
                     RichText::new(match l {
                         Language::Vi => {
-                            format!("v{} · giai đoạn 7", self.environment.version)
+                            format!("v{} · giai đoạn 8", self.environment.version)
                         }
-                        Language::En => format!("v{} · phase 7", self.environment.version),
+                        Language::En => format!("v{} · phase 8", self.environment.version),
                     })
                     .size(12.0)
                     .color(theme.colours.text_secondary),
@@ -3227,10 +3701,17 @@ impl Shell {
                     bookmarked,
                     "",
                 );
-                let bookmark = bookmark.on_hover_text(l.pick(
-                    "Lưu cục bộ trên thiết bị (không đồng bộ máy chủ)",
-                    "Save locally on this device (no server sync)",
-                ));
+                let bookmark = bookmark.on_hover_text(if self.signed_in {
+                    l.pick(
+                        "Lưu lên máy chủ và thiết bị",
+                        "Save to the server and this device",
+                    )
+                } else {
+                    l.pick(
+                        "Lưu cục bộ trên thiết bị (đăng nhập để đồng bộ máy chủ)",
+                        "Save locally on this device (sign in to sync with the server)",
+                    )
+                });
                 if bookmark.clicked() {
                     self.toggle_bookmark();
                 }
@@ -3259,10 +3740,17 @@ impl Shell {
                     liked,
                     "",
                 );
-                let like = like.on_hover_text(l.pick(
-                    "Thích cục bộ trên thiết bị (không đồng bộ máy chủ)",
-                    "Like locally on this device (no server sync)",
-                ));
+                let like = like.on_hover_text(if self.signed_in {
+                    l.pick(
+                        "Thích trên máy chủ và thiết bị",
+                        "Like on the server and this device",
+                    )
+                } else {
+                    l.pick(
+                        "Thích cục bộ trên thiết bị (đăng nhập để đồng bộ máy chủ)",
+                        "Like locally on this device (sign in to sync with the server)",
+                    )
+                });
                 if like.clicked() {
                     self.toggle_like();
                 }
@@ -3298,8 +3786,16 @@ impl Shell {
                     ],
                     plus,
                 );
-                ui.interact(badge, ui.scope_id().with("follow-badge"), Sense::hover())
-                    .on_hover_text(l.pick("Đăng nhập để theo dõi", "Sign in to follow"));
+                let badge_response =
+                    ui.interact(badge, ui.scope_id().with("follow-badge"), Sense::click());
+                if badge_response.clicked() {
+                    self.navigate(Route::Profile(card.author_handle.clone()));
+                }
+                badge_response.on_hover_text(if self.signed_in {
+                    l.pick("Mở hồ sơ để theo dõi", "Open the profile to follow")
+                } else {
+                    l.pick("Đăng nhập để theo dõi", "Sign in to follow")
+                });
             },
         );
 
@@ -3588,6 +4084,9 @@ impl Shell {
             color::mix(theme.colours.bg_elevated, theme.colours.bg_base, 0.12),
         );
         let inner = rect.shrink(14.0);
+        let signed_in = self.signed_in;
+        let mut submit_comment = false;
+        let mut login_requested = false;
         let thread = self
             .comment_thread
             .clone()
@@ -3739,21 +4238,55 @@ impl Shell {
                     );
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    let state = self.state(Capability::CommentPublish);
-                    widgets::capability_panel(
-                        ui,
-                        theme,
-                        l,
-                        state,
-                        l.pick("Thêm bình luận", "Add a comment"),
-                        l.pick(
-                            "Đăng nhập trên tiktok.com để bình luận. Client này không bao giờ thu thập thông tin đăng nhập.",
-                            "Sign in on tiktok.com to comment. This client never collects credentials.",
-                        ),
-                    );
+                    if signed_in {
+                        let send_label = l.pick("Gửi", "Send");
+                        ui.horizontal(|ui| {
+                            let input = egui::TextEdit::singleline(&mut self.comment_draft)
+                                .id(egui::Id::unique(("comment-draft", &card.id)))
+                                .hint_text(l.pick("Thêm bình luận...", "Add a comment..."))
+                                .desired_width((ui.available_width() - 96.0).max(100.0))
+                                .margin(egui::Margin::symmetric(8, 4));
+                            let response = ui.add(input);
+                            widgets::focus_ring(ui, theme, &response);
+                            let can_send = !self.comment_draft.trim().is_empty();
+                            ui.add_enabled_ui(can_send, |ui| {
+                                if widgets::button(ui, theme, send_label).clicked() {
+                                    submit_comment = true;
+                                }
+                            });
+                        });
+                    } else {
+                        if widgets::login_button(
+                            ui,
+                            theme,
+                            l.pick("Đăng nhập để bình luận", "Sign in to comment"),
+                            l.pick(
+                                "Mở cửa sổ đăng nhập TikTok riêng tư",
+                                "Open the isolated TikTok sign-in window",
+                            ),
+                        )
+                        .clicked()
+                        {
+                            login_requested = true;
+                        }
+                        widgets::hint(
+                            ui,
+                            theme,
+                            l.pick(
+                                "Đăng nhập trên cửa sổ TikTok riêng tư để bình luận. Client không thu thập mật khẩu.",
+                                "Sign in through the isolated TikTok window to comment. The client never collects passwords.",
+                            ),
+                        );
+                    }
                 });
             },
         );
+        if submit_comment {
+            self.submit_comment(&card.id);
+        }
+        if login_requested {
+            self.request_login();
+        }
     }
 
     fn explore_view(&mut self, ui: &mut Ui) {
@@ -3826,236 +4359,695 @@ impl Shell {
     fn following_view(&mut self, ui: &mut Ui) {
         let theme = self.theme.clone();
         let l = self.language;
-        ui.add_space(theme.space.s6);
-        widgets::section_title(ui, &theme, l.route_title(&Route::Following));
-        widgets::hint(
-            ui,
-            &theme,
-            l.pick(
-                "Feed theo dõi cần tài khoản. Shell hiển thị trạng thái thay vì danh sách trống hỏng.",
-                "A following feed needs an account. The shell shows the state instead of an empty, broken list.",
-            ),
-        );
-        ui.add_space(theme.space.s4);
-        widgets::capability_panel(
-            ui,
-            &theme,
-            l,
-            self.state(Capability::FollowingFeed),
-            l.pick(
-                "Đăng nhập để xem người bạn theo dõi",
-                "Sign in to see who you follow",
-            ),
-            l.pick(
-                "Client không có phiên và không lưu thông tin đăng nhập. Đăng nhập hoãn tới giai đoạn 8.",
-                "The client has no session and no credential store. Sign-in stays deferred to Phase 8.",
-            ),
-        );
-        ui.add_space(theme.space.s4);
-        widgets::capability_panel(
-            ui,
-            &theme,
-            l,
-            self.state(Capability::AnonymousSession),
-            l.pick(
-                "Phiên ẩn danh đang hoạt động",
-                "Anonymous session is active",
-            ),
-            l.pick(
-                "Bạn có thể duyệt mẫu fixture công khai và điều hướng mà không cần tài khoản.",
-                "You can browse the public fixture sample and use navigation without an account.",
-            ),
-        );
+        let signed_in = self.signed_in;
+        let mut request_login = false;
+        let mut retry = false;
+        let mut load_more = false;
+        let mut open_item: Option<String> = None;
+
+        if signed_in
+            && !self.following_loaded
+            && !self.following_loading
+            && self.following_error.is_none()
+        {
+            self.following_requested = true;
+            self.following_loading = true;
+        }
+        let loading = self.following_loading;
+        let exhausted = self.following_more_exhausted;
+        let loaded = self.following_loaded;
+        let error = self.following_error.clone();
+        let status = self.following_status.clone();
+        let cards = self.following_feed.clone();
+
+        egui::ScrollArea::vertical()
+            .id_salt("following-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(theme.space.s6);
+                widgets::section_title(ui, &theme, l.route_title(&Route::Following));
+                if !signed_in {
+                    widgets::hint(
+                        ui,
+                        &theme,
+                        l.pick(
+                            "Feed theo dõi cần tài khoản TikTok. Đăng nhập bằng cửa sổ riêng tư để xem video từ những người bạn theo dõi.",
+                            "The Following feed needs a TikTok account. Sign in through the isolated window to see videos from people you follow.",
+                        ),
+                    );
+                    ui.add_space(theme.space.s4);
+                    if widgets::login_button(
+                        ui,
+                        &theme,
+                        l.pick("Đăng nhập để xem Following", "Sign in to view Following"),
+                        l.pick(
+                            "Mở cửa sổ đăng nhập TikTok riêng tư",
+                            "Open the isolated TikTok sign-in window",
+                        ),
+                    )
+                    .clicked()
+                    {
+                        request_login = true;
+                    }
+                    ui.add_space(theme.space.s4);
+                    widgets::capability_panel(
+                        ui,
+                        &theme,
+                        l,
+                        self.state(Capability::AnonymousSession),
+                        l.pick(
+                            "Phiên ẩn danh đang hoạt động",
+                            "Anonymous session is active",
+                        ),
+                        l.pick(
+                            "Bạn có thể duyệt mẫu fixture công khai và điều hướng mà không cần tài khoản.",
+                            "You can browse the public fixture sample and use navigation without an account.",
+                        ),
+                    );
+                    return;
+                }
+
+                widgets::hint(
+                    ui,
+                    &theme,
+                    l.pick(
+                        "Video từ những tài khoản bạn theo dõi, tải qua phiên đã lưu trên thiết bị.",
+                        "Videos from accounts you follow, loaded through the session persisted on this device.",
+                    ),
+                );
+                ui.add_space(theme.space.s4);
+
+                if cards.is_empty() {
+                    if loading {
+                        widgets::empty_state(
+                            ui,
+                            &theme,
+                            l.pick("Đang tải Following...", "Loading Following..."),
+                            l.pick(
+                                "Đang lấy trang đầu tiên từ TikTok.",
+                                "Fetching the first page from TikTok.",
+                            ),
+                        );
+                    } else if let Some(error) = &error {
+                        widgets::empty_state(
+                            ui,
+                            &theme,
+                            l.pick("Không tải được Following", "Could not load Following"),
+                            error,
+                        );
+                        if widgets::button(ui, &theme, l.pick("Thử lại", "Retry")).clicked() {
+                            retry = true;
+                        }
+                    } else if loaded {
+                        widgets::empty_state(
+                            ui,
+                            &theme,
+                            l.pick("Chưa có video nào để hiển thị", "No videos to show yet"),
+                            l.pick(
+                                "Tài khoản bạn theo dõi chưa có video mới trong lần tải này.",
+                                "Accounts you follow have no new videos in this load.",
+                            ),
+                        );
+                    }
+                    return;
+                }
+
+                if let Some(status) = &status {
+                    widgets::hint(ui, &theme, status);
+                    ui.add_space(theme.space.s2);
+                }
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for card in &cards {
+                    let stats = format!(
+                        "@{} · {} {} · {} {}",
+                        card.author_handle,
+                        widgets::format_count(card.likes),
+                        l.pick("thích", "likes"),
+                        widgets::format_count(card.comments),
+                        l.pick("bình luận", "comments")
+                    );
+                    let response =
+                        widgets::list_row(ui, &theme, &card.caption, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&card.caption)
+                                        .font(crate::theme::medium(theme.type_.body))
+                                        .color(theme.colours.text_primary),
+                                )
+                                .truncate(),
+                            );
+                            ui.label(
+                                RichText::new(&stats)
+                                    .size(theme.type_.count)
+                                    .color(theme.colours.text_secondary),
+                            );
+                        });
+                    if response.clicked() {
+                        open_item = Some(card.id.clone());
+                    }
+                }
+                ui.add_space(theme.space.s4);
+                if exhausted {
+                    widgets::hint(
+                        ui,
+                        &theme,
+                        l.pick(
+                            "Đã tải hết video Following.",
+                            "All Following videos are loaded.",
+                        ),
+                    );
+                } else {
+                    ui.add_enabled_ui(!loading, |ui| {
+                        let label = if loading {
+                            l.pick("Đang tải thêm...", "Loading more...")
+                        } else {
+                            l.pick("Tải thêm", "Load more")
+                        };
+                        if widgets::button(ui, &theme, label).clicked() {
+                            load_more = true;
+                        }
+                    });
+                }
+            });
+
+        if request_login {
+            self.request_login();
+        }
+        if retry {
+            self.retry_following();
+        }
+        if load_more && !self.following_loading && !self.following_more_exhausted {
+            self.following_more_requested = true;
+            self.following_loading = true;
+            self.following_error = None;
+            self.following_status = None;
+        }
+        if let Some(id) = open_item {
+            if self.feed.iter().any(|card| card.id == id) {
+                self.navigate(Route::Item(id));
+            } else {
+                self.status_message = Some(match l {
+                    Language::Vi => format!("Video {id} không có trong feed hiện tại"),
+                    Language::En => format!("Video {id} is not in the current feed"),
+                });
+            }
+        }
     }
 
     fn profile_view(&mut self, ui: &mut Ui, handle: &str) {
         let theme = self.theme.clone();
         let l = self.language;
+        let signed_in = self.signed_in;
         let profile = self
             .profile
             .as_ref()
             .filter(|profile| profile.handle.eq_ignore_ascii_case(handle))
             .cloned();
-        ui.add_space(theme.space.s6);
-        ui.horizontal(|ui| {
-            widgets::avatar(ui, &theme, handle, handle, 96.0);
-            ui.add_space(theme.space.s4);
-            ui.vertical(|ui| {
-                let title = match &profile {
-                    Some(profile) if !profile.nickname.trim().is_empty() => {
-                        format!("{} (@{handle})", profile.nickname.trim())
-                    }
-                    _ => format!("@{handle}"),
-                };
+
+        if signed_in
+            && let Some(profile) = &profile
+            && !profile.sec_uid.is_empty()
+            && self.profile_videos_for.as_deref() != Some(handle)
+        {
+            self.profile_videos.clear();
+            self.profile_videos_for = Some(handle.to_owned());
+            self.profile_videos_loading = true;
+            self.profile_videos_error = None;
+            self.profile_videos_request = Some((handle.to_owned(), profile.sec_uid.clone()));
+        }
+
+        let videos_for_handle = self.profile_videos_for.as_deref() == Some(handle);
+        let videos_loading = videos_for_handle && self.profile_videos_loading;
+        let videos_error = if videos_for_handle {
+            self.profile_videos_error.clone()
+        } else {
+            None
+        };
+        let videos = if videos_for_handle {
+            self.profile_videos.clone()
+        } else {
+            Vec::new()
+        };
+        let follow_key = profile
+            .as_ref()
+            .map(|profile| {
+                if profile.user_id.is_empty() {
+                    profile.sec_uid.clone()
+                } else {
+                    profile.user_id.clone()
+                }
+            })
+            .unwrap_or_default();
+        let followed = !follow_key.is_empty() && self.followed_accounts.contains(&follow_key);
+
+        let mut request_login = false;
+        let mut toggle_follow = false;
+        let mut retry_videos = false;
+        let mut open_item: Option<String> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("profile-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(theme.space.s6);
                 ui.horizontal(|ui| {
-                    widgets::section_title(ui, &theme, &title);
-                    if let Some(profile) = &profile
-                        && profile.verified
-                    {
-                        let verified_bg = color::mix(
-                            theme.colours.bg_elevated,
-                            theme.colours.success,
-                            0.25,
-                        );
-                        let _ = widgets::pill(
+                    widgets::avatar(ui, &theme, handle, handle, 96.0);
+                    ui.add_space(theme.space.s4);
+                    ui.vertical(|ui| {
+                        let title = match &profile {
+                            Some(profile) if !profile.nickname.trim().is_empty() => {
+                                format!("{} (@{handle})", profile.nickname.trim())
+                            }
+                            _ => format!("@{handle}"),
+                        };
+                        ui.horizontal(|ui| {
+                            widgets::section_title(ui, &theme, &title);
+                            if let Some(profile) = &profile
+                                && profile.verified
+                            {
+                                let verified_bg = color::mix(
+                                    theme.colours.bg_elevated,
+                                    theme.colours.success,
+                                    0.25,
+                                );
+                                let _ = widgets::pill(
+                                    ui,
+                                    &theme,
+                                    l.pick("Đã xác minh", "Verified"),
+                                    color::readable_text(verified_bg),
+                                    verified_bg,
+                                );
+                            }
+                        });
+                        if let Some(profile) = &profile {
+                            if !profile.signature.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(profile.signature.trim())
+                                        .size(theme.type_.caption)
+                                        .color(theme.colours.text_secondary),
+                                );
+                            }
+                            widgets::hint(
+                                ui,
+                                &theme,
+                                if signed_in {
+                                    l.pick(
+                                        "Tiêu đề hồ sơ từ phiên TikTok đã lưu · oEmbed đã phân tích",
+                                        "Profile header from the persisted TikTok session · oEmbed parsed",
+                                    )
+                                } else {
+                                    l.pick(
+                                        "Tiêu đề công khai từ trang SSR ẩn danh · oEmbed đã phân tích",
+                                        "Public header from the anonymous SSR page · oEmbed parsed",
+                                    )
+                                },
+                            );
+                            ui.horizontal(|ui| {
+                                for (label, value) in [
+                                    (
+                                        l.pick("Đang theo dõi", "Following"),
+                                        widgets::format_count(profile.following),
+                                    ),
+                                    (
+                                        l.pick("Người theo dõi", "Followers"),
+                                        widgets::format_count(profile.followers),
+                                    ),
+                                    (
+                                        l.pick("Lượt thích", "Likes"),
+                                        widgets::format_count(profile.likes),
+                                    ),
+                                    (
+                                        l.pick("Video", "Videos"),
+                                        widgets::format_count(profile.videos),
+                                    ),
+                                ] {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(value)
+                                                .size(theme.type_.author)
+                                                .strong()
+                                                .color(theme.colours.text_primary),
+                                        );
+                                        ui.label(
+                                            RichText::new(label)
+                                                .size(theme.type_.count)
+                                                .color(theme.colours.text_tertiary),
+                                        );
+                                    });
+                                    ui.add_space(theme.space.s4);
+                                }
+                            });
+                        } else {
+                            widgets::hint(
+                                ui,
+                                &theme,
+                                l.pick(
+                                    "Chưa tải hồ sơ công khai cho tài khoản này · chỉ có handle từ mục",
+                                    "Public profile not loaded for this account · only the handle from the item",
+                                ),
+                            );
+                            ui.horizontal(|ui| {
+                                for (label, value) in [
+                                    (l.pick("Đang theo dõi", "Following"), "—"),
+                                    (l.pick("Người theo dõi", "Followers"), "—"),
+                                    (l.pick("Lượt thích", "Likes"), "—"),
+                                ] {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(value)
+                                                .size(theme.type_.author)
+                                                .strong()
+                                                .color(theme.colours.text_primary),
+                                        );
+                                        ui.label(
+                                            RichText::new(label)
+                                                .size(theme.type_.count)
+                                                .color(theme.colours.text_tertiary),
+                                        );
+                                    });
+                                    ui.add_space(theme.space.s4);
+                                }
+                            });
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if signed_in {
+                            let can_follow = profile.as_ref().is_some_and(|profile| {
+                                !profile.user_id.is_empty() || !profile.sec_uid.is_empty()
+                            });
+                            let response =
+                                widgets::button(ui, &theme, l.follow(followed && can_follow));
+                            if !can_follow {
+                                response.on_hover_text(l.pick(
+                                    "Chưa tải được hồ sơ để theo dõi",
+                                    "The profile is not loaded yet",
+                                ));
+                            } else if response.clicked() {
+                                toggle_follow = true;
+                            }
+                        } else if widgets::login_button(
                             ui,
                             &theme,
-                            l.pick("Đã xác minh", "Verified"),
-                            color::readable_text(verified_bg),
-                            verified_bg,
-                        );
+                            l.pick("Đăng nhập để theo dõi", "Sign in to follow"),
+                            l.pick(
+                                "Mở cửa sổ đăng nhập TikTok riêng tư",
+                                "Open the isolated TikTok sign-in window",
+                            ),
+                        )
+                        .clicked()
+                        {
+                            request_login = true;
+                        }
+                    });
+                });
+                ui.add_space(theme.space.s6);
+                ui.horizontal(|ui| {
+                    for (icon, label, route) in [
+                        (
+                            widgets::Icon::Play,
+                            l.pick("Video", "Videos"),
+                            Route::Profile(handle.to_owned()),
+                        ),
+                        (
+                            widgets::Icon::Heart,
+                            l.pick("Đã thích", "Liked"),
+                            Route::Profile(handle.to_owned()),
+                        ),
+                        (
+                            widgets::Icon::Repeat,
+                            l.pick("Đăng lại", "Reposts"),
+                            Route::Profile(handle.to_owned()),
+                        ),
+                    ] {
+                        let active =
+                            std::mem::discriminant(&self.route) == std::mem::discriminant(&route);
+                        let response =
+                            widgets::nav_button(ui, &theme, Some(icon), label, active, true);
+                        if response.clicked() {
+                            self.navigate(route);
+                        }
                     }
                 });
-                if let Some(profile) = &profile {
-                    if !profile.signature.trim().is_empty() {
-                        ui.label(
-                            RichText::new(profile.signature.trim())
-                                .size(theme.type_.caption)
-                                .color(theme.colours.text_secondary),
+                ui.add_space(theme.space.s3);
+
+                if !signed_in {
+                    widgets::empty_state(
+                        ui,
+                        &theme,
+                        l.pick(
+                            "Đăng nhập để xem video của hồ sơ",
+                            "Sign in to see this profile's videos",
+                        ),
+                        l.pick(
+                            "Lưới video hồ sơ được tải qua endpoint có phiên. Đăng nhập bằng cửa sổ TikTok riêng tư để xem danh sách.",
+                            "The profile video grid loads through the authenticated endpoint. Sign in through the isolated TikTok window to see the list.",
+                        ),
+                    );
+                } else if profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.sec_uid.is_empty())
+                {
+                    widgets::hint(
+                        ui,
+                        &theme,
+                        l.pick(
+                            "Hồ sơ này chưa có sec_uid; không thể tải lưới video.",
+                            "This profile has no sec_uid; the video grid cannot load.",
+                        ),
+                    );
+                } else if profile.is_none() {
+                    widgets::hint(
+                        ui,
+                        &theme,
+                        l.pick(
+                            "Chưa tải được hồ sơ cho tài khoản này.",
+                            "The profile has not loaded for this account yet.",
+                        ),
+                    );
+                } else if videos_loading {
+                    widgets::empty_state(
+                        ui,
+                        &theme,
+                        l.pick(
+                            "Đang tải video của hồ sơ...",
+                            "Loading profile videos...",
+                        ),
+                        l.pick(
+                            "Đang lấy danh sách bài đăng từ TikTok.",
+                            "Fetching the post list from TikTok.",
+                        ),
+                    );
+                } else if let Some(error) = &videos_error {
+                    widgets::empty_state(
+                        ui,
+                        &theme,
+                        l.pick(
+                            "Không tải được video hồ sơ",
+                            "Could not load profile videos",
+                        ),
+                        error,
+                    );
+                    if widgets::button(ui, &theme, l.pick("Thử lại", "Retry")).clicked() {
+                        retry_videos = true;
+                    }
+                } else if videos.is_empty() {
+                    widgets::empty_state(
+                        ui,
+                        &theme,
+                        l.pick("Chưa có video", "No videos yet"),
+                        l.pick(
+                            "Hồ sơ này chưa có video công khai trong lần tải này.",
+                            "This profile has no public videos in this load.",
+                        ),
+                    );
+                } else {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for card in &videos {
+                        let stats = format!(
+                            "@{} · {} {}",
+                            card.author_handle,
+                            widgets::format_count(card.likes),
+                            l.pick("thích", "likes")
                         );
+                        let response =
+                            widgets::list_row(ui, &theme, &card.caption, |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&card.caption)
+                                            .font(crate::theme::medium(theme.type_.body))
+                                            .color(theme.colours.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.label(
+                                    RichText::new(&stats)
+                                        .size(theme.type_.count)
+                                        .color(theme.colours.text_secondary),
+                                );
+                            });
+                        if response.clicked() {
+                            open_item = Some(card.id.clone());
+                        }
+                    }
+                }
+                ui.add_space(theme.space.s4);
+            });
+
+        if request_login {
+            self.request_login();
+        }
+        if toggle_follow {
+            self.toggle_follow_profile(handle);
+        }
+        if retry_videos {
+            self.retry_profile_videos(handle);
+        }
+        if let Some(id) = open_item {
+            if self.feed.iter().any(|card| card.id == id) {
+                self.navigate(Route::Item(id));
+            } else {
+                self.status_message = Some(match l {
+                    Language::Vi => format!("Video {id} không có trong feed hiện tại"),
+                    Language::En => format!("Video {id} is not in the current feed"),
+                });
+            }
+        }
+    }
+
+    fn upload_view(&mut self, ui: &mut Ui) {
+        let theme = self.theme.clone();
+        let l = self.language;
+        let mut request_login = false;
+        let mut pick_file = false;
+        let mut start_upload = false;
+        let path = self.upload_path.clone();
+        let busy = self.upload_busy;
+        let status = self.upload_status.clone();
+        let error = self.upload_error.clone();
+
+        egui::ScrollArea::vertical()
+            .id_salt("upload-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(theme.space.s4);
+                widgets::section_title(ui, &theme, l.route_title(&Route::Upload));
+                widgets::hint(
+                    ui,
+                    &theme,
+                    l.pick(
+                        "Chọn một tệp MP4 rồi đăng lên TikTok bằng phiên đã lưu trên thiết bị.",
+                        "Pick an MP4 file and publish it to TikTok through the session persisted on this device.",
+                    ),
+                );
+                ui.add_space(theme.space.s4);
+                if !self.signed_in {
+                    if widgets::login_button(
+                        ui,
+                        &theme,
+                        l.pick("Đăng nhập để đăng video", "Sign in to upload"),
+                        l.pick(
+                            "Mở cửa sổ đăng nhập TikTok riêng tư",
+                            "Open the isolated TikTok sign-in window",
+                        ),
+                    )
+                    .clicked()
+                    {
+                        request_login = true;
                     }
                     widgets::hint(
                         ui,
                         &theme,
                         l.pick(
-                            "Tiêu đề công khai từ trang SSR ẩn danh · oEmbed đã phân tích",
-                            "Public header from the anonymous SSR page · oEmbed parsed",
+                            "Đăng nhập bằng cửa sổ riêng tư để mở trình chọn tệp MP4 và đăng video.",
+                            "Sign in through the isolated window to open the MP4 picker and upload.",
                         ),
                     );
-                    ui.horizontal(|ui| {
-                        for (label, value) in [
-                            (
-                                l.pick("Đang theo dõi", "Following"),
-                                widgets::format_count(profile.following),
-                            ),
-                            (
-                                l.pick("Người theo dõi", "Followers"),
-                                widgets::format_count(profile.followers),
-                            ),
-                            (
-                                l.pick("Lượt thích", "Likes"),
-                                widgets::format_count(profile.likes),
-                            ),
-                            (
-                                l.pick("Video", "Videos"),
-                                widgets::format_count(profile.videos),
-                            ),
-                        ] {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(value)
-                                        .size(theme.type_.author)
-                                        .strong()
-                                        .color(theme.colours.text_primary),
-                                );
-                                ui.label(
-                                    RichText::new(label)
-                                        .size(theme.type_.count)
-                                        .color(theme.colours.text_tertiary),
-                                );
-                            });
-                            ui.add_space(theme.space.s4);
-                        }
-                    });
-                } else {
+                    return;
+                }
+
+                if widgets::button(ui, &theme, l.pick("Chọn tệp MP4", "Choose MP4 file")).clicked()
+                {
+                    pick_file = true;
+                }
+                ui.add_space(theme.space.s2);
+                match &path {
+                    Some(path) => {
+                        ui.label(
+                            RichText::new(match l {
+                                Language::Vi => format!("Tệp đã chọn: {path}"),
+                                Language::En => format!("Selected file: {path}"),
+                            })
+                            .size(theme.type_.caption)
+                            .color(theme.colours.text_secondary),
+                        );
+                    }
+                    None => {
+                        widgets::hint(ui, &theme, l.pick("Chưa chọn tệp nào.", "No file selected."));
+                    }
+                }
+                ui.add_space(theme.space.s4);
+                widgets::section_title(ui, &theme, l.pick("Chú thích", "Caption"));
+                let editor = egui::TextEdit::multiline(&mut self.upload_caption)
+                    .id(egui::Id::unique("upload-caption"))
+                    .hint_text(l.pick(
+                        "Viết chú thích cho video...",
+                        "Write a caption for the video...",
+                    ))
+                    .desired_rows(3)
+                    .desired_width(380.0)
+                    .margin(egui::Margin::symmetric(8, 6));
+                let response = ui.add(editor);
+                widgets::focus_ring(ui, &theme, &response);
+                ui.add_space(theme.space.s4);
+                let can_upload = !busy && path.as_deref().is_some_and(|value| !value.trim().is_empty());
+                ui.add_enabled_ui(can_upload, |ui| {
+                    if widgets::button(
+                        ui,
+                        &theme,
+                        if busy {
+                            l.pick("Đang đăng video...", "Uploading video...")
+                        } else {
+                            l.pick("Đăng video", "Upload video")
+                        },
+                    )
+                    .clicked()
+                    {
+                        start_upload = true;
+                    }
+                });
+                ui.add_space(theme.space.s3);
+                if busy {
                     widgets::hint(
                         ui,
                         &theme,
-                        l.pick(
-                            "Chưa tải hồ sơ công khai cho tài khoản này · chỉ có handle từ mục",
-                            "Public profile not loaded for this account · only the handle from the item",
-                        ),
+                        l.pick("Đang tải video lên TikTok...", "Uploading the video to TikTok..."),
                     );
-                    ui.horizontal(|ui| {
-                        for (label, value) in [
-                            (l.pick("Đang theo dõi", "Following"), "—"),
-                            (l.pick("Người theo dõi", "Followers"), "—"),
-                            (l.pick("Lượt thích", "Likes"), "—"),
-                        ] {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(value)
-                                        .size(theme.type_.author)
-                                        .strong()
-                                        .color(theme.colours.text_primary),
-                                );
-                                ui.label(
-                                    RichText::new(label)
-                                        .size(theme.type_.count)
-                                        .color(theme.colours.text_tertiary),
-                                );
-                            });
-                            ui.add_space(theme.space.s4);
-                        }
-                    });
                 }
+                if let Some(status) = &status {
+                    widgets::hint(ui, &theme, status);
+                }
+                if let Some(error) = &error {
+                    widgets::empty_state(
+                        ui,
+                        &theme,
+                        l.pick("Đăng video thất bại", "Upload failed"),
+                        error,
+                    );
+                }
+                ui.add_space(theme.space.s4);
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let follow = self.state(Capability::Follow);
-                let button = widgets::button(ui, &theme, l.follow(follow.is_enabled()));
-                if !follow.is_enabled() {
-                    button.on_hover_text(l.state_reason(follow));
-                }
-            });
-        });
-        ui.add_space(theme.space.s6);
-        ui.horizontal(|ui| {
-            for (icon, label, route) in [
-                (
-                    widgets::Icon::Play,
-                    l.pick("Video", "Videos"),
-                    Route::Profile(handle.to_owned()),
-                ),
-                (
-                    widgets::Icon::Heart,
-                    l.pick("Đã thích", "Liked"),
-                    Route::Profile(handle.to_owned()),
-                ),
-                (
-                    widgets::Icon::Repeat,
-                    l.pick("Đăng lại", "Reposts"),
-                    Route::Profile(handle.to_owned()),
-                ),
-            ] {
-                let active = std::mem::discriminant(&self.route) == std::mem::discriminant(&route);
-                let response = widgets::nav_button(ui, &theme, Some(icon), label, active, true);
-                if response.clicked() {
-                    self.navigate(route);
-                }
-            }
-        });
-        ui.add_space(theme.space.s3);
-        widgets::capability_panel(
-            ui,
-            &theme,
-            l,
-            self.state(Capability::ProfileGrid),
-            l.pick("Lưới video", "Video grid"),
-            l.pick(
-                "Lưới cần endpoint hồ sơ có chứng thực. Tab này không phải danh sách hỏng.",
-                "The grid requires the attested profile endpoint. The tab is not a broken list.",
-            ),
-        );
-        ui.add_space(theme.space.s3);
-        let metadata_body = if profile.is_some() {
-            l.pick(
-                "Tiêu đề công khai đã được phân tích từ trang SSR ẩn danh. Metric chi tiết và danh sách video vẫn cần endpoint có chứng thực.",
-                "The public header was parsed from the anonymous SSR page. Detailed metrics and the video list still need the attested endpoint.",
-            )
-        } else {
-            l.pick(
-                "Chưa nạp tiêu đề hồ sơ công khai cho tài khoản này. Route hồ sơ công khai sẵn sàng khi có fixture hoặc lần chạy trực tiếp.",
-                "The public profile header is not loaded for this account. The public profile route is ready when a fixture or live run supplies it.",
-            )
-        };
-        widgets::capability_panel(
-            ui,
-            &theme,
-            l,
-            self.state(Capability::ProfileMetadata),
-            l.pick("Tiêu đề hồ sơ", "Profile header"),
-            metadata_body,
-        );
+
+        if request_login {
+            self.request_login();
+        }
+        if pick_file {
+            self.pick_upload_file();
+        }
+        if start_upload {
+            self.submit_upload();
+        }
     }
 
     fn item_view(&mut self, ui: &mut Ui, id: &str) {
@@ -4654,8 +5646,8 @@ impl Shell {
                     ui,
                     &theme,
                     l.pick(
-                        "Giai đoạn 2 mở các công tắc thiết kế và an toàn. Cài đặt phát lại và quyền riêng tư sẽ đến cùng capability của chúng.",
-                        "Phase 2 exposes the design and safety switches. Playback and privacy settings arrive with their capabilities.",
+                        "Cài đặt giao diện, phiên TikTok và bộ nhớ đệm media trên thiết bị này.",
+                        "Appearance, the TikTok session and the media cache on this device.",
                     ),
                 );
                 ui.add_space(theme.space.s4);
@@ -4748,33 +5740,53 @@ impl Shell {
 
                 widgets::section_title(ui, &theme, l.pick("Phiên", "Session"));
                 ui.horizontal(|ui| {
-                    let anonymous_bg =
-                        color::mix(theme.colours.bg_elevated, theme.colours.success, 0.18);
-                    let gated_bg =
-                        color::mix(theme.colours.bg_elevated, theme.colours.gated, 0.18);
-                    let _ = widgets::pill(
-                        ui,
-                        &theme,
-                        l.pick("Ẩn danh", "Anonymous"),
-                        color::readable_text(anonymous_bg),
-                        anonymous_bg,
+                    let session_bg = color::mix(
+                        theme.colours.bg_elevated,
+                        if self.signed_in {
+                            theme.colours.success
+                        } else {
+                            theme.colours.text_secondary
+                        },
+                        0.18,
                     );
                     let _ = widgets::pill(
                         ui,
                         &theme,
-                        l.pick("Giới hạn quyền", "Access controlled"),
-                        color::readable_text(gated_bg),
-                        gated_bg,
+                        if self.signed_in {
+                            l.pick("Đã đăng nhập", "Signed in")
+                        } else {
+                            l.pick("Ẩn danh", "Anonymous")
+                        },
+                        color::readable_text(session_bg),
+                        session_bg,
+                    );
+                    let cookie_bg = color::mix(
+                        theme.colours.bg_elevated,
+                        theme.colours.accent_brand,
+                        0.18,
+                    );
+                    let _ = widgets::pill(
+                        ui,
+                        &theme,
+                        l.pick("Cookie SQLite cục bộ", "Local SQLite cookies"),
+                        color::readable_text(cookie_bg),
+                        cookie_bg,
                     );
                 });
                 widgets::hint(
                     ui,
                     &theme,
-                    l.pick(
-                        "Duyệt ẩn danh hoạt động. Đăng nhập, like, theo dõi và đăng tải đều bị kiểm soát truy cập. Client không thu thập thông tin đăng nhập và không lưu phiên.",
-                        "Anonymous browsing works. Signing in, liking, following and publishing are access-controlled. \
-                         The client does not collect credentials and does not store a session.",
-                    ),
+                    if self.signed_in {
+                        l.pick(
+                            "Phiên đã đăng nhập được lưu trong SQLite cục bộ. Đăng xuất xóa cookie và quay lại chế độ ẩn danh.",
+                            "The signed-in session is stored in local SQLite. Signing out removes the cookies and returns to anonymous mode.",
+                        )
+                    } else {
+                        l.pick(
+                            "Duyệt ẩn danh hoạt động. Đăng nhập mở cửa sổ WebView2 riêng tư trên tiktok.com; client không thu thập mật khẩu và chỉ lưu cookie phiên sau khi bạn đăng nhập.",
+                            "Anonymous browsing works. Signing in opens an isolated WebView2 window on tiktok.com; the client never collects passwords and stores only the session cookies after you sign in.",
+                        )
+                    },
                 );
                 ui.add_space(theme.space.s2);
                 widgets::capability_panel(
@@ -4782,14 +5794,28 @@ impl Shell {
                     &theme,
                     l,
                     self.state(Capability::SignedInSession),
-                    l.pick(
-                        "Đăng nhập hoãn tới giai đoạn 8",
-                        "Sign-in is deferred to Phase 8",
-                    ),
-                    l.pick(
-                        "ADR-0015 và ADR-0016 vẫn bị hoãn. Bản này không có WebView và không có crate phiên.",
-                        "ADR-0015 and ADR-0016 stay deferred. There is no WebView and no session crate in this build.",
-                    ),
+                    if self.signed_in {
+                        l.pick(
+                            "Phiên đã lưu trên thiết bị",
+                            "Session persisted on this device",
+                        )
+                    } else {
+                        l.pick(
+                            "Đăng nhập bằng cửa sổ riêng tư",
+                            "Sign in through the isolated window",
+                        )
+                    },
+                    if self.signed_in {
+                        l.pick(
+                            "Following, like, theo dõi, bình luận và đăng video dùng cookie phiên này.",
+                            "Following, likes, follows, comments and uploads use this session.",
+                        )
+                    } else {
+                        l.pick(
+                            "Mở cửa sổ WebView2 riêng tư từ nút Đăng nhập; cookie phiên được lưu vào SQLite cục bộ.",
+                            "Open the isolated WebView2 window from the Log in button; session cookies are saved to local SQLite.",
+                        )
+                    },
                 );
                 ui.add_space(theme.space.s4);
 
@@ -4923,8 +5949,16 @@ impl Shell {
                         self.state(Capability::FeedPagination),
                         l.pick("Ký request For You", "For You request signing"),
                         l.pick(
-                            "Client chạy webmssdk.js công khai của TikTok trong QuickJS để ký request phân trang For You. Client không giải CAPTCHA và không vượt giới hạn tần suất.",
-                            "The client runs TikTok's public webmssdk.js in QuickJS to sign For You pagination requests. It does not solve a CAPTCHA or bypass a rate limit.",
+                            "Client chạy webmssdk.js công khai của TikTok trong QuickJS để ký request For You và các thao tác có phiên. Client không giải CAPTCHA và không vượt giới hạn tần suất.",
+                            "The client runs TikTok's public webmssdk.js in QuickJS to sign For You and signed-in requests. It does not solve a CAPTCHA or bypass a rate limit.",
+                        ),
+                    ),
+                    (
+                        self.state(Capability::WebViewLogin),
+                        l.pick("Đăng nhập WebView riêng tư", "Isolated WebView sign-in"),
+                        l.pick(
+                            "Cửa sổ WebView2/WebKit riêng dùng thư mục dữ liệu tách biệt; cookie phiên được lưu cục bộ. Client không thu thập mật khẩu.",
+                            "The isolated WebView2/WebKit window uses a separate data directory; session cookies are stored locally. The client never collects passwords.",
                         ),
                     ),
                 ] {
@@ -5097,9 +6131,18 @@ mod tests {
         shell.apply_header_event(HeaderEvent::Search("cat".to_owned()));
         assert_eq!(shell.route, Route::Search("cat".to_owned()));
 
-        shell.apply_header_event(HeaderEvent::Gated(HeaderAction::Upload));
+        shell.apply_header_event(HeaderEvent::Upload);
+        assert_eq!(shell.route, Route::Upload);
+
+        shell.apply_header_event(HeaderEvent::Gated(HeaderAction::Notifications));
         let message = shell.status_message.as_deref().unwrap_or_default();
-        assert!(message.contains("giai đoạn 1"), "{message}");
+        assert!(message.contains("chưa khả dụng"), "{message}");
+
+        shell.apply_header_event(HeaderEvent::Login);
+        assert!(shell.take_login_request());
+        shell.set_signed_in(true);
+        shell.apply_header_event(HeaderEvent::Logout);
+        assert!(shell.take_logout_request());
     }
 
     #[test]
@@ -5203,6 +6246,7 @@ mod tests {
             Route::Search("cat".to_owned()),
             Route::Gallery,
             Route::Settings,
+            Route::Upload,
             Route::NotFound,
         ];
 
@@ -5705,6 +6749,8 @@ mod tests {
         let mut shell = Shell::new(feed());
         shell.set_profile(ProfileView {
             handle: "tiktok".to_owned(),
+            user_id: "107955".to_owned(),
+            sec_uid: "MS4wLjABAAAAfixture".to_owned(),
             nickname: "TikTok".to_owned(),
             verified: true,
             signature: "Your next discovery is waiting on TikTok.".to_owned(),
@@ -5734,6 +6780,250 @@ mod tests {
         shell.set_suggestions_error("Gợi ý bị chặn bởi WAF");
         let text = frame_text(&context, &mut shell, 0.2);
         assert!(text.contains("Gợi ý bị chặn bởi WAF"), "{text}");
+    }
+
+    #[test]
+    fn following_view_requires_login_then_renders_the_authenticated_feed() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.navigate(Route::Following);
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("Đăng nhập để xem Following"), "{text}");
+        assert!(!shell.take_following_request());
+
+        shell.set_signed_in(true);
+        let _ = frame_text(&context, &mut shell, 0.1);
+        assert!(shell.take_following_request());
+        assert!(shell.following_loading);
+        let _ = frame_text(&context, &mut shell, 0.2);
+
+        let mut following_card = card("following-1", "bob");
+        following_card.caption = "following caption".to_owned();
+        shell.set_following_feed(vec![following_card.clone()], false);
+        let text = frame_text(&context, &mut shell, 0.3);
+        assert!(text.contains("following caption"), "{text}");
+        assert!(text.contains("Đã tải hết video Following."), "{text}");
+        assert_eq!(shell.following_feed().len(), 1);
+
+        // Appending deduplicates against the visible list and reports fresh ids.
+        let mut second = card("following-2", "carol");
+        second.caption = "second following".to_owned();
+        assert_eq!(
+            shell.append_following_feed(vec![following_card, second], true),
+            1
+        );
+        assert_eq!(shell.following_feed().len(), 2);
+        let text = frame_text(&context, &mut shell, 0.4);
+        assert!(text.contains("Tải thêm"), "{text}");
+
+        shell.fail_following("WAF challenge");
+        let text = frame_text(&context, &mut shell, 0.5);
+        assert!(text.contains("WAF challenge"), "{text}");
+        assert_eq!(shell.following_feed().len(), 2);
+    }
+
+    #[test]
+    fn profile_follow_and_videos_use_the_signed_in_session() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_signed_in(true);
+        shell.set_profile(ProfileView {
+            handle: "alice".to_owned(),
+            user_id: "user-1".to_owned(),
+            sec_uid: "sec-1".to_owned(),
+            nickname: "Alice".to_owned(),
+            verified: false,
+            signature: "hello".to_owned(),
+            followers: 10,
+            following: 2,
+            likes: 30,
+            videos: 4,
+        });
+        shell.navigate(Route::Profile("alice".to_owned()));
+        let _ = frame_text(&context, &mut shell, 0.0);
+        assert_eq!(
+            shell.take_profile_videos_request(),
+            Some(("alice".to_owned(), "sec-1".to_owned()))
+        );
+        assert!(shell.take_profile_videos_request().is_none());
+
+        let mut video = card("profile-video-1", "alice");
+        video.caption = "profile video caption".to_owned();
+        shell.set_profile_videos("alice", vec![video]);
+        let text = frame_text(&context, &mut shell, 0.1);
+        assert!(text.contains("profile video caption"), "{text}");
+        assert_eq!(shell.profile_videos().len(), 1);
+
+        shell.toggle_follow_profile("alice");
+        assert_eq!(
+            shell.take_social_intents(),
+            vec![SocialIntent::Follow {
+                user_id: "user-1".to_owned(),
+                sec_uid: "sec-1".to_owned(),
+                follow: true,
+            }]
+        );
+        let text = frame_text(&context, &mut shell, 0.2);
+        assert!(text.contains("Đang theo dõi"), "{text}");
+
+        shell.toggle_follow_profile("alice");
+        assert_eq!(
+            shell.take_social_intents(),
+            vec![SocialIntent::Follow {
+                user_id: "user-1".to_owned(),
+                sec_uid: "sec-1".to_owned(),
+                follow: false,
+            }]
+        );
+        shell.fail_profile_videos("alice", "profile grid failed");
+        let text = frame_text(&context, &mut shell, 0.3);
+        assert!(text.contains("profile grid failed"), "{text}");
+    }
+
+    #[test]
+    fn like_and_bookmark_queue_server_intents_when_signed_in_only() {
+        let mut shell = Shell::new(feed());
+        let target = feed()[0].clone();
+        shell.set_liked_on(target.clone(), true);
+        assert!(shell.take_social_intents().is_empty());
+        assert!(matches!(
+            shell.take_library_intents().as_slice(),
+            [LibraryIntent::SetLiked { liked: true, .. }]
+        ));
+
+        shell.set_signed_in(true);
+        shell.set_liked_on(target.clone(), false);
+        assert_eq!(
+            shell.take_social_intents(),
+            vec![SocialIntent::Like {
+                aweme_id: target.id.clone(),
+                liked: false,
+            }]
+        );
+        assert!(matches!(
+            shell.take_library_intents().as_slice(),
+            [LibraryIntent::SetLiked { liked: false, .. }]
+        ));
+
+        shell.set_bookmarked_on(target.clone(), true);
+        assert_eq!(
+            shell.take_social_intents(),
+            vec![SocialIntent::Bookmark {
+                aweme_id: target.id.clone(),
+                bookmarked: true,
+            }]
+        );
+        assert!(matches!(
+            shell.take_library_intents().as_slice(),
+            [LibraryIntent::SetBookmarked {
+                bookmarked: true,
+                ..
+            }]
+        ));
+
+        shell.set_signed_in(false);
+        shell.set_bookmarked_on(target.clone(), false);
+        assert!(shell.take_social_intents().is_empty());
+        assert!(matches!(
+            shell.take_library_intents().as_slice(),
+            [LibraryIntent::SetBookmarked {
+                bookmarked: false,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn comment_composer_publishes_only_when_signed_in() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.comments_open = true;
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("Đăng nhập để bình luận"), "{text}");
+        shell.comment_draft = "draft while signed out".to_owned();
+        shell.submit_comment("item-1");
+        assert!(shell.take_social_intents().is_empty());
+        assert!(shell.take_login_request());
+        assert_eq!(shell.comment_draft, "draft while signed out");
+
+        shell.set_signed_in(true);
+        shell.comment_draft = "  signed in comment  ".to_owned();
+        let _ = frame_text(&context, &mut shell, 0.1);
+        shell.submit_comment("item-1");
+        assert_eq!(
+            shell.take_social_intents(),
+            vec![SocialIntent::CommentPublish {
+                aweme_id: "item-1".to_owned(),
+                text: "signed in comment".to_owned(),
+            }]
+        );
+        assert!(shell.comment_draft.is_empty());
+        assert!(
+            shell
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("Đang gửi bình luận"))
+        );
+    }
+
+    #[test]
+    fn upload_view_queues_picker_and_upload_intents() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.navigate(Route::Upload);
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("Đăng nhập để đăng video"), "{text}");
+        shell.pick_upload_file();
+        assert_eq!(shell.take_upload_intents(), vec![UploadIntent::PickFile]);
+
+        shell.set_signed_in(true);
+        let text = frame_text(&context, &mut shell, 0.1);
+        assert!(text.contains("Chọn tệp MP4"), "{text}");
+        shell.set_upload_path("C:\\clips\\demo.mp4");
+        shell.upload_caption = "  my caption  ".to_owned();
+        shell.submit_upload();
+        assert_eq!(
+            shell.take_upload_intents(),
+            vec![UploadIntent::Upload {
+                path: "C:\\clips\\demo.mp4".to_owned(),
+                caption: "my caption".to_owned(),
+            }]
+        );
+
+        shell.set_upload_busy(true);
+        shell.submit_upload();
+        assert!(shell.take_upload_intents().is_empty());
+        shell.set_upload_status("Uploaded project 42");
+        assert!(!shell.upload_busy);
+        assert_eq!(shell.upload_status.as_deref(), Some("Uploaded project 42"));
+        shell.set_upload_error("network down");
+        assert_eq!(shell.upload_error.as_deref(), Some("network down"));
+        let text = frame_text(&context, &mut shell, 0.2);
+        assert!(text.contains("network down"), "{text}");
+    }
+
+    #[test]
+    fn signing_out_clears_signed_in_views_and_pending_intents() {
+        let mut shell = Shell::new(feed());
+        shell.set_signed_in(true);
+        shell.set_following_feed(vec![card("f-1", "bob")], true);
+        shell.set_profile_videos("alice", vec![card("p-1", "alice")]);
+        shell.set_upload_path("clip.mp4");
+        shell.upload_caption = "caption".to_owned();
+        shell.comment_draft = "draft".to_owned();
+        shell.set_liked_on(feed()[0].clone(), true);
+        let _ = shell.take_social_intents();
+        let _ = shell.take_upload_intents();
+
+        shell.set_signed_in(false);
+        assert!(!shell.is_signed_in());
+        assert!(shell.following_feed().is_empty());
+        assert!(shell.profile_videos().is_empty());
+        assert!(shell.upload_path.is_none());
+        assert!(shell.upload_caption.is_empty());
+        assert!(shell.comment_draft.is_empty());
+        assert!(shell.take_social_intents().is_empty());
+        assert!(!shell.take_following_request());
     }
 
     fn library_view(

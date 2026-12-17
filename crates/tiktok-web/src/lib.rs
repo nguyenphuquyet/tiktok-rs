@@ -337,7 +337,7 @@ pub enum WebError {
     Request(#[from] reqwest::Error),
 }
 
-fn network_message(error: &reqwest::Error) -> &'static str {
+pub(crate) fn network_message(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() {
         "request timed out"
     } else if error.is_connect() {
@@ -358,7 +358,11 @@ pub struct WebClient {
     client: reqwest::Client,
     policy: HostPolicy,
     identity: Arc<RwLock<Option<String>>>,
-    feed_session: Arc<tokio::sync::Mutex<Option<signing::FeedSession>>>,
+    /// Full authenticated cookie header captured from the isolated WebView
+    /// login. Attached only to `tiktok.com` hosts, never to CDN or third-party
+    /// hosts.
+    auth_cookie: Arc<RwLock<Option<String>>>,
+    feed_session: Arc<std::sync::Mutex<Option<signing::FeedSession>>>,
 }
 
 impl WebClient {
@@ -387,7 +391,8 @@ impl WebClient {
             client,
             policy,
             identity: Arc::new(RwLock::new(identity)),
-            feed_session: Arc::new(tokio::sync::Mutex::new(None)),
+            auth_cookie: Arc::new(RwLock::new(None)),
+            feed_session: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -400,6 +405,50 @@ impl WebClient {
         self.identity.read().ok().and_then(|slot| slot.clone())
     }
 
+    /// Install (or clear) the authenticated cookie header captured by the
+    /// isolated WebView login. Any cached signing session is dropped so the
+    /// next signed request picks up the new cookie set.
+    pub fn set_auth_cookie(&self, cookie_header: Option<String>) -> Result<(), WebError> {
+        let validated = match cookie_header {
+            Some(value) if !value.trim().is_empty() => {
+                let value = value.trim().to_owned();
+                if !signing::valid_cookie_header(&value) {
+                    return Err(WebError::Signing("session cookie header is invalid"));
+                }
+                Some(value)
+            }
+            _ => None,
+        };
+        if let Ok(mut slot) = self.auth_cookie.write() {
+            *slot = validated;
+        }
+        if let Ok(mut slot) = self.feed_session.lock() {
+            *slot = None;
+        }
+        Ok(())
+    }
+
+    /// The full authenticated cookie header, if a session is installed.
+    pub fn auth_cookie(&self) -> Option<String> {
+        self.auth_cookie.read().ok().and_then(|slot| slot.clone())
+    }
+
+    /// True when the installed cookie header carries a TikTok login session.
+    pub fn has_auth_session(&self) -> bool {
+        let Some(cookie) = self.auth_cookie() else {
+            return false;
+        };
+        ["sessionid", "sid_tt", "uid_tt"].iter().any(|name| {
+            signing::cookie_header_value(&cookie, name).is_some_and(|value| !value.is_empty())
+        })
+    }
+
+    /// The CSRF token sent alongside authenticated mutations.
+    pub fn csrf_token(&self) -> Option<String> {
+        let cookie = self.auth_cookie()?;
+        signing::cookie_header_value(&cookie, "tt_csrf_token").filter(|value| !value.is_empty())
+    }
+
     fn absorb_identity(&self, headers: &HeaderMap) -> Option<String> {
         let value = capture_identity(headers)?;
         if let Ok(mut slot) = self.identity.write() {
@@ -408,15 +457,40 @@ impl WebClient {
         Some(value)
     }
 
+    /// The cookie header for a `tiktok.com` request: the full authenticated
+    /// cookie set wins; otherwise the anonymous `ttwid` identity is sent.
+    fn tiktok_cookie_header(&self) -> Option<String> {
+        if let Some(auth) = self.auth_cookie() {
+            if let Some(ttwid) = self.identity()
+                && signing::cookie_header_value(&auth, IDENTITY_COOKIE).is_none()
+            {
+                let joined = format!("{auth}; {IDENTITY_COOKIE}={ttwid}");
+                if signing::valid_cookie_header(&joined) {
+                    return Some(joined);
+                }
+            }
+            return Some(auth);
+        }
+        self.identity()
+            .map(|value| format!("{IDENTITY_COOKIE}={value}"))
+    }
+
     fn attach_identity(
         &self,
         request: reqwest::RequestBuilder,
         url: &Url,
     ) -> reqwest::RequestBuilder {
         let host = url.host_str().unwrap_or_default();
-        let may_send =
-            is_tiktok_host(host) || (self.policy.allow_loopback && self.policy.is_loopback(host));
-        if !may_send {
+        if is_tiktok_host(host) {
+            if let Some(cookie) = self.tiktok_cookie_header()
+                && let Ok(value) = reqwest::header::HeaderValue::from_str(&cookie)
+            {
+                return request.header(COOKIE, value);
+            }
+            return request;
+        }
+        let may_send_identity = self.policy.allow_loopback && self.policy.is_loopback(host);
+        if !may_send_identity {
             return request;
         }
         let Some(value) = self.identity() else {
@@ -1071,6 +1145,151 @@ pub fn suggestions_url(base: &Url, keyword: &str) -> Result<Url, WebError> {
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_sec_uid(sec_uid: &str) -> bool {
+    let sec_uid = sec_uid.trim();
+    !sec_uid.is_empty()
+        && sec_uid.len() <= 512
+        && sec_uid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'='))
+}
+
+/// Build `/api/following/item_list/` for the authenticated Following feed.
+pub fn following_feed_url(base: &Url, cursor: Option<u64>, count: u32) -> Result<Url, WebError> {
+    let mut url = base
+        .join("/api/following/item_list/")
+        .map_err(|_| WebError::InvalidRoute)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("aid", "1988")
+            .append_pair("count", &count.max(1).to_string())
+            .append_pair("cursor", &cursor.unwrap_or(0).to_string())
+            .append_pair("coverFormat", "2")
+            .append_pair("device_platform", "web_pc");
+    }
+    Ok(url)
+}
+
+/// Build `/api/user/detail/` for a public profile.
+pub fn profile_detail_url(base: &Url, handle: &str) -> Result<Url, WebError> {
+    if !valid_handle(handle) {
+        return Err(WebError::InvalidRoute);
+    }
+    let handle = handle.trim().trim_start_matches('@');
+    let mut url = base
+        .join("/api/user/detail/")
+        .map_err(|_| WebError::InvalidRoute)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("aid", "1988")
+            .append_pair("uniqueId", handle);
+    }
+    Ok(url)
+}
+
+/// Build `/api/post/item_list/` for a profile's videos.
+pub fn post_list_url(
+    base: &Url,
+    sec_uid: &str,
+    cursor: Option<u64>,
+    count: u32,
+) -> Result<Url, WebError> {
+    if !valid_sec_uid(sec_uid) {
+        return Err(WebError::InvalidRoute);
+    }
+    let mut url = base
+        .join("/api/post/item_list/")
+        .map_err(|_| WebError::InvalidRoute)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("aid", "1988")
+            .append_pair("count", &count.max(1).to_string())
+            .append_pair("cursor", &cursor.unwrap_or(0).to_string())
+            .append_pair("secUid", sec_uid.trim())
+            .append_pair("coverFormat", "2");
+    }
+    Ok(url)
+}
+
+/// Build `/api/commit/item/digg/` (like when `liked` is true, unlike when false).
+pub fn like_url(base: &Url, aweme_id: &str, liked: bool) -> Result<Url, WebError> {
+    if !valid_id(aweme_id) {
+        return Err(WebError::InvalidRoute);
+    }
+    let mut url = base
+        .join("/api/commit/item/digg/")
+        .map_err(|_| WebError::InvalidRoute)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("aid", "1988")
+            .append_pair("aweme_id", aweme_id)
+            .append_pair("type", if liked { "1" } else { "0" });
+    }
+    Ok(url)
+}
+
+/// Build `/api/commit/follow/user/` (follow when `follow` is true).
+pub fn follow_url(base: &Url, user_id: &str, sec_uid: &str, follow: bool) -> Result<Url, WebError> {
+    if !valid_id(user_id) || !valid_sec_uid(sec_uid) {
+        return Err(WebError::InvalidRoute);
+    }
+    let mut url = base
+        .join("/api/commit/follow/user/")
+        .map_err(|_| WebError::InvalidRoute)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("aid", "1988")
+            .append_pair("user_id", user_id)
+            .append_pair("sec_user_id", sec_uid.trim())
+            .append_pair("type", if follow { "1" } else { "0" })
+            .append_pair("from", "0")
+            .append_pair("from_pre", "0");
+    }
+    Ok(url)
+}
+
+/// Build `/api/item/collect/` (bookmark when `collect` is true).
+pub fn collect_url(base: &Url, aweme_id: &str, collect: bool) -> Result<Url, WebError> {
+    if !valid_id(aweme_id) {
+        return Err(WebError::InvalidRoute);
+    }
+    let mut url = base
+        .join("/api/item/collect/")
+        .map_err(|_| WebError::InvalidRoute)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("aid", "1988")
+            .append_pair("aweme_id", aweme_id)
+            .append_pair("action", if collect { "1" } else { "0" });
+    }
+    Ok(url)
+}
+
+/// Build `/api/comment/publish/` for a comment.
+pub fn comment_publish_url(base: &Url, aweme_id: &str, text: &str) -> Result<Url, WebError> {
+    if !valid_id(aweme_id) || text.trim().is_empty() || text.len() > 2400 {
+        return Err(WebError::InvalidRoute);
+    }
+    let mut url = base
+        .join("/api/comment/publish/")
+        .map_err(|_| WebError::InvalidRoute)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("aid", "1988")
+            .append_pair("aweme_id", aweme_id)
+            .append_pair("text", text)
+            .append_pair("text_extra", "[]");
+    }
+    Ok(url)
 }
 
 /// The default production origin.

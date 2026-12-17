@@ -14,9 +14,11 @@ tiktok-parser = { workspace = true }
 tiktok-store = { workspace = true }
 tiktok-web = { workspace = true }
 image.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

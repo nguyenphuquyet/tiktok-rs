@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use tiktok_app::{
     ANONYMOUS_IDENTITY_META, AnonymousClient, AppError, AssetRecord, CommentService, FeedService,
-    FixtureFeed, LiveFeedService, OEmbedService, ProfileService, SuggestService, ThumbnailService,
-    load_anonymous_identity, open_memory_store, open_store, page_body, save_anonymous_identity,
-    sha256_hex,
+    FixtureFeed, LiveFeedService, OEmbedService, ProfileService, SessionCookie, SocialService,
+    SuggestService, ThumbnailService, UploadResult, UploadService, load_anonymous_identity,
+    open_memory_store, open_store, page_body, save_anonymous_identity, sha256_hex,
 };
 use tiktok_core::{Availability, Barrier, Capability, CapabilityMap, DefaultCapabilityMap};
 use tiktok_web::{IDENTITY_COOKIE, Url, WebClient};
@@ -913,4 +913,868 @@ async fn closed_capabilities_never_open_a_socket() {
     ));
     let requests = server.received_requests().await.expect("requests");
     assert!(requests.is_empty(), "a gated service made a request");
+}
+
+fn session_cookie(name: &str, value: &str) -> SessionCookie {
+    SessionCookie {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        domain: "tiktok.com".to_owned(),
+        path: "/".to_owned(),
+        secure: true,
+        http_only: true,
+        expires_at: None,
+    }
+}
+
+fn session_cookies() -> Vec<SessionCookie> {
+    vec![
+        session_cookie("sessionid", "sid-value-123"),
+        session_cookie("sid_tt", "sid-tt-value"),
+        session_cookie("uid_tt", "uid-tt-value"),
+        session_cookie("tt_csrf_token", "csrf-token-123"),
+        session_cookie("ttwid", "auth-ttwid"),
+    ]
+}
+
+async fn mount_signing_feed(server: &MockServer) {
+    let base = server.uri();
+    let html = signed_feed_html(&base);
+    let sdk = fake_sdk_js(&base);
+    Mock::given(method("GET"))
+        .and(path("/foryou"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html; charset=utf-8")
+                .insert_header("set-cookie", "ttwid=test-ttwid; Path=/; HttpOnly")
+                .set_body_string(html),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sdk/webmssdk.js"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/javascript")
+                .set_body_string(sdk),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mssdk/web/resource"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .insert_header("set-cookie", "msToken=fake-ms-token; Path=/; HttpOnly")
+                .set_body_string("{}"),
+        )
+        .mount(server)
+        .await;
+}
+
+fn signed_in_client(server: &MockServer) -> AnonymousClient {
+    let store = open_memory_store().expect("store");
+    let client = AnonymousClient::for_tests(url(&server.uri()), Some(store)).expect("client");
+    client
+        .save_session_cookies(&session_cookies())
+        .expect("save session cookies");
+    client
+}
+
+fn unique_temp_path(tag: &str, extension: &str) -> PathBuf {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "tiktok-app-{tag}-{}-{unique}.{extension}",
+        std::process::id()
+    ))
+}
+
+fn cleanup_sqlite(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+}
+
+fn signed_cookie_matchers() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("cookie", "sessionid=sid-value-123"),
+        ("cookie", "sid_tt=sid-tt-value"),
+        ("cookie", "uid_tt=uid-tt-value"),
+        ("cookie", "tt_csrf_token=csrf-token-123"),
+        ("cookie", "ttwid=test-ttwid"),
+        ("cookie", "msToken=fake-ms-token"),
+        ("x-csrf-token", "csrf-token-123"),
+    ]
+}
+
+fn basic_cookie_matchers() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("cookie", "sessionid=sid-value-123"),
+        ("cookie", "sid_tt=sid-tt-value"),
+        ("cookie", "uid_tt=uid-tt-value"),
+        ("cookie", "tt_csrf_token=csrf-token-123"),
+        ("x-csrf-token", "csrf-token-123"),
+    ]
+}
+
+#[tokio::test]
+async fn authenticated_session_persists_scopes_cookies_and_signs_requests() {
+    let server = MockServer::start().await;
+    mount_signing_feed(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/cover.png"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/png")
+                .set_body_bytes(fixture("thumb_sample.png")),
+        )
+        .mount(&server)
+        .await;
+    let following = Mock::given(method("GET"))
+        .and(path("/api/following/item_list/"))
+        .and(query_param("aid", "1988"))
+        .and(query_param("cursor", "0"))
+        .and(query_param("device_platform", "web_pc"))
+        .and(query_param("X-Bogus", "fake-bogus"))
+        .and(query_param("X-Gnarly", "fake-gnarly"))
+        .and(query_param("X-Dynosaur", "fake-dynosaur"))
+        .and(query_param("msToken", "fake-ms-token"));
+    let mut following = following;
+    for (name, value) in signed_cookie_matchers() {
+        following = following.and(header_regex(name, value));
+    }
+    following
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string(feed_page_json(&["f1", "f2"], true)),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let path = unique_temp_path("session", "sqlite");
+    {
+        let store = open_store(&path).expect("store");
+        let client = AnonymousClient::for_tests(url(&server.uri()), Some(store)).expect("client");
+        assert!(!client.is_signed_in());
+        client
+            .save_session_cookies(&session_cookies())
+            .expect("save cookies");
+        assert!(client.is_signed_in());
+        assert_eq!(client.csrf_token().as_deref(), Some("csrf-token-123"));
+        {
+            let store = client.store().expect("store handle");
+            let guard = store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(guard.count_session_cookies().expect("count"), 5);
+            let header = guard
+                .session_cookie_header()
+                .expect("header")
+                .expect("cookie header");
+            assert!(header.contains("sessionid=sid-value-123"), "{header}");
+            assert!(header.contains("tt_csrf_token=csrf-token-123"), "{header}");
+            assert!(header.contains("ttwid=auth-ttwid"), "{header}");
+        }
+
+        let service = LiveFeedService::new(client.clone(), Box::new(DefaultCapabilityMap));
+        let page = service.load_following().await.expect("following");
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["f1", "f2"]
+        );
+        assert_eq!(client.following_cursor(), Some(2));
+
+        let cover = ThumbnailService::new(client.clone())
+            .fetch_cover(&format!("{}/cover.png", server.uri()), 1)
+            .await
+            .expect("cover");
+        assert_eq!(cover.width, 4);
+        let requests = server.received_requests().await.expect("requests");
+        let cover_request = requests
+            .iter()
+            .find(|request| request.url.path() == "/cover.png")
+            .expect("cover request");
+        assert!(
+            !cover_request.headers.contains_key("cookie"),
+            "authenticated cookies must never be sent to the CDN"
+        );
+    }
+
+    let reopened_store = open_store(&path).expect("reopen store");
+    let reopened =
+        AnonymousClient::for_tests(url(&server.uri()), Some(reopened_store)).expect("client");
+    assert!(reopened.is_signed_in());
+    assert_eq!(reopened.csrf_token().as_deref(), Some("csrf-token-123"));
+    let restored = LiveFeedService::new(reopened.clone(), Box::new(DefaultCapabilityMap))
+        .load_following()
+        .await
+        .expect("restored following");
+    assert_eq!(restored.items.len(), 2);
+
+    let cleared = reopened.sign_out().expect("sign out");
+    assert_eq!(cleared, 5);
+    assert!(!reopened.is_signed_in());
+    assert_eq!(reopened.csrf_token(), None);
+    {
+        let store = reopened.store().expect("store handle");
+        let guard = store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(guard.count_session_cookies().expect("count"), 0);
+        assert_eq!(guard.session_cookie_header().expect("header"), None);
+    }
+
+    let before = server.received_requests().await.expect("requests").len();
+    match LiveFeedService::new(reopened.clone(), Box::new(DefaultCapabilityMap))
+        .load_following()
+        .await
+    {
+        Err(AppError::Blocked { barrier, .. }) => assert_eq!(barrier, Barrier::Authentication),
+        other => panic!("expected Blocked Authentication, got {other:?}"),
+    }
+    let after = server.received_requests().await.expect("requests").len();
+    assert_eq!(before, after, "logged-out Following must not open a socket");
+    assert_eq!(reopened.sign_out().expect("second sign out"), 0);
+    drop(reopened);
+    cleanup_sqlite(&path);
+}
+
+#[tokio::test]
+async fn authenticated_following_and_profile_use_signed_session_routes() {
+    let server = MockServer::start().await;
+    mount_signing_feed(&server).await;
+    for (cursor, ids, cursor_out) in [
+        ("0", vec!["f1", "f2"], "2"),
+        ("2", vec!["f1", "f2", "f3", "f4"], "5"),
+    ] {
+        let ids_for_json = ids.clone();
+        let body = format!(
+            "{{\"statusCode\":0,\"hasMore\":true,\"cursor\":{cursor_out},\"itemList\":[{}]}}",
+            ids_for_json
+                .iter()
+                .map(|id| format!("{{\"id\":\"{id}\",\"desc\":\"item {id}\"}}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mock = Mock::given(method("GET"))
+            .and(path("/api/following/item_list/"))
+            .and(query_param("aid", "1988"))
+            .and(query_param("count", "12"))
+            .and(query_param("cursor", cursor))
+            .and(query_param("coverFormat", "2"))
+            .and(query_param("device_platform", "web_pc"))
+            .and(query_param("X-Bogus", "fake-bogus"))
+            .and(query_param("X-Gnarly", "fake-gnarly"))
+            .and(query_param("X-Dynosaur", "fake-dynosaur"))
+            .and(query_param("msToken", "fake-ms-token"));
+        let mut mock = mock;
+        for (name, value) in signed_cookie_matchers() {
+            mock = mock.and(header_regex(name, value));
+        }
+        mock.respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string(body),
+        )
+        .mount(&server)
+        .await;
+    }
+
+    let detail = Mock::given(method("GET"))
+        .and(path("/api/user/detail/"))
+        .and(query_param("aid", "1988"))
+        .and(query_param("uniqueId", "tiktok"))
+        .and(query_param("X-Bogus", "fake-bogus"));
+    let mut detail = detail;
+    for (name, value) in signed_cookie_matchers() {
+        detail = detail.and(header_regex(name, value));
+    }
+    detail
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string(
+                    "{\"statusCode\":0,\"userInfo\":{\
+                     \"user\":{\"id\":\"107955\",\"uniqueId\":\"tiktok\",\
+                     \"nickname\":\"TikTok\",\"secUid\":\"MS4wLjABAAAAsecuid\",\
+                     \"signature\":\"Make Your Day\",\"verified\":true},\
+                     \"stats\":{\"followerCount\":1,\"followingCount\":2,\
+                     \"heartCount\":3,\"videoCount\":4},\
+                     \"statsV2\":{\"followerCount\":\"97886491\",\
+                     \"followingCount\":\"123\",\"heartCount\":\"472410748\",\
+                     \"videoCount\":\"1526\"}}}",
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    let videos = Mock::given(method("GET"))
+        .and(path("/api/post/item_list/"))
+        .and(query_param("aid", "1988"))
+        .and(query_param("count", "12"))
+        .and(query_param("cursor", "0"))
+        .and(query_param("secUid", "MS4wLjABAAAAsecuid"))
+        .and(query_param("coverFormat", "2"))
+        .and(query_param("X-Bogus", "fake-bogus"));
+    let mut videos = videos;
+    for (name, value) in signed_cookie_matchers() {
+        videos = videos.and(header_regex(name, value));
+    }
+    videos
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string(feed_page_json(&["p1", "p2"], false)),
+        )
+        .mount(&server)
+        .await;
+
+    let client = signed_in_client(&server);
+    let feed = LiveFeedService::new(client.clone(), Box::new(DefaultCapabilityMap));
+    let first = feed.load_following().await.expect("following page");
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["f1", "f2"]
+    );
+    assert_eq!(client.following_cursor(), Some(2));
+
+    let mut seen = HashSet::new();
+    seen.insert("f1".to_owned());
+    seen.insert("f2".to_owned());
+    let more = feed
+        .load_following_more(&seen)
+        .await
+        .expect("following more");
+    assert_eq!(
+        more.items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["f3", "f4"]
+    );
+    assert!(more.has_more);
+    assert_eq!(client.following_cursor(), Some(5));
+
+    let profile = ProfileService::new(client.clone());
+    let header = profile.load_detail("tiktok").await.expect("profile detail");
+    assert_eq!(header.author.id, "107955");
+    assert_eq!(header.author.unique_id, "tiktok");
+    assert_eq!(header.author.nickname, "TikTok");
+    assert_eq!(header.author.sec_uid.as_deref(), Some("MS4wLjABAAAAsecuid"));
+    assert!(header.author.verified);
+    assert_eq!(header.follower_count, 97_886_491);
+    assert_eq!(header.following_count, 123);
+    assert_eq!(header.likes_count, 472_410_748);
+    assert_eq!(header.video_count, 1_526);
+    assert_eq!(header.status_code, 0);
+
+    let grid = profile
+        .load_videos("MS4wLjABAAAAsecuid", None, 12)
+        .await
+        .expect("profile videos");
+    assert_eq!(
+        grid.items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p1", "p2"]
+    );
+}
+
+#[tokio::test]
+async fn authenticated_social_mutations_post_signed_forms_with_csrf() {
+    let server = MockServer::start().await;
+    mount_signing_feed(&server).await;
+
+    let route = |method_name: &'static str, path_name: &'static str| {
+        Mock::given(method(method_name)).and(path(path_name))
+    };
+    for kind in ["0", "1"] {
+        let mut like = route("POST", "/api/commit/item/digg/")
+            .and(query_param("aid", "1988"))
+            .and(query_param("aweme_id", "7697248772358769938"))
+            .and(query_param("type", kind))
+            .and(query_param("X-Bogus", "fake-bogus"));
+        for (name, value) in signed_cookie_matchers() {
+            like = like.and(header_regex(name, value));
+        }
+        like.respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string("{\"status_code\":0}"),
+        )
+        .mount(&server)
+        .await;
+    }
+
+    for kind in ["0", "1"] {
+        let mut follow = route("POST", "/api/commit/follow/user/")
+            .and(query_param("aid", "1988"))
+            .and(query_param("user_id", "107955"))
+            .and(query_param("sec_user_id", "MS4wLjABAAAAsecuid"))
+            .and(query_param("type", kind))
+            .and(query_param("from", "0"))
+            .and(query_param("from_pre", "0"))
+            .and(query_param("X-Bogus", "fake-bogus"));
+        for (name, value) in signed_cookie_matchers() {
+            follow = follow.and(header_regex(name, value));
+        }
+        follow
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string("{\"status_code\":0}"),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    for action in ["0", "1"] {
+        let mut collect = route("POST", "/api/item/collect/")
+            .and(query_param("aid", "1988"))
+            .and(query_param("aweme_id", "7697248772358769938"))
+            .and(query_param("action", action))
+            .and(query_param("X-Bogus", "fake-bogus"));
+        for (name, value) in signed_cookie_matchers() {
+            collect = collect.and(header_regex(name, value));
+        }
+        collect
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string("{\"status_code\":0}"),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    let mut comment = route("POST", "/api/comment/publish/")
+        .and(query_param("aid", "1988"))
+        .and(query_param("aweme_id", "7697248772358769938"))
+        .and(query_param("text", "hello world"))
+        .and(query_param("text_extra", "[]"))
+        .and(query_param("X-Bogus", "fake-bogus"));
+    for (name, value) in signed_cookie_matchers() {
+        comment = comment.and(header_regex(name, value));
+    }
+    comment
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string("{\"status_code\":0,\"comment\":{\"cid\":\"cid-789\"}}"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = signed_in_client(&server);
+    let social = SocialService::new(client.clone(), Box::new(DefaultCapabilityMap));
+    social
+        .set_liked("7697248772358769938", true)
+        .await
+        .expect("like");
+    social
+        .set_liked("7697248772358769938", false)
+        .await
+        .expect("unlike");
+    social
+        .set_followed("107955", "MS4wLjABAAAAsecuid", true)
+        .await
+        .expect("follow");
+    social
+        .set_followed("107955", "MS4wLjABAAAAsecuid", false)
+        .await
+        .expect("unfollow");
+    social
+        .set_bookmarked("7697248772358769938", true)
+        .await
+        .expect("collect");
+    social
+        .set_bookmarked("7697248772358769938", false)
+        .await
+        .expect("uncollect");
+    let cid = social
+        .publish_comment("7697248772358769938", "  hello world  ")
+        .await
+        .expect("publish comment");
+    assert_eq!(cid.as_deref(), Some("cid-789"));
+
+    let requests = server.received_requests().await.expect("requests");
+    let api: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path().starts_with("/api/"))
+        .filter(|request| request.url.path() != "/api/following/item_list/")
+        .collect();
+    assert_eq!(api.len(), 7);
+    for request in &api {
+        assert_eq!(request.method, "POST");
+        assert!(
+            request
+                .headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("application/x-www-form-urlencoded"))
+        );
+    }
+    let body_of = |route_path: &str, extra: Option<&str>| -> String {
+        api.iter()
+            .find(|request| {
+                request.url.path() == route_path
+                    && extra.is_none_or(|needle| {
+                        request.url.query().unwrap_or_default().contains(needle)
+                    })
+            })
+            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+            .unwrap_or_else(|| panic!("missing request for {route_path} {extra:?}"))
+    };
+    assert_eq!(
+        body_of("/api/commit/item/digg/", Some("type=1")),
+        "aweme_id=7697248772358769938&type=1"
+    );
+    assert_eq!(
+        body_of("/api/commit/item/digg/", Some("type=0")),
+        "aweme_id=7697248772358769938&type=0"
+    );
+    assert_eq!(
+        body_of("/api/commit/follow/user/", Some("type=1")),
+        "user_id=107955&sec_user_id=MS4wLjABAAAAsecuid&type=1&from=0&from_pre=0"
+    );
+    assert_eq!(
+        body_of("/api/item/collect/", Some("action=1")),
+        "aweme_id=7697248772358769938&action=1"
+    );
+    assert_eq!(
+        body_of("/api/comment/publish/", None),
+        "aweme_id=7697248772358769938&text=hello+world&text_extra=%5B%5D"
+    );
+}
+
+#[tokio::test]
+async fn social_mutations_surface_status_errors_rate_limits_and_auth_guards() {
+    let server = MockServer::start().await;
+    mount_signing_feed(&server).await;
+    let rejected = Mock::given(method("POST"))
+        .and(path("/api/commit/item/digg/"))
+        .and(query_param("X-Bogus", "fake-bogus"));
+    let mut rejected = rejected;
+    for (name, value) in signed_cookie_matchers() {
+        rejected = rejected.and(header_regex(name, value));
+    }
+    rejected
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string("{\"status_code\":5}"),
+        )
+        .mount(&server)
+        .await;
+    let limited = Mock::given(method("POST"))
+        .and(path("/api/commit/follow/user/"))
+        .and(query_param("X-Bogus", "fake-bogus"));
+    let mut limited = limited;
+    for (name, value) in signed_cookie_matchers() {
+        limited = limited.and(header_regex(name, value));
+    }
+    limited
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "7")
+                .insert_header("content-type", "application/json")
+                .set_body_string("{}"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = signed_in_client(&server);
+    let social = SocialService::new(client, Box::new(DefaultCapabilityMap));
+    match social.set_liked("7697248772358769938", true).await {
+        Err(AppError::Policy(message)) => {
+            assert!(message.contains("status_code=5"), "{message}")
+        }
+        other => panic!("expected Policy status_code error, got {other:?}"),
+    }
+    match social
+        .set_followed("107955", "MS4wLjABAAAAsecuid", true)
+        .await
+    {
+        Err(AppError::RateLimited { retry_after }) => assert_eq!(retry_after, Some(7)),
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+
+    let anonymous_server = MockServer::start().await;
+    let anonymous = test_client(&anonymous_server);
+    let social = SocialService::new(anonymous, Box::new(DefaultCapabilityMap));
+    match social.set_liked("7697248772358769938", true).await {
+        Err(AppError::Blocked { barrier, .. }) => assert_eq!(barrier, Barrier::Authentication),
+        other => panic!("expected Blocked Authentication, got {other:?}"),
+    }
+    let requests = anonymous_server
+        .received_requests()
+        .await
+        .expect("requests");
+    assert!(requests.is_empty(), "logged-out mutation opened a socket");
+}
+
+#[tokio::test]
+async fn upload_flows_through_signed_vod_and_publish_routes() {
+    let server = MockServer::start().await;
+    mount_signing_feed(&server).await;
+    let bytes = b"fake-mp4-payload-for-upload".to_vec();
+    let file_size = bytes.len().to_string();
+    let upload_host = server.uri();
+
+    let mut create = Mock::given(method("POST"))
+        .and(path("/api/v1/web/project/create/"))
+        .and(query_param("type", "1"))
+        .and(query_param("aid", "1988"));
+    for (name, value) in basic_cookie_matchers() {
+        create = create.and(header_regex(name, value));
+    }
+    create
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string("{\"status_code\":0,\"project\":{\"project_id\":\"proj-123\"}}"),
+        )
+        .mount(&server)
+        .await;
+
+    let mut auth = Mock::given(method("GET"))
+        .and(path("/api/v1/video/upload/auth/"))
+        .and(query_param("aid", "1988"));
+    for (name, value) in basic_cookie_matchers() {
+        auth = auth.and(header_regex(name, value));
+    }
+    auth.respond_with(
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "application/json")
+            .set_body_string(
+                "{\"status_code\":0,\"video_token_v5\":{\
+                 \"access_key_id\":\"AKIA-TEST\",\"secret_acess_key\":\"SECRET-TEST\",\
+                 \"session_token\":\"SESSION-TOKEN\",\"region\":\"ap-singapore-1\"}}",
+            ),
+    )
+    .mount(&server)
+    .await;
+
+    let apply_body = format!(
+        "{{\"status_code\":0,\"Result\":{{\"InnerUploadAddress\":{{\"UploadNodes\":[{{
+            \"Vid\":\"vid-456\",
+            \"StoreInfos\":[{{\"StoreUri\":\"upload-store/video.mp4\",\"Auth\":\"UPLOAD-AUTH\"}}],
+            \"UploadHost\":\"{upload_host}\",
+            \"SessionKey\":\"session-key-789\"
+        }}]}}}}}}"
+    );
+    let mut apply = Mock::given(method("GET"))
+        .and(path("/top/v1"))
+        .and(query_param("Action", "ApplyUploadInner"))
+        .and(query_param("Version", "2020-11-19"))
+        .and(query_param("SpaceName", "tiktok"))
+        .and(query_param("FileType", "video"))
+        .and(query_param("IsInner", "1"))
+        .and(query_param("FileSize", &file_size))
+        .and(query_param("s", "g158iqx8434"))
+        .and(header_regex("authorization", "AWS4-HMAC-SHA256"));
+    for (name, value) in basic_cookie_matchers() {
+        apply = apply.and(header_regex(name, value));
+    }
+    apply
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string(apply_body),
+        )
+        .mount(&server)
+        .await;
+
+    let transfer = Mock::given(method("POST"))
+        .and(path("/upload-store/video.mp4"))
+        .and(query_param("partNumber", "1"))
+        .and(query_param("phase", "transfer"))
+        .and(header_regex("authorization", "UPLOAD-AUTH"))
+        .and(header_regex("content-type", "application/octet-stream"))
+        .and(header_regex("content-disposition", "attachment"))
+        .and(header_regex("content-crc32", "[0-9]+"));
+    transfer
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string("{\"status_code\":0}"),
+        )
+        .mount(&server)
+        .await;
+
+    let finish = Mock::given(method("POST"))
+        .and(path("/upload-store/video.mp4"))
+        .and(query_param("phase", "finish"))
+        .and(query_param("uploadmode", "part"))
+        .and(header_regex("authorization", "UPLOAD-AUTH"))
+        .and(header_regex("content-type", "text/plain"));
+    finish
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string("{\"status_code\":0}"),
+        )
+        .mount(&server)
+        .await;
+
+    let mut commit = Mock::given(method("POST"))
+        .and(path("/top/v1"))
+        .and(query_param("Action", "CommitUploadInner"))
+        .and(query_param("Version", "2020-11-19"))
+        .and(query_param("SpaceName", "tiktok"))
+        .and(header_regex("authorization", "AWS4-HMAC-SHA256"));
+    for (name, value) in basic_cookie_matchers() {
+        commit = commit.and(header_regex(name, value));
+    }
+    commit
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string("{\"status_code\":0}"),
+        )
+        .mount(&server)
+        .await;
+
+    let publish = Mock::given(method("POST"))
+        .and(path("/tiktok/web/project/post/v1/"))
+        .and(query_param("app_name", "tiktok_web"))
+        .and(query_param("channel", "tiktok_web"))
+        .and(query_param("device_platform", "web"))
+        .and(query_param("aid", "1988"))
+        .and(query_param("X-Bogus", "fake-bogus"))
+        .and(query_param("X-Gnarly", "fake-gnarly"))
+        .and(query_param("X-Dynosaur", "fake-dynosaur"))
+        .and(query_param("msToken", "fake-ms-token"))
+        .and(header_regex("content-type", "application/json"));
+    let mut publish = publish;
+    for (name, value) in signed_cookie_matchers() {
+        publish = publish.and(header_regex(name, value));
+    }
+    publish
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string("{\"status_code\":0}"),
+        )
+        .mount(&server)
+        .await;
+
+    let path = unique_temp_path("upload", "mp4");
+    std::fs::write(&path, &bytes).expect("write temp mp4");
+    let client = signed_in_client(&server);
+    let result = UploadService::new(client, Box::new(DefaultCapabilityMap))
+        .upload(&path, "hello upload caption")
+        .await
+        .expect("upload");
+    assert_eq!(
+        result,
+        UploadResult {
+            project_id: "proj-123".to_owned(),
+            video_id: "vid-456".to_owned(),
+        }
+    );
+    let _ = std::fs::remove_file(&path);
+
+    let requests = server.received_requests().await.expect("requests");
+    let create_request = requests
+        .iter()
+        .find(|request| request.url.path() == "/api/v1/web/project/create/")
+        .expect("project create request");
+    let creation_id = create_request
+        .url
+        .query_pairs()
+        .find(|(key, _)| key == "creation_id")
+        .map(|(_, value)| value.into_owned())
+        .expect("creation_id query");
+    assert_eq!(creation_id.len(), 21);
+    assert!(
+        creation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    );
+
+    let transfer_request = requests
+        .iter()
+        .find(|request| {
+            request.url.path() == "/upload-store/video.mp4"
+                && request
+                    .url
+                    .query()
+                    .unwrap_or_default()
+                    .contains("phase=transfer")
+        })
+        .expect("transfer request");
+    assert_eq!(transfer_request.body, bytes);
+    assert!(
+        !transfer_request.headers.contains_key("cookie"),
+        "upload node requests must not carry page cookies"
+    );
+    let transfer_crc = transfer_request
+        .headers
+        .get("content-crc32")
+        .and_then(|value| value.to_str().ok())
+        .expect("content crc32 header")
+        .to_owned();
+    let finish_request = requests
+        .iter()
+        .find(|request| {
+            request.url.path() == "/upload-store/video.mp4"
+                && request
+                    .url
+                    .query()
+                    .unwrap_or_default()
+                    .contains("phase=finish")
+        })
+        .expect("finish request");
+    assert_eq!(
+        String::from_utf8_lossy(&finish_request.body),
+        format!("1:{transfer_crc}")
+    );
+    assert!(!finish_request.headers.contains_key("cookie"));
+
+    let commit_request = requests
+        .iter()
+        .find(|request| {
+            request.url.path() == "/top/v1"
+                && request
+                    .url
+                    .query()
+                    .unwrap_or_default()
+                    .contains("Action=CommitUploadInner")
+        })
+        .expect("commit request");
+    let commit_body = String::from_utf8_lossy(&commit_request.body);
+    assert!(
+        commit_body.contains("\"SessionKey\":\"session-key-789\""),
+        "{commit_body}"
+    );
+    assert!(commit_body.contains("GetMeta"), "{commit_body}");
+
+    let publish_request = requests
+        .iter()
+        .find(|request| request.url.path() == "/tiktok/web/project/post/v1/")
+        .expect("publish request");
+    let publish_body = String::from_utf8_lossy(&publish_request.body);
+    assert!(
+        publish_body.contains("\"video_id\":\"vid-456\""),
+        "{publish_body}"
+    );
+    assert!(publish_body.contains("\"creation_id\":\"") && publish_body.contains(&creation_id));
+    assert!(
+        publish_body.contains("\"text\":\"hello upload caption\""),
+        "{publish_body}"
+    );
 }

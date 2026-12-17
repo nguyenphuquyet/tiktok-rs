@@ -35,7 +35,7 @@ fn the_capability_table_reports_gated_rows() {
     let output = run(&["--caps"]);
     assert!(output.status.success());
     let text = stdout(&output);
-    assert!(text.contains("anonymous build"));
+    assert!(text.contains("Phase 8 desktop build"));
     assert!(text.contains("FeedPagination"));
     assert!(text.contains("available"));
     assert!(text.contains("gated"));
@@ -70,13 +70,16 @@ fn the_json_table_has_every_capability_and_unlocks_feed_pagination() {
 }
 
 #[test]
-fn the_auth_map_is_labeled_design_only() {
+fn the_auth_map_is_labeled_phase_8() {
     let output = run(&["--caps", "--auth-map"]);
     assert!(output.status.success());
     let text = stdout(&output);
-    assert!(text.contains("design only"));
+    assert!(text.contains("Phase 8 isolated window"));
     assert!(text.contains("WebViewLogin"));
     assert!(text.contains("isolated window"));
+    assert!(text.contains("SessionPersistence"));
+    assert!(text.contains("available"));
+    assert!(!text.contains("design only"));
 }
 
 #[test]

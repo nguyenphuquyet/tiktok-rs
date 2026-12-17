@@ -232,11 +232,11 @@ impl CapabilityMap for DefaultCapabilityMap {
         match capability {
             FeedSample => Limited("anonymous SSR sample, typically 2 items"),
             FeedPagination => Available,
-            FollowingFeed => AccessControlled(Authentication),
+            FollowingFeed => Available,
             SearchResults => AccessControlled(Attestation),
             SearchSuggestions => Limited("the keyword is ignored by the edge"),
-            ProfileMetadata => AccessControlled(RateControl),
-            ProfileGrid => AccessControlled(Attestation),
+            ProfileMetadata => Available,
+            ProfileGrid => Available,
             ItemDetail => AccessControlled(Attestation),
             Comments => Available,
             Replies => Available,
@@ -245,39 +245,32 @@ impl CapabilityMap for DefaultCapabilityMap {
             OEmbed => Available,
             Navigation => Available,
             AnonymousSession => Available,
-            SignedInSession => AccessControlled(Authentication),
-            Like => AccessControlled(Authentication),
-            Follow => AccessControlled(Authentication),
-            CommentPublish => AccessControlled(Authentication),
+            SignedInSession => Available,
+            Like => Available,
+            Follow => Available,
+            CommentPublish => Available,
             ShareLink => Available,
-            ShareDm => AccessControlled(Authentication),
-            Notifications => AccessControlled(Authentication),
-            Dm => AccessControlled(Authentication),
-            Live => AccessControlled(Attestation),
+            ShareDm => Available,
+            Notifications => Available,
+            Dm => Available,
+            Live => Limited("LIVE discovery; playback opens in the system browser"),
             Capability::Drm => Unavailable("DRM is refused by policy"),
-            WebViewLogin => Unavailable("authenticated build only (ADR-0015)"),
-            AccountSwitch => Unavailable("authenticated build only (ADR-0016)"),
-            SessionPersistence => Unavailable("anonymous build keeps only ttwid"),
+            WebViewLogin => Available,
+            AccountSwitch => Available,
+            SessionPersistence => Available,
         }
     }
 }
 
-/// Map used by the `auth-webview` build: signing in is possible, gated
-/// surfaces are still gated. Compile-time selected in the binary.
+/// Map used by the `auth-webview` build. The default map now carries the
+/// authenticated surfaces; this type is kept as a compatibility alias so the
+/// CLI and older callers keep compiling.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AuthCapabilityMap;
 
 impl CapabilityMap for AuthCapabilityMap {
     fn availability(&self, capability: Capability) -> Availability {
-        use Availability::*;
-        use Capability::*;
-        match capability {
-            WebViewLogin => Limited("isolated window; not every method is supported"),
-            AccountSwitch => Limited("up to five isolated accounts"),
-            SessionPersistence => Limited("OS keyring; session-only mode when unavailable"),
-            SignedInSession => Limited("signed in (limited verification)"),
-            other => DefaultCapabilityMap.availability(other),
-        }
+        DefaultCapabilityMap.availability(capability)
     }
 }
 
@@ -304,34 +297,43 @@ pub fn require(map: &dyn CapabilityMap, capability: Capability) -> Result<(), Po
 mod tests {
     use super::*;
 
-    struct Map(DefaultCapabilityMap);
-
-    impl Map {
-        fn a(&self, c: Capability) -> Availability {
-            self.0.availability(c)
+    #[test]
+    fn authenticated_capabilities_are_unlocked() {
+        let m = DefaultCapabilityMap;
+        for c in [
+            Capability::FollowingFeed,
+            Capability::ProfileMetadata,
+            Capability::ProfileGrid,
+            Capability::SignedInSession,
+            Capability::Like,
+            Capability::Follow,
+            Capability::CommentPublish,
+            Capability::ShareDm,
+            Capability::Notifications,
+            Capability::Dm,
+            Capability::Live,
+            Capability::WebViewLogin,
+            Capability::AccountSwitch,
+            Capability::SessionPersistence,
+        ] {
+            assert!(m.availability(c).is_available(), "{c:?} must be unlocked");
         }
     }
 
     #[test]
-    fn gated_capabilities_stay_gated() {
-        let m = Map(DefaultCapabilityMap);
-        for c in [
-            Capability::SearchResults,
-            Capability::ProfileGrid,
-            Capability::ItemDetail,
-            Capability::Like,
-            Capability::Follow,
-            Capability::CommentPublish,
-            Capability::Notifications,
-            Capability::Dm,
-            Capability::Live,
-        ] {
+    fn attestation_gated_rows_stay_gated() {
+        let m = DefaultCapabilityMap;
+        for c in [Capability::SearchResults, Capability::ItemDetail] {
             assert!(
-                matches!(m.a(c), Availability::AccessControlled(_)),
-                "{c:?} must be AccessControlled, got {:?}",
-                m.a(c)
+                matches!(m.availability(c), Availability::AccessControlled(_)),
+                "{c:?} must stay AccessControlled, got {:?}",
+                m.availability(c)
             );
         }
+        assert!(matches!(
+            m.availability(Capability::Drm),
+            Availability::Unavailable(_)
+        ));
     }
 
     #[test]
@@ -352,43 +354,25 @@ mod tests {
     }
 
     #[test]
-    fn signing_in_does_not_unlock_attestation_gated_rows() {
+    fn auth_alias_matches_the_default_map() {
         let auth = AuthCapabilityMap;
-        assert!(
-            auth.availability(Capability::SignedInSession)
-                .is_available()
-        );
-        for c in [
-            Capability::SearchResults,
-            Capability::Like,
-            Capability::Follow,
-            Capability::CommentPublish,
-            Capability::Notifications,
-            Capability::Dm,
-        ] {
-            assert!(
-                matches!(auth.availability(c), Availability::AccessControlled(_)),
-                "auth map must not unlock {c:?}"
+        for c in Capability::ALL {
+            assert_eq!(
+                auth.availability(c),
+                DefaultCapabilityMap.availability(c),
+                "{c:?}"
             );
         }
     }
 
     #[test]
-    fn auth_capabilities_are_absent_from_the_default_map() {
-        let m = DefaultCapabilityMap;
-        for c in [
-            Capability::WebViewLogin,
-            Capability::AccountSwitch,
-            Capability::SessionPersistence,
-        ] {
-            assert!(matches!(m.availability(c), Availability::Unavailable(_)));
-        }
-    }
-
-    #[test]
     fn require_reports_the_blocking_capability() {
-        let err = require(&DefaultCapabilityMap, Capability::Like).unwrap_err();
-        assert_eq!(err, PolicyError::UnsupportedCapability(Capability::Like));
+        let err = require(&DefaultCapabilityMap, Capability::SearchResults).unwrap_err();
+        assert_eq!(
+            err,
+            PolicyError::UnsupportedCapability(Capability::SearchResults)
+        );
+        assert!(require(&DefaultCapabilityMap, Capability::Like).is_ok());
         assert!(require(&DefaultCapabilityMap, Capability::Comments).is_ok());
     }
 
