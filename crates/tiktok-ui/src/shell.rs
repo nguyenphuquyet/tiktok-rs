@@ -879,13 +879,14 @@ impl Shell {
         self.feed = feed;
     }
 
-    /// Consume the one-shot load-more request raised when the viewer reaches
-    /// the last card. The binary turns it into a background live fetch.
+    /// Consume the one-shot load-more request raised when the viewer crosses
+    /// the feed's prefetch threshold. The binary turns it into a background
+    /// live fetch.
     pub fn take_feed_more_request(&mut self) -> bool {
         std::mem::take(&mut self.feed_more_requested)
     }
 
-    /// Mark the background load-more state. While loading, the end-of-feed
+    /// Mark the background load-more state. While loading, the prefetch
     /// trigger is suppressed and stale status/error labels are cleared.
     pub fn set_feed_loading_more(&mut self, loading: bool) {
         self.feed_loading_more = loading;
@@ -935,7 +936,8 @@ impl Shell {
     }
 
     /// Record why load-more failed. Automatic retries stay suppressed while
-    /// the viewer remains on the last card, so a WAF challenge is not hammered.
+    /// the viewer remains past the prefetch threshold, so a WAF challenge is
+    /// not hammered.
     pub fn fail_feed_more(&mut self, message: impl Into<String>) {
         self.feed_loading_more = false;
         self.feed_more_requested = false;
@@ -2536,11 +2538,14 @@ impl Shell {
         }
 
         let index = self.pager.nearest_index();
-        // End-of-feed trigger: reaching the last card raises one background
-        // load-more request. Failures and exhausted feeds suppress the trigger
-        // so a WAF challenge or a fixed fixture is never hammered in a loop.
-        let at_last = index + 1 >= self.feed.len();
-        if at_last
+        // Prefetch trigger: crossing the halfway point of the loaded feed
+        // raises one background load-more request so the next page is already
+        // in hand before the viewer reaches the last card. Small feeds still
+        // wait for their final card, and failures or exhaustion suppress the
+        // trigger so a WAF challenge or fixed fixture is never hammered.
+        let trigger_index = (self.feed.len() / 2).max(2).min(self.feed.len());
+        let at_prefetch = index + 1 >= trigger_index;
+        if at_prefetch
             && !self.feed_loading_more
             && !self.feed_more_requested
             && !self.feed_more_exhausted
@@ -2548,7 +2553,7 @@ impl Shell {
         {
             self.feed_more_requested = true;
         }
-        if !at_last && !self.feed_loading_more {
+        if !at_prefetch && !self.feed_loading_more {
             self.feed_more_error = None;
         }
         if self.feed_loading_more || self.feed_more_requested {
@@ -6045,6 +6050,28 @@ mod tests {
     }
 
     #[test]
+    fn feed_more_prefetches_at_halfway_of_a_twelve_item_feed() {
+        let context = egui::Context::default();
+        let cards: Vec<FeedCard> = (0..12)
+            .map(|index| card(&format!("video-{index}"), &format!("author-{index}")))
+            .collect();
+        let mut shell = Shell::new(cards);
+        shell.set_language(Language::En);
+        let _ = frame_text(&context, &mut shell, 0.0);
+        assert!(!shell.take_feed_more_request());
+
+        // 5th video (index 4): still before halfway, no request.
+        shell.pager.jump_to(4);
+        let _ = frame_text(&context, &mut shell, 0.02);
+        assert!(!shell.take_feed_more_request());
+
+        // 6th video (index 5): halfway point raises the prefetch request.
+        shell.pager.jump_to(5);
+        let _ = frame_text(&context, &mut shell, 0.04);
+        assert!(shell.take_feed_more_request());
+    }
+
+    #[test]
     fn feed_more_triggers_once_at_last_item_and_renders_status() {
         let context = egui::Context::default();
         let mut shell = Shell::new(feed());
@@ -6077,7 +6104,7 @@ mod tests {
         assert!(text.contains("Could not load more"), "{text}");
         assert!(text.contains("Blocked by WAF challenge"), "{text}");
 
-        // Moving back to an earlier card clears the error and re-arms end-of-feed.
+        // Moving back before the threshold clears the error and re-arms prefetch.
         shell.pager.jump_to(0);
         let _ = frame_text(&context, &mut shell, 0.10);
         assert!(shell.feed_more_error.is_none());

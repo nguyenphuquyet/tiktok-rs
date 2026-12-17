@@ -428,6 +428,13 @@ impl WebClient {
     /// GET a URL and classify the body. The body is streamed and abandoned once
     /// it would exceed [`MAX_BODY_BYTES`].
     pub async fn get(&self, url: Url) -> Result<Fetch, WebError> {
+        let (fetch, _) = self.get_with_headers(url).await?;
+        Ok(fetch)
+    }
+
+    /// GET variant that also returns the response headers so the signer can
+    /// read the public cookies TikTok issues on its own `/foryou` page.
+    pub(crate) async fn get_with_headers(&self, url: Url) -> Result<(Fetch, HeaderMap), WebError> {
         self.policy.check(&url)?;
         let request = self
             .client
@@ -441,10 +448,11 @@ impl WebClient {
         let mut response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
-                return Ok(Fetch::NetworkError {
+                let fetch = Fetch::NetworkError {
                     url,
                     message: network_message(&error),
-                });
+                };
+                return Ok((fetch, HeaderMap::new()));
             }
         };
 
@@ -456,25 +464,28 @@ impl WebClient {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
                     if body.len() + chunk.len() > MAX_BODY_BYTES {
-                        return Ok(Fetch::TooLarge {
+                        let fetch = Fetch::TooLarge {
                             url,
                             limit: MAX_BODY_BYTES,
                             observed: body.len() + chunk.len(),
-                        });
+                        };
+                        return Ok((fetch, headers));
                     }
                     body.extend_from_slice(&chunk);
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    return Ok(Fetch::NetworkError {
+                    let fetch = Fetch::NetworkError {
                         url,
                         message: network_message(&error),
-                    });
+                    };
+                    return Ok((fetch, headers));
                 }
             }
         }
 
-        Ok(classify(&url, status, &headers, &body))
+        let fetch = classify(&url, status, &headers, &body);
+        Ok((fetch, headers))
     }
 
     /// GET a media asset (cover, avatar) with the same host policy but no
@@ -532,7 +543,10 @@ impl WebClient {
     /// GET a media segment with an optional `Range: bytes=N-` resume, a hard
     /// byte cap and cooperative cancellation.
     ///
-    /// CDN requests never carry the page identity cookie. A `206` is only
+    /// Media URLs signed by the recommend API live on `tiktok.com` and answer
+    /// 403 unless the in-memory signing session cookie and referer are sent,
+    /// so those headers are attached only for `tiktok.com` hosts. CDN and
+    /// loopback requests never carry the page session. A `206` is only
     /// treated as resumable when its `Content-Range` start matches
     /// `resume_from`; anything else is surfaced as a full replacement body so
     /// the caller can restart rather than splice corrupt media.
@@ -565,6 +579,7 @@ impl WebClient {
         } else {
             request
         };
+        let request = self.attach_media_session(request, &url).await;
 
         let mut response = match request.send().await {
             Ok(response) => response,

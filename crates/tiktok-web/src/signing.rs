@@ -179,6 +179,73 @@ fn valid_cookie_header(cookie_header: &str) -> bool {
         && !cookie_header.contains('\n')
 }
 
+/// Public cookies the `/foryou` page issues that the browser also holds and
+/// that the signed media endpoints expect alongside the request attestation.
+const SESSION_COOKIE_NAMES: [&str; 3] = ["ttwid", "tt_csrf_token", "tt_chain_token"];
+
+fn upsert_session_cookie(entries: &mut Vec<(String, String)>, name: &str, value: &str) {
+    if !SESSION_COOKIE_NAMES.contains(&name) {
+        return;
+    }
+    if value.is_empty()
+        || value.len() > 4096
+        || value
+            .bytes()
+            .any(|byte| byte <= 0x20 || byte >= 0x7f || byte == b';')
+    {
+        return;
+    }
+    if let Some(slot) = entries.iter_mut().find(|(existing, _)| existing == name) {
+        slot.1 = value.to_owned();
+    } else {
+        entries.push((name.to_owned(), value.to_owned()));
+    }
+}
+
+/// Merge the page-issued cookies from `/foryou` response `Set-Cookie` headers
+/// with any identity already held in memory, keeping only the fixed public
+/// session cookie names.
+fn merge_session_cookies(existing: &str, headers: &reqwest::header::HeaderMap) -> String {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for part in existing.split(';') {
+        if let Some((name, value)) = part.trim().split_once('=') {
+            upsert_session_cookie(&mut entries, name.trim(), value.trim());
+        }
+    }
+    for raw in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(text) = raw.to_str() else {
+            continue;
+        };
+        let first = text.split(';').next().unwrap_or_default().trim();
+        let Some((name, value)) = first.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        let attributes = text.to_ascii_lowercase();
+        let expired = attributes.contains("max-age=0")
+            || (attributes.contains("expires=")
+                && ["1970", "1999", "2000", "2010"]
+                    .iter()
+                    .any(|year| attributes.contains(year)));
+        if expired {
+            entries.retain(|(held, _)| held != name);
+            continue;
+        }
+        upsert_session_cookie(&mut entries, name, value);
+    }
+    let joined = entries
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if valid_cookie_header(&joined) {
+        joined
+    } else {
+        existing.to_owned()
+    }
+}
+
 fn init_script(bootstrap: &FeedBootstrap, ttwid: &str) -> String {
     let region =
         serde_json::to_string(&bootstrap.region).unwrap_or_else(|_| "\"sg-tiktok\"".to_owned());
@@ -595,12 +662,38 @@ fn recommend_url(
 }
 
 impl WebClient {
+    /// Attach the in-memory signing session cookie and a web referer to media
+    /// requests whose host is `tiktok.com` or a subdomain. Signed playback URLs
+    /// issued by the recommend API answer 403 without the session cookie and
+    /// referer; CDN and loopback hosts never receive either header.
+    pub(crate) async fn attach_media_session(
+        &self,
+        request: reqwest::RequestBuilder,
+        url: &Url,
+    ) -> reqwest::RequestBuilder {
+        if !crate::is_tiktok_host(url.host_str().unwrap_or_default()) {
+            return request;
+        }
+        let Some(session) = self.feed_session.lock().await.clone() else {
+            return request;
+        };
+        if !valid_cookie_header(&session.cookie_header) {
+            return request;
+        }
+        let Ok(cookie) = reqwest::header::HeaderValue::from_str(&session.cookie_header) else {
+            return request;
+        };
+        request
+            .header(COOKIE, cookie)
+            .header(reqwest::header::REFERER, "https://www.tiktok.com/")
+    }
+
     async fn ensure_feed_session(&self, base: &Url) -> Result<SessionLookup, WebError> {
         if let Some(session) = self.feed_session.lock().await.clone() {
             return Ok(SessionLookup::Ready(Box::new(session)));
         }
         let foryou = foryou_url(base)?;
-        let fetch = self.get(foryou).await?;
+        let (fetch, page_headers) = self.get_with_headers(foryou).await?;
         let html = match fetch {
             Fetch::Ok { body, .. } => body,
             other => return Ok(SessionLookup::Fetch(other)),
@@ -615,11 +708,12 @@ impl WebClient {
             return Err(WebError::Signing("signing script is too large"));
         }
         let ttwid = self.identity().unwrap_or_default();
-        let initial_cookie = if ttwid.is_empty() {
+        let existing_cookie = if ttwid.is_empty() {
             String::new()
         } else {
             format!("ttwid={ttwid}")
         };
+        let initial_cookie = merge_session_cookies(&existing_cookie, &page_headers);
         let policy = self.policy;
         let script = sdk_js.clone();
         let boot = bootstrap.clone();
@@ -789,11 +883,113 @@ mod tests {
     }
 
     #[test]
+    fn session_cookie_merge_keeps_page_issued_public_cookies() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            "ttwid=abc%7C1; Path=/; HttpOnly".parse().expect("cookie"),
+        );
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            "tt_csrf_token=csrf; path=/; domain=.tiktok.com"
+                .parse()
+                .expect("cookie"),
+        );
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            "tt_chain_token=chain==; path=/; expires=Tue, 15 Jun 2027 00:00:00 GMT"
+                .parse()
+                .expect("cookie"),
+        );
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            "unrelated=drop; path=/".parse().expect("cookie"),
+        );
+        let merged = merge_session_cookies("", &headers);
+        assert_eq!(
+            merged,
+            "ttwid=abc%7C1; tt_csrf_token=csrf; tt_chain_token=chain=="
+        );
+        assert_eq!(
+            merge_session_cookies("ttwid=kept", &reqwest::header::HeaderMap::new()),
+            "ttwid=kept"
+        );
+    }
+
+    #[test]
     fn cookie_parsing_preserves_base64_padding() {
         let header = "ttwid=abc; msToken=abc_def-123=; other=x";
         assert_eq!(
             cookie_value(header, "msToken").as_deref(),
             Some("abc_def-123=")
         );
+    }
+
+    #[tokio::test]
+    async fn media_session_headers_are_attached_only_to_tiktok_hosts() {
+        let client = WebClient::for_tests().expect("client");
+        {
+            let mut slot = client.feed_session.lock().await;
+            *slot = Some(FeedSession {
+                bootstrap: FeedBootstrap {
+                    mssdk_url: Url::parse("https://example.test/webmssdk.js").expect("url"),
+                    region: "sg-tiktok".to_owned(),
+                    report_domain: "mssdk-sg.tiktok.com".to_owned(),
+                    wid: "123".to_owned(),
+                    odin_id: "456".to_owned(),
+                    web_id_created_time: "789".to_owned(),
+                    client_ab_versions: "1,2,3".to_owned(),
+                    language: "en".to_owned(),
+                    app_region: "VN".to_owned(),
+                },
+                sdk_js: String::new(),
+                cookie_header: "ttwid=abc; msToken=def".to_owned(),
+                ms_token: "def".to_owned(),
+                ttwid: "abc".to_owned(),
+            });
+        }
+
+        let tiktok =
+            Url::parse("https://v16-webapp-prime.tiktok.com/video/tos/x.mp4").expect("tiktok url");
+        let built = client
+            .attach_media_session(client.client.get(tiktok.clone()), &tiktok)
+            .await
+            .build()
+            .expect("request");
+        assert_eq!(
+            built
+                .headers()
+                .get(COOKIE)
+                .and_then(|value| value.to_str().ok()),
+            Some("ttwid=abc; msToken=def")
+        );
+        assert_eq!(
+            built
+                .headers()
+                .get(reqwest::header::REFERER)
+                .and_then(|value| value.to_str().ok()),
+            Some("https://www.tiktok.com/")
+        );
+
+        for host in [
+            "https://v16m.tiktokv.com/video/x.mp4",
+            "https://p16-common-sign.tiktokcdn.com/x.jpeg",
+            "http://127.0.0.1:9/v.mp4",
+        ] {
+            let url = Url::parse(host).expect("url");
+            let built = client
+                .attach_media_session(client.client.get(url.clone()), &url)
+                .await
+                .build()
+                .expect("request");
+            assert!(
+                built.headers().get(COOKIE).is_none(),
+                "{host} received the session cookie"
+            );
+            assert!(
+                built.headers().get(reqwest::header::REFERER).is_none(),
+                "{host} received the web referer"
+            );
+        }
     }
 }
