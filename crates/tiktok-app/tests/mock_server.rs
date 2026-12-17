@@ -635,6 +635,74 @@ async fn a_transport_failure_is_a_redacted_network_state() {
 }
 
 #[tokio::test]
+async fn load_falls_back_to_the_signed_feed_when_the_ssr_scope_is_missing() {
+    let server = MockServer::start().await;
+    let base = server.uri();
+    // The island carries `webapp.app-context` (enough to bootstrap signing)
+    // but no `webapp.foryou.video` scope, so the SSR parse returns a parse
+    // error and the initial load must use the signed recommend endpoint.
+    let html = signed_feed_html(&base);
+    let sdk = fake_sdk_js(&base);
+    Mock::given(method("GET"))
+        .and(path("/foryou"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html; charset=utf-8")
+                .insert_header("set-cookie", "ttwid=test-ttwid; Path=/; HttpOnly")
+                .set_body_string(html),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sdk/webmssdk.js"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/javascript")
+                .set_body_string(sdk),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mssdk/web/resource"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .insert_header("set-cookie", "msToken=fake-ms-token; Path=/; HttpOnly")
+                .set_body_string("{}"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/recommend/item_list/"))
+        .and(query_param("cursor", "0"))
+        .and(query_param("count", "12"))
+        .and(query_param("X-Bogus", "fake-bogus"))
+        .and(query_param("X-Gnarly", "fake-gnarly"))
+        .and(query_param("X-Dynosaur", "fake-dynosaur"))
+        .and(header_regex("cookie", "ttwid=test-ttwid"))
+        .and(header_regex("cookie", "msToken=fake-ms-token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string(feed_page_json(&["900", "901", "902"], true)),
+        )
+        .mount(&server)
+        .await;
+
+    let client = test_client(&server);
+    let service = LiveFeedService::new(client.clone(), Box::new(DefaultCapabilityMap));
+    let page = service.load().await.expect("signed fallback");
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["900", "901", "902"]
+    );
+    assert_eq!(client.feed_cursor(), Some(3));
+}
+
+#[tokio::test]
 async fn load_more_filters_seen_ids_and_in_page_duplicates() {
     let server = MockServer::start().await;
     let base = server.uri();

@@ -388,8 +388,21 @@ impl LiveFeedService {
         Self { client, map }
     }
 
+    /// Load the first feed page. The public SSR page is tried first; when its
+    /// hydration island is missing, malformed, or no longer carries the For You
+    /// scope (or it yields no items), fall back to the signed recommend API so
+    /// the app still starts with a full page instead of surfacing a parse error.
     pub async fn load(&self) -> Result<FeedPage, AppError> {
-        self.fetch_page().await
+        match self.fetch_page().await {
+            Ok(page) if !page.items.is_empty() => Ok(page),
+            Ok(_) | Err(AppError::Parse(_)) => {
+                let page = self.fetch_signed_page(None).await?;
+                let cursor = page.cursor.or(Some(page.items.len() as u64));
+                self.client.set_feed_cursor(cursor);
+                Ok(page)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Extend the feed through TikTok's signed For You pagination endpoint.
