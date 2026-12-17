@@ -150,13 +150,17 @@ impl Movie {
             .iter()
             .find(|header| &header.kind == b"moov")
             .ok_or(MediaError::Malformed("missing moov box"))?;
-        let moov_children = child_boxes(bytes, moov.payload_start, moov.end, 1)?;
+        Self::parse_moov_payload(&bytes[moov.payload_start..moov.end], bytes.len() as u64)
+    }
+
+    fn parse_moov_payload(payload: &[u8], file_limit: u64) -> Result<Self, MediaError> {
+        let moov_children = child_boxes(payload, 0, payload.len(), 1)?;
         let mut movie_timescale = None;
         let mut tracks = Vec::new();
         for child in &moov_children {
             match &child.kind {
-                b"mvhd" => movie_timescale = parse_mvhd(bytes, child),
-                b"trak" => tracks.push(parse_trak(bytes, child, movie_timescale)?),
+                b"mvhd" => movie_timescale = parse_mvhd(payload, child),
+                b"trak" => tracks.push(parse_trak(payload, child, movie_timescale, file_limit)?),
                 _ => {}
             }
         }
@@ -205,6 +209,30 @@ impl Movie {
         })
     }
 
+    /// Index of the latest sync sample at or before `target_ms` (clamped to 0).
+    pub fn video_keyframe_index_at(&self, target_ms: u64) -> usize {
+        let target = target_ms.min(self.duration_ms) as i64;
+        self.video
+            .samples
+            .iter()
+            .enumerate()
+            .filter(|(_, sample)| sample.keyframe && self.video_pts_ms(sample) <= target)
+            .map(|(index, _)| index)
+            .next_back()
+            .unwrap_or(0)
+    }
+
+    /// Presentation end timestamp of one video sample in milliseconds.
+    pub fn video_sample_end_ms(&self, sample: &Sample) -> u64 {
+        let start = self.video_pts_ms(sample).max(0) as u64;
+        let duration = ticks_to_ms(i64::from(sample.duration), self.video.timescale).max(0) as u64;
+        start.saturating_add(duration)
+    }
+
+    pub fn video_pts_ms(&self, sample: &Sample) -> i64 {
+        ticks_to_ms(sample.pts, self.video.timescale)
+    }
+
     pub fn video_sample<'a>(&self, bytes: &'a [u8], index: usize) -> Result<&'a [u8], MediaError> {
         sample_slice(bytes, &self.video.samples, index)
     }
@@ -217,15 +245,149 @@ impl Movie {
         sample_slice(bytes, &audio.samples, index)
     }
 
-    pub fn video_pts_ms(&self, sample: &Sample) -> i64 {
-        ticks_to_ms(sample.pts, self.video.timescale)
-    }
-
     pub fn audio_pts_ms(&self, sample: &Sample) -> Option<i64> {
         self.audio
             .as_ref()
             .map(|audio| ticks_to_ms(sample.pts, audio.timescale))
     }
+}
+
+/// One step of incremental metadata discovery. `Need` is a half-open byte
+/// span (exclusive end) that must be supplied before parsing can continue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataStep {
+    Ready(Movie),
+    Need { start: u64, end: u64 },
+}
+
+/// Parse `ftyp`/other top-level boxes and `moov` from sparse byte ranges.
+/// A tail `moov` is requested only after its box header is known; non-`moov`
+/// payloads (such as `mdat`) are skipped instead of buffered.
+pub fn parse_movie_metadata(
+    ranges: &[(u64, &[u8])],
+    total_len: Option<u64>,
+) -> Result<MetadataStep, MediaError> {
+    if let Some(total) = total_len
+        && total > MAX_MEDIA_BYTES as u64
+    {
+        return Err(MediaError::Unsupported("media larger than in-memory cap"));
+    }
+    if total_len == Some(0) {
+        return Err(MediaError::Malformed("file shorter than a box header"));
+    }
+    let mut cursor = 0_u64;
+    let mut boxes = 0_usize;
+    loop {
+        if let Some(total) = total_len
+            && cursor >= total
+        {
+            return Err(MediaError::Malformed("missing moov box"));
+        }
+        boxes += 1;
+        if boxes > MAX_BOXES {
+            return Err(MediaError::Malformed("too many boxes"));
+        }
+        let Some(header) = read_ranges(ranges, cursor, 8) else {
+            return Ok(MetadataStep::Need {
+                start: cursor,
+                end: cursor.saturating_add(8),
+            });
+        };
+        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let kind = [header[4], header[5], header[6], header[7]];
+        let (size, header_len) = if size32 == 1 {
+            let Some(extended) = read_ranges(ranges, cursor + 8, 8) else {
+                return Ok(MetadataStep::Need {
+                    start: cursor + 8,
+                    end: cursor + 16,
+                });
+            };
+            let size = u64::from_be_bytes([
+                extended[0],
+                extended[1],
+                extended[2],
+                extended[3],
+                extended[4],
+                extended[5],
+                extended[6],
+                extended[7],
+            ]);
+            (size, 16_u64)
+        } else if size32 == 0 {
+            let Some(total) = total_len else {
+                return Err(MediaError::Malformed("box extends to unknown file end"));
+            };
+            (total.saturating_sub(cursor), 8_u64)
+        } else {
+            (u64::from(size32), 8_u64)
+        };
+        if size < header_len {
+            return Err(MediaError::Malformed("box smaller than its header"));
+        }
+        let end = cursor
+            .checked_add(size)
+            .ok_or(MediaError::Malformed("box size overflow"))?;
+        if let Some(total) = total_len
+            && end > total
+        {
+            return Err(MediaError::Malformed("box extends past file"));
+        }
+        if &kind == b"moov" {
+            let payload_start = cursor + header_len;
+            let payload_len = usize::try_from(end - payload_start)
+                .map_err(|_| MediaError::Malformed("moov size overflow"))?;
+            if payload_len > MAX_MEDIA_BYTES {
+                return Err(MediaError::Unsupported("media larger than in-memory cap"));
+            }
+            let Some(payload) = read_ranges(ranges, payload_start, payload_len) else {
+                return Ok(MetadataStep::Need {
+                    start: payload_start,
+                    end,
+                });
+            };
+            let movie =
+                Movie::parse_moov_payload(&payload, total_len.unwrap_or(MAX_MEDIA_BYTES as u64))?;
+            return Ok(MetadataStep::Ready(movie));
+        }
+        cursor = end;
+    }
+}
+
+fn read_ranges(ranges: &[(u64, &[u8])], offset: u64, len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let end = offset.checked_add(len as u64)?;
+    let mut out = vec![0_u8; len];
+    let mut cursor = offset;
+    while cursor < end {
+        let mut best: Option<(u64, &[u8])> = None;
+        for &(start, data) in ranges {
+            if data.is_empty() {
+                continue;
+            }
+            let seg_end = start.checked_add(data.len() as u64)?;
+            if start <= cursor && cursor < seg_end {
+                let reach = seg_end.min(end);
+                if best.is_none_or(|(best_start, best_data)| {
+                    best_start + (best_data.len() as u64) < reach
+                }) {
+                    best = Some((start, data));
+                }
+            }
+        }
+        let (start, data) = best?;
+        let rel = usize::try_from(cursor - start).ok()?;
+        let available = data.len().checked_sub(rel)?;
+        let take = available.min(usize::try_from(end - cursor).ok()?);
+        if take == 0 {
+            return None;
+        }
+        let dst = usize::try_from(cursor - offset).ok()?;
+        out[dst..dst + take].copy_from_slice(&data[rel..rel + take]);
+        cursor += take as u64;
+    }
+    Some(out)
 }
 
 /// Read and parse an MP4 file, returning the parsed movie and its bytes.
@@ -358,6 +520,7 @@ fn parse_trak(
     bytes: &[u8],
     trak: &BoxHeader,
     _movie_timescale: Option<u32>,
+    file_limit: u64,
 ) -> Result<ParsedTrack, MediaError> {
     let children = child_boxes(bytes, trak.payload_start, trak.end, 2)?;
     let mut tkhd_dims = (0_u32, 0_u32);
@@ -421,11 +584,16 @@ fn parse_trak(
         .ok_or(MediaError::Malformed("minf without stbl"))?;
     let stbl_children = child_boxes(bytes, stbl.payload_start, stbl.end, 5)?;
     match handler {
-        Some([b'v', b'i', b'd', b'e']) => {
-            parse_video_track(bytes, &stbl_children, timescale, duration_ticks, tkhd_dims)
-        }
+        Some([b'v', b'i', b'd', b'e']) => parse_video_track(
+            bytes,
+            &stbl_children,
+            timescale,
+            duration_ticks,
+            tkhd_dims,
+            file_limit,
+        ),
         Some([b's', b'o', b'u', b'n']) => {
-            match parse_audio_track(bytes, &stbl_children, timescale, duration_ticks) {
+            match parse_audio_track(bytes, &stbl_children, timescale, duration_ticks, file_limit) {
                 Ok(track) => Ok(track),
                 Err(MediaError::Unsupported(message)) => {
                     let _ = message;
@@ -451,6 +619,7 @@ fn parse_sample_tables(
     bytes: &[u8],
     children: &[BoxHeader],
     timescale: u32,
+    file_limit: u64,
 ) -> Result<SampleTables, MediaError> {
     let mut stts: Vec<(u32, u32)> = Vec::new();
     let mut ctts: Vec<(u32, i32)> = Vec::new();
@@ -669,7 +838,7 @@ fn parse_sample_tables(
         let end = offset
             .checked_add(u64::from(sizes[index]))
             .ok_or(MediaError::Malformed("sample end overflow"))?;
-        if end > bytes.len() as u64 {
+        if end > file_limit {
             return Err(MediaError::Malformed("sample lies outside the file"));
         }
     }
@@ -715,6 +884,7 @@ fn parse_video_track(
     timescale: u32,
     mdhd_duration: u64,
     tkhd_dims: (u32, u32),
+    file_limit: u64,
 ) -> Result<ParsedTrack, MediaError> {
     let stsd = children
         .iter()
@@ -762,7 +932,7 @@ fn parse_video_track(
         .find(|header| &header.kind == b"avcC")
         .ok_or(MediaError::Malformed("avc1 without avcC"))?;
     let avc = parse_avcc(&bytes[avcc.payload_start..avcc.end])?;
-    let tables = parse_sample_tables(bytes, children, timescale)?;
+    let tables = parse_sample_tables(bytes, children, timescale, file_limit)?;
     let samples = build_samples(&tables)?;
     let duration_ms = {
         let from_mdhd = ticks_to_ms(i64::try_from(mdhd_duration).unwrap_or(i64::MAX), timescale);
@@ -855,6 +1025,7 @@ fn parse_audio_track(
     children: &[BoxHeader],
     timescale: u32,
     mdhd_duration: u64,
+    file_limit: u64,
 ) -> Result<ParsedTrack, MediaError> {
     let stsd = children
         .iter()
@@ -900,7 +1071,7 @@ fn parse_audio_track(
         codec = aac.codec_label();
         config.extend_from_slice(asc);
     }
-    let tables = parse_sample_tables(bytes, children, timescale)?;
+    let tables = parse_sample_tables(bytes, children, timescale, file_limit)?;
     let samples = build_samples(&tables)?;
     let from_mdhd = ticks_to_ms(i64::try_from(mdhd_duration).unwrap_or(i64::MAX), timescale);
     let from_samples = ticks_to_ms(tables.duration_ticks as i64, timescale);
@@ -1335,5 +1506,72 @@ mod tests {
         let mut broken = movie.clone();
         broken.video.samples[0].offset = bytes.len() as u64;
         assert!(broken.video_sample(&bytes, 0).is_err());
+    }
+
+    #[test]
+    fn incremental_metadata_discovers_a_trailing_moov_from_sparse_ranges() {
+        let bytes = std::fs::read(fixture_path("testh264_3s.mp4")).expect("fixture");
+        let total = bytes.len() as u64;
+        let prefix: &[u8] = &bytes[..64];
+        let ranges = [(0_u64, prefix)];
+
+        // Only ftyp/free/mdat header are known: mdat is skipped without
+        // buffering it, and the parser asks for the tail moov header.
+        let step = parse_movie_metadata(&ranges, Some(total)).expect("step 1");
+        let MetadataStep::Need { start, end } = step else {
+            panic!("expected a tail moov header request, got {step:?}");
+        };
+        assert_eq!(end, start + 8);
+        let header = &bytes[start as usize..end as usize];
+
+        // With the box header available the parser asks for the compressed
+        // moov payload, not the whole file.
+        let ranges = [(0_u64, prefix), (start, header)];
+        let step = parse_movie_metadata(&ranges, Some(total)).expect("step 2");
+        let MetadataStep::Need {
+            start: payload_start,
+            end: payload_end,
+        } = step
+        else {
+            panic!("expected a moov payload request, got {step:?}");
+        };
+        assert_eq!(payload_start, start + 8);
+        assert_eq!(payload_end, total);
+        let payload = &bytes[payload_start as usize..payload_end as usize];
+
+        let ranges = [(0_u64, prefix), (start, header), (payload_start, payload)];
+        let MetadataStep::Ready(movie) =
+            parse_movie_metadata(&ranges, Some(total)).expect("step 3")
+        else {
+            panic!("expected parsed movie metadata");
+        };
+        assert_eq!(movie.duration_ms, 3066);
+        assert_eq!(movie.video.width, 1080);
+        assert!(movie.video.samples.len() > 10);
+        assert!(movie.video.samples[0].offset >= 40);
+    }
+
+    #[test]
+    fn keyframe_and_sample_end_helpers_cover_the_duration() {
+        let (movie, _bytes) = open_movie(&fixture_path("testh264_3s.mp4")).expect("fixture");
+        assert_eq!(movie.video_keyframe_index_at(0), 0);
+        let later = movie.video_keyframe_index_at(1500);
+        let expected = movie
+            .video
+            .samples
+            .iter()
+            .enumerate()
+            .filter(|(_, sample)| sample.keyframe && movie.video_pts_ms(sample) <= 1500)
+            .map(|(index, _)| index)
+            .next_back()
+            .unwrap_or(0);
+        assert_eq!(later, expected);
+        assert!(movie.video.samples[later].keyframe);
+        assert!(movie.video_pts_ms(&movie.video.samples[later]) <= 1500);
+        let mut max_end = 0;
+        for sample in &movie.video.samples {
+            max_end = max_end.max(movie.video_sample_end_ms(sample));
+        }
+        assert!(max_end >= movie.duration_ms.saturating_sub(100));
     }
 }

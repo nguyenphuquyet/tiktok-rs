@@ -38,6 +38,7 @@ pub enum Icon {
     ChevronRight,
     Minimize,
     Maximize,
+    Restore,
     Close,
     Check,
     Half,
@@ -75,6 +76,7 @@ impl Icon {
             Self::ChevronRight => "forward",
             Self::Minimize => "minimize",
             Self::Maximize => "maximize",
+            Self::Restore => "restore",
             Self::Close => "close",
             Self::Check => "available",
             Self::Half => "sample",
@@ -119,6 +121,7 @@ impl Icon {
             Self::ChevronRight => '\u{e06f}',
             Self::Minimize => '\u{e11c}',
             Self::Maximize => '\u{e167}',
+            Self::Restore => '\u{e09e}',
             Self::Close => '\u{e1b2}',
             Self::Check => '\u{e06c}',
             Self::Half => '\u{e2b2}',
@@ -877,7 +880,7 @@ pub fn format_count(value: u64) -> String {
 mod tests {
     use super::*;
 
-    fn all_icons() -> [Icon; 32] {
+    fn all_icons() -> [Icon; 33] {
         [
             Icon::Home,
             Icon::Compass,
@@ -895,6 +898,7 @@ mod tests {
             Icon::ChevronRight,
             Icon::Minimize,
             Icon::Maximize,
+            Icon::Restore,
             Icon::Close,
             Icon::Check,
             Icon::Half,

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use crate::audio::{AudioControl, AudioOutputMode, AudioPipeline, AudioStatus};
 use crate::decode::{OpenH264Backend, yuv_to_frame};
 use crate::mp4::{Movie, open_movie};
+use crate::stream::{MediaBuffer, read_sample};
 use crate::{Frame, MediaError, VideoBackend};
 
 /// Default decoded-frame queue bound (ADR-0013 invariant: ~8–12 frames).
@@ -36,6 +37,8 @@ const PRESENT_TOLERANCE_MS: i64 = 18;
 /// Bounded worker wait while playing/looping so clock milestones (end of
 /// clip, loop restart) are noticed even when no frame is taken.
 const PLAYING_POLL: Duration = Duration::from_millis(50);
+/// Worker retry period while the next media sample has not arrived yet.
+const NEED_BYTES_POLL: Duration = Duration::from_millis(4);
 
 /// Audio track metadata parsed from the container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,17 +243,10 @@ struct Cursor {
 }
 
 impl Cursor {
-    fn new(movie: &Movie, target_ms: u64, _bytes: &[u8]) -> Result<Self, MediaError> {
+    fn new(movie: &Movie, target_ms: u64) -> Result<Self, MediaError> {
         let target = target_ms.min(movie.duration_ms);
         let video = &movie.video;
-        let keyframe_index = video
-            .samples
-            .iter()
-            .enumerate()
-            .filter(|(_, sample)| sample.keyframe && movie.video_pts_ms(sample) <= target as i64)
-            .map(|(index, _)| index)
-            .next_back()
-            .unwrap_or(0);
+        let keyframe_index = movie.video_keyframe_index_at(target);
         let mut display_pts: Vec<i64> = video.samples[keyframe_index..]
             .iter()
             .map(|sample| movie.video_pts_ms(sample))
@@ -315,16 +311,16 @@ impl Cursor {
         }
     }
 
-    fn step(&mut self, movie: &Movie, bytes: &[u8]) -> Result<Option<Frame>, MediaError> {
+    fn step(&mut self, movie: &Movie, buffer: &MediaBuffer) -> Result<Step, MediaError> {
         if let Some(frame) = self.pending.pop_front() {
             if self.flushed && self.pending.is_empty() {
                 self.eos = true;
             }
-            return Ok(Some(frame));
+            return Ok(Step::Frame(Some(frame)));
         }
         if self.flushed {
             self.eos = true;
-            return Ok(None);
+            return Ok(Step::Frame(None));
         }
         if self.sample_index >= movie.video.samples.len() {
             let frames = self.backend.flush()?;
@@ -335,32 +331,41 @@ impl Cursor {
             if self.pending.is_empty() {
                 self.eos = true;
             }
-            return Ok(self.pending.pop_front());
+            return Ok(Step::Frame(self.pending.pop_front()));
         }
-        let sample = movie.video_sample(bytes, self.sample_index)?;
+        let sample = movie.video.samples[self.sample_index];
+        let Some(data) = read_sample(buffer, &sample)? else {
+            return Ok(Step::NeedBytes);
+        };
         self.sample_index += 1;
+        let sample_bytes = data.as_slice();
         let pts = self.peek_pts();
         if pts < self.target_ms as i64 {
             // Decode reference frames before a seek target without paying for
             // RGBA conversion; only the picture presented at the target needs
             // pixels on the UI thread.
-            if self.backend.decode_discard(sample)? {
+            if self.backend.decode_discard(sample_bytes)? {
                 self.display_index += 1;
                 self.dropped_before_target += 1;
             }
-            return Ok(None);
+            return Ok(Step::Frame(None));
         }
         let color = self.backend.color();
         let decoded = self
             .backend
-            .decode_picture(sample, |yuv| yuv_to_frame(yuv, pts, color))?;
+            .decode_picture(sample_bytes, |yuv| yuv_to_frame(yuv, pts, color))?;
         if let Some(frame) = decoded {
             self.display_index += 1;
             self.pending.push_back(frame);
-            return Ok(self.pending.pop_front());
+            return Ok(Step::Frame(self.pending.pop_front()));
         }
-        Ok(None)
+        Ok(Step::Frame(None))
     }
+}
+
+enum Step {
+    Frame(Option<Frame>),
+    NeedBytes,
 }
 
 /// Playback engine owning the worker thread and the shared state.
@@ -374,30 +379,43 @@ impl PlaybackEngine {
     /// Open a local MP4, parse it synchronously, and start the decode worker.
     pub fn open(path: &Path, options: PlayerOptions) -> Result<Self, MediaError> {
         let (movie, bytes) = open_movie(path)?;
-        Self::start(movie, bytes, options)
+        Self::start(movie, Arc::new(MediaBuffer::from_bytes(bytes)), options)
     }
 
     /// Open an in-memory MP4 (e.g. a live variant fetched within the asset cap),
     /// parse it synchronously, and start the decode worker.
     pub fn open_bytes(bytes: Vec<u8>, options: PlayerOptions) -> Result<Self, MediaError> {
         let movie = Movie::parse(&bytes)?;
-        Self::start(movie, bytes, options)
+        Self::start(movie, Arc::new(MediaBuffer::from_bytes(bytes)), options)
     }
 
-    fn start(movie: Movie, bytes: Vec<u8>, options: PlayerOptions) -> Result<Self, MediaError> {
+    /// Open a parsed movie backed by a growing/sparse streaming buffer. The
+    /// worker blocks on missing samples and resumes as chunks append.
+    pub fn open_stream(
+        movie: Movie,
+        buffer: Arc<MediaBuffer>,
+        options: PlayerOptions,
+    ) -> Result<Self, MediaError> {
+        Self::start(movie, buffer, options)
+    }
+
+    fn start(
+        movie: Movie,
+        bytes: Arc<MediaBuffer>,
+        options: PlayerOptions,
+    ) -> Result<Self, MediaError> {
         let duration_ms = movie.duration_ms;
         let audio = movie.audio.as_ref().map(|track| AudioInfo {
             codec: track.codec,
             sample_rate: track.sample_rate,
             channels: track.channels,
         });
-        let bytes: Arc<[u8]> = Arc::from(bytes);
         // Start audio before the video worker so the clock is already running
         // when the first frame is presented. A decode/output failure degrades
         // to the wall clock rather than failing video playback.
         let (audio_pipeline, audio_clock, audio_error) = match options.audio {
             AudioOutputMode::Off => (None, None, None),
-            mode => match AudioPipeline::start(&movie, Arc::clone(&bytes), mode) {
+            mode => match AudioPipeline::start_buffer(&movie, Arc::clone(&bytes), mode) {
                 Ok(Some(pipeline)) => {
                     let control = pipeline.control();
                     control.set_playing(true);
@@ -676,7 +694,7 @@ impl Drop for PlaybackEngine {
     }
 }
 
-fn worker_loop(movie: Movie, bytes: Arc<[u8]>, shared: Arc<Shared>) {
+fn worker_loop(movie: Movie, buffer: Arc<MediaBuffer>, shared: Arc<Shared>) {
     let mut cursor: Option<Cursor> = None;
     let mut current_generation = 0_u64;
     loop {
@@ -752,7 +770,7 @@ fn worker_loop(movie: Movie, bytes: Arc<[u8]>, shared: Arc<Shared>) {
             }
             Action::Reset(target) => {
                 drop(guard);
-                match Cursor::new(&movie, target, &bytes) {
+                match Cursor::new(&movie, target) {
                     Ok(new_cursor) => cursor = Some(new_cursor),
                     Err(error) => {
                         let mut state = shared.lock();
@@ -769,7 +787,7 @@ fn worker_loop(movie: Movie, bytes: Arc<[u8]>, shared: Arc<Shared>) {
                 let Some(active) = cursor.as_mut() else {
                     continue;
                 };
-                let result = active.step(&movie, &bytes);
+                let result = active.step(&movie, &buffer);
                 let dropped_before_target = active.take_dropped_before_target();
                 let target_ms = active.target_ms();
                 let eos_now = active.is_eos();
@@ -778,6 +796,15 @@ fn worker_loop(movie: Movie, bytes: Arc<[u8]>, shared: Arc<Shared>) {
                     continue;
                 }
                 state.dropped_frames += dropped_before_target;
+                let result = match result {
+                    Ok(Step::Frame(frame)) => Ok(frame),
+                    Ok(Step::NeedBytes) => {
+                        drop(state);
+                        thread::sleep(NEED_BYTES_POLL);
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                };
                 match result {
                     Ok(Some(frame)) => {
                         if state.seek_request.is_some() {
@@ -1032,5 +1059,54 @@ mod tests {
         }
         assert!(wrapped, "loop did not restart");
         assert!(!engine.snapshot().ended);
+    }
+
+    #[test]
+    fn progressive_stream_waits_for_samples_and_resumes_as_chunks_append() {
+        let bytes = std::fs::read(fixture()).expect("fixture bytes");
+        let movie = crate::mp4::Movie::parse(&bytes).expect("movie");
+        let buffer = Arc::new(MediaBuffer::new(Some(bytes.len() as u64)));
+        // Supply a few opening samples (enough for decoder latency) but leave
+        // the rest of the file unbuffered so the worker must pause.
+        let mut supplied_end = 0_usize;
+        for sample in movie.video.samples.iter().take(8) {
+            let start = sample.offset as usize;
+            let end = start + sample.size as usize;
+            buffer
+                .append(sample.offset, &bytes[start..end])
+                .expect("append opening sample");
+            supplied_end = supplied_end.max(end);
+        }
+        assert!(
+            supplied_end < bytes.len(),
+            "fixture should have unsupplied tail"
+        );
+
+        let engine = PlaybackEngine::open_stream(
+            movie,
+            Arc::clone(&buffer),
+            PlayerOptions {
+                audio: AudioOutputMode::Off,
+                ..PlayerOptions::default()
+            },
+        )
+        .expect("stream engine");
+
+        let first_frame = wait_for_frame(&engine, Duration::from_secs(2))
+            .unwrap_or_else(|| panic!("first frame: {:?}", engine.snapshot()));
+        assert!(first_frame.pts_ms <= 200);
+        // The next sample has not arrived: the worker must wait instead of
+        // ending or failing, and playback reports buffering.
+        thread::sleep(Duration::from_millis(60));
+        let stalled = engine.snapshot();
+        assert!(stalled.buffering, "{stalled:?}");
+        assert!(!stalled.ended);
+        assert!(stalled.error.is_none());
+        let decoded_before = stalled.decoded_frames;
+
+        buffer.append(0, &bytes).expect("append rest");
+        let next = wait_for_frame(&engine, Duration::from_secs(2)).expect("resumed frame");
+        assert!(next.pts_ms >= 0);
+        assert!(engine.snapshot().decoded_frames > decoded_before);
     }
 }

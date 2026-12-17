@@ -64,6 +64,7 @@ CODEPOINTS = [
     0xE0F6,  # image
     0xE059,  # bell
     0xE173,  # square-plus
+    0xE09E,  # copy (window restore)
 ]
 
 DEST = Path(__file__).resolve().parent.parent / "crates/tiktok-ui/assets/fonts/lucide.ttf"

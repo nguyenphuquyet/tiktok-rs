@@ -15,15 +15,20 @@ pub mod color;
 pub mod decode;
 pub mod mp4;
 pub mod player;
+pub mod stream;
 
 pub use audio::{AudioControl, AudioOutput, AudioOutputMode, AudioPipeline, AudioStatus};
 pub use color::{ColorInfo, Matrix, SpsInfo, parse_sps, yuv420_to_rgba};
 pub use decode::OpenH264Backend;
-pub use mp4::{AudioTrack, AvcConfig, Movie, Sample, VideoTrack, open_movie};
+pub use mp4::{
+    AudioTrack, AvcConfig, MetadataStep, Movie, Sample, VideoTrack, open_movie,
+    parse_movie_metadata,
+};
 pub use player::{
     AudioInfo, DEFAULT_READY_FRAMES, MAX_READY_FRAMES, MIN_READY_FRAMES, PlaybackEngine,
     PlaybackSnapshot, PlayerOptions,
 };
+pub use stream::{MediaBuffer, read_sample};
 
 /// Pixel layout of a decoded frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -7,9 +7,10 @@
 //! The visual system follows the ytm-rs reference (GPL-3.0) for layout and
 //! motion techniques; see `NOTICE` and ADR-0002.
 //!
-//! Phase 1 rule: a route whose capability is gated renders a designed state.
-//! There is no `Spinner` anywhere in this module, and a gated control has no
-//! callback path.
+//! Phase 1 rule: a route whose capability is gated renders a designed state,
+//! and a gated control has no callback path. The only spinner is the loading
+//! overlay shown over the poster while the active clip waits for its first
+//! decoded frame.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -1474,6 +1475,19 @@ impl Shell {
             ui.ctx().all_styles_mut(|style| theme.apply(style));
         }
 
+        // The OS window is the source of truth for maximize/fullscreen state
+        // (titlebar, shortcuts, snap, monitor changes), so sync it every frame
+        // before shortcuts and controls act on it.
+        ui.input(|i| {
+            let viewport = i.viewport();
+            if let Some(maximized) = viewport.maximized {
+                self.maximized = maximized;
+            }
+            if let Some(fullscreen) = viewport.fullscreen {
+                self.fullscreen = fullscreen;
+            }
+        });
+
         let now = ui.input(|i| i.time) * 1000.0;
         let dt = ui.input(|i| i.stable_dt);
         let was_settled = self.pager.is_settled();
@@ -1549,6 +1563,7 @@ impl Shell {
                 }
             });
 
+        self.resize_handles(ui, screen);
         self.shortcuts_overlay(ui);
         self.last_glass = (self.budget.used(), self.budget.fallbacks());
     }
@@ -1641,9 +1656,115 @@ impl Shell {
             self.hide_captions = !self.hide_captions;
         }
         if keys.fullscreen {
-            self.fullscreen = !self.fullscreen;
-            ui.ctx()
-                .send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+            self.toggle_fullscreen(ui.ctx());
+        }
+    }
+
+    /// Toggle the OS maximize state. Maximizing is a no-op while fullscreen:
+    /// the window manager owns the geometry there, and resize handles are off.
+    fn toggle_maximized(&mut self, ctx: &egui::Context) {
+        if self.fullscreen {
+            return;
+        }
+        self.maximized = !self.maximized;
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(self.maximized));
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    /// Edge and corner resize handles for the borderless window. They sit in
+    /// the outer few pixels so header controls keep their hit targets, and
+    /// they are disabled while maximized or fullscreen.
+    fn resize_handles(&mut self, ui: &mut Ui, screen: Rect) {
+        if self.maximized || self.fullscreen {
+            return;
+        }
+        const EDGE: f32 = 5.0;
+        const CORNER: f32 = 14.0;
+        use egui::CursorIcon;
+        use egui::viewport::ResizeDirection as Direction;
+
+        // Edges first, corners second: the later interaction wins the overlap.
+        let handles = [
+            (
+                "window-resize-north",
+                Rect::from_min_max(screen.min, egui::pos2(screen.right(), screen.top() + EDGE)),
+                Direction::North,
+                CursorIcon::ResizeVertical,
+            ),
+            (
+                "window-resize-south",
+                Rect::from_min_max(
+                    egui::pos2(screen.left(), screen.bottom() - EDGE),
+                    screen.max,
+                ),
+                Direction::South,
+                CursorIcon::ResizeVertical,
+            ),
+            (
+                "window-resize-west",
+                Rect::from_min_max(
+                    screen.min,
+                    egui::pos2(screen.left() + EDGE, screen.bottom()),
+                ),
+                Direction::West,
+                CursorIcon::ResizeHorizontal,
+            ),
+            (
+                "window-resize-east",
+                Rect::from_min_max(egui::pos2(screen.right() - EDGE, screen.top()), screen.max),
+                Direction::East,
+                CursorIcon::ResizeHorizontal,
+            ),
+            (
+                "window-resize-north-west",
+                Rect::from_min_max(
+                    screen.min,
+                    egui::pos2(screen.left() + CORNER, screen.top() + CORNER),
+                ),
+                Direction::NorthWest,
+                CursorIcon::ResizeNwSe,
+            ),
+            (
+                "window-resize-north-east",
+                Rect::from_min_max(
+                    egui::pos2(screen.right() - CORNER, screen.top()),
+                    egui::pos2(screen.right(), screen.top() + CORNER),
+                ),
+                Direction::NorthEast,
+                CursorIcon::ResizeNeSw,
+            ),
+            (
+                "window-resize-south-west",
+                Rect::from_min_max(
+                    egui::pos2(screen.left(), screen.bottom() - CORNER),
+                    egui::pos2(screen.left() + CORNER, screen.bottom()),
+                ),
+                Direction::SouthWest,
+                CursorIcon::ResizeNeSw,
+            ),
+            (
+                "window-resize-south-east",
+                Rect::from_min_max(
+                    egui::pos2(screen.right() - CORNER, screen.bottom() - CORNER),
+                    screen.max,
+                ),
+                Direction::SouthEast,
+                CursorIcon::ResizeNwSe,
+            ),
+        ];
+        for (id, rect, direction, cursor) in handles {
+            let response = ui.interact(rect, ui.make_persistent_id(id), Sense::drag());
+            if response.hovered() || response.dragged() {
+                ui.ctx().set_cursor_icon(cursor);
+            }
+            if response.drag_started() {
+                ui.ctx()
+                    .send_viewport_cmd(ViewportCommand::BeginResize(direction));
+            }
         }
     }
 
@@ -1727,9 +1848,16 @@ impl Shell {
         let rect = ui.max_rect();
         self.paint_panel(ui, rect, 0);
 
-        // Drag the custom title strip. Done first so controls sit on top.
-        let drag = ui.interact(rect, ui.scope_id().with("title-drag"), Sense::drag());
-        if drag.drag_started() {
+        // Drag the custom title strip (double-click toggles maximize). Done
+        // first so controls sit on top.
+        let drag = ui.interact(
+            rect,
+            ui.scope_id().with("title-drag"),
+            Sense::click_and_drag(),
+        );
+        if drag.double_clicked() {
+            self.toggle_maximized(ui.ctx());
+        } else if drag.drag_started() {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
 
@@ -1960,17 +2088,13 @@ impl Shell {
                 {
                     ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                 }
-                if widgets::icon_button(
-                    ui,
-                    &theme,
-                    widgets::Icon::Maximize,
-                    l.pick("Phóng to", "Maximize"),
-                )
-                .clicked()
-                {
-                    self.maximized = !self.maximized;
-                    ui.ctx()
-                        .send_viewport_cmd(ViewportCommand::Maximized(self.maximized));
+                let (maximize_icon, maximize_tip) = if self.maximized {
+                    (widgets::Icon::Restore, l.pick("Khôi phục", "Restore"))
+                } else {
+                    (widgets::Icon::Maximize, l.pick("Phóng to", "Maximize"))
+                };
+                if widgets::icon_button(ui, &theme, maximize_icon, maximize_tip).clicked() {
+                    self.toggle_maximized(ui.ctx());
                 }
                 if widgets::icon_button(
                     ui,
@@ -2723,6 +2847,7 @@ impl Shell {
             let texture = video
                 .map(|frame| frame.texture.clone())
                 .or_else(|| self.art.get(&item.id).map(|art| art.poster.clone()));
+            let waiting_on_active = waiting_for_frame && item.id == card.id && video.is_none();
             if let Some(texture) = texture {
                 // The plate is square-cornered: it is the frame itself, and a
                 // 12 px rounding here would notch the top edge wherever the
@@ -2734,6 +2859,19 @@ impl Shell {
                 ))
                 .fit_to_exact_size(target.size())
                 .paint_at(&stage_ui, target);
+                if waiting_on_active {
+                    // The poster stands in until the first decoded frame lands;
+                    // paint the spinner over it so buffering stays legible.
+                    stage_painter.circle_filled(
+                        target.center(),
+                        20.0,
+                        Color32::from_black_alpha(128),
+                    );
+                    stage_ui.put(
+                        Rect::from_center_size(target.center(), Vec2::splat(28.0)),
+                        egui::Spinner::new().size(20.0),
+                    );
+                }
             } else {
                 stage_painter.rect_filled(target, egui::CornerRadius::ZERO, Color32::from_gray(20));
                 stage_ui.put(
@@ -3304,9 +3442,7 @@ impl Shell {
                     )
                     .clicked()
                     {
-                        self.fullscreen = !self.fullscreen;
-                        ui.ctx()
-                            .send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+                        self.toggle_fullscreen(ui.ctx());
                     }
                     let mute_label = if self.muted {
                         l.pick("Tắt tiếng", "Muted").to_owned()
@@ -6207,5 +6343,544 @@ mod tests {
             )),
             "{intents:?}"
         );
+    }
+
+    fn frame_output(
+        context: &egui::Context,
+        shell: &mut Shell,
+        time: f64,
+        mut events: Vec<Event>,
+        viewport: (Option<bool>, Option<bool>),
+    ) -> egui::FullOutput {
+        if !events.is_empty() {
+            let modifiers = event_modifiers(&events);
+            events.insert(0, Event::ModifiersChanged(modifiers));
+        }
+        let mut raw = RawInput {
+            screen_rect: Some(screen()),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        if let Some(info) = raw.viewports.get_mut(&egui::ViewportId::ROOT) {
+            info.maximized = viewport.0;
+            info.fullscreen = viewport.1;
+        }
+        let mut output = context.run_ui(raw, |ui| shell.ui(ui));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn viewport_commands(output: &egui::FullOutput) -> &[ViewportCommand] {
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn window_commands(output: &egui::FullOutput) -> Vec<&ViewportCommand> {
+        viewport_commands(output)
+            .iter()
+            .filter(|command| !matches!(command, ViewportCommand::SetTheme(_)))
+            .collect()
+    }
+
+    fn shape_text_of(output: &egui::FullOutput) -> String {
+        let mut text = String::new();
+        for clipped in &output.shapes {
+            shape_text(&clipped.shape, &mut text);
+        }
+        text
+    }
+
+    fn collect_spinner_shapes(
+        shape: &egui::Shape,
+        circles: &mut Vec<egui::Pos2>,
+        paths: &mut Vec<(Vec<egui::Pos2>, f32, bool)>,
+    ) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_spinner_shapes(shape, circles, paths);
+                }
+            }
+            egui::Shape::Circle(circle)
+                if circle.radius == 20.0 && circle.fill == Color32::from_black_alpha(128) =>
+            {
+                circles.push(circle.center);
+            }
+            egui::Shape::Path(path) => {
+                paths.push((path.points.clone(), path.stroke.width, path.closed));
+            }
+            _ => {}
+        }
+    }
+
+    fn spinner_overlay_is_painted(output: &egui::FullOutput) -> bool {
+        let mut circles = Vec::new();
+        let mut paths = Vec::new();
+        for clipped in &output.shapes {
+            collect_spinner_shapes(&clipped.shape, &mut circles, &mut paths);
+        }
+        circles.iter().any(|center| {
+            paths.iter().any(|(points, width, closed)| {
+                !*closed
+                    && (*width - 3.0).abs() < 1e-3
+                    && points.len() == 8
+                    && points.iter().all(|point| {
+                        let distance = point.distance(*center);
+                        (distance - 8.0).abs() < 0.5
+                    })
+            })
+        })
+    }
+
+    #[test]
+    fn viewport_state_is_synced_and_fullscreen_owns_maximize() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.maximized = true;
+        shell.fullscreen = true;
+        let output = frame_output(&context, &mut shell, 0.0, Vec::new(), (None, None));
+        assert!(shell.maximized);
+        assert!(shell.fullscreen);
+        assert!(
+            window_commands(&output).is_empty(),
+            "{:?}",
+            window_commands(&output)
+        );
+
+        let output = frame_output(
+            &context,
+            &mut shell,
+            0.1,
+            Vec::new(),
+            (Some(false), Some(true)),
+        );
+        assert!(!shell.maximized);
+        assert!(shell.fullscreen);
+        assert!(
+            window_commands(&output).is_empty(),
+            "{:?}",
+            window_commands(&output)
+        );
+
+        let output = frame_output(&context, &mut shell, 0.2, Vec::new(), (Some(false), None));
+        assert!(!shell.maximized);
+        assert!(shell.fullscreen);
+        assert!(
+            window_commands(&output).is_empty(),
+            "{:?}",
+            window_commands(&output)
+        );
+
+        // Fullscreen owns the geometry: the header maximize control is inert.
+        let maximize = egui::pos2(1215.0, 26.0);
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            0.3,
+            vec![Event::PointerMoved(maximize)],
+            (Some(false), Some(true)),
+        );
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            0.35,
+            pointer(maximize, true),
+            (Some(false), Some(true)),
+        );
+        let output = frame_output(
+            &context,
+            &mut shell,
+            0.4,
+            pointer(maximize, false),
+            (Some(false), Some(true)),
+        );
+        assert!(!shell.maximized);
+        assert!(shell.fullscreen);
+        assert!(
+            !viewport_commands(&output)
+                .iter()
+                .any(|command| matches!(command, ViewportCommand::Maximized(_))),
+            "{:?}",
+            viewport_commands(&output)
+        );
+    }
+
+    #[test]
+    fn header_window_controls_toggle_maximize_restore_minimize_and_close() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        frame_output(&context, &mut shell, 0.0, Vec::new(), (None, None));
+
+        let maximize = egui::pos2(1215.0, 26.0);
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            0.1,
+            vec![Event::PointerMoved(maximize)],
+            (None, None),
+        );
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            0.15,
+            pointer(maximize, true),
+            (None, None),
+        );
+        let output = frame_output(
+            &context,
+            &mut shell,
+            0.2,
+            pointer(maximize, false),
+            (None, None),
+        );
+        assert!(shell.maximized);
+        assert!(
+            viewport_commands(&output).contains(&ViewportCommand::Maximized(true)),
+            "{:?}",
+            viewport_commands(&output)
+        );
+
+        let output = frame_output(&context, &mut shell, 0.25, Vec::new(), (None, None));
+        let text = shape_text_of(&output);
+        assert!(text.contains('\u{e09e}'), "{text}");
+        assert!(!text.contains('\u{e167}'), "{text}");
+
+        // Moving after the click and then resting lets the Restore tooltip show.
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            0.3,
+            vec![Event::PointerMoved(egui::pos2(902.0, 26.0))],
+            (None, None),
+        );
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            0.35,
+            vec![Event::PointerMoved(maximize)],
+            (None, None),
+        );
+        let _ = frame_output(&context, &mut shell, 1.0, Vec::new(), (None, None));
+        let output = frame_output(&context, &mut shell, 1.01, Vec::new(), (None, None));
+        let text = shape_text_of(&output);
+        assert!(text.contains("Restore"), "{text}");
+
+        let minimize = egui::pos2(1177.0, 26.0);
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            1.1,
+            vec![Event::PointerMoved(minimize)],
+            (None, None),
+        );
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            1.15,
+            pointer(minimize, true),
+            (None, None),
+        );
+        let output = frame_output(
+            &context,
+            &mut shell,
+            1.2,
+            pointer(minimize, false),
+            (None, None),
+        );
+        assert!(
+            viewport_commands(&output).contains(&ViewportCommand::Minimized(true)),
+            "{:?}",
+            viewport_commands(&output)
+        );
+        assert!(shell.maximized);
+
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            1.4,
+            vec![Event::PointerMoved(maximize)],
+            (None, None),
+        );
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            1.45,
+            pointer(maximize, true),
+            (None, None),
+        );
+        let output = frame_output(
+            &context,
+            &mut shell,
+            1.5,
+            pointer(maximize, false),
+            (None, None),
+        );
+        assert!(!shell.maximized);
+        assert!(
+            viewport_commands(&output).contains(&ViewportCommand::Maximized(false)),
+            "{:?}",
+            viewport_commands(&output)
+        );
+        let output = frame_output(&context, &mut shell, 1.55, Vec::new(), (None, None));
+        let text = shape_text_of(&output);
+        assert!(text.contains('\u{e167}'), "{text}");
+        assert!(!text.contains('\u{e09e}'), "{text}");
+
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            1.6,
+            vec![Event::PointerMoved(egui::pos2(902.0, 26.0))],
+            (None, None),
+        );
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            1.65,
+            vec![Event::PointerMoved(maximize)],
+            (None, None),
+        );
+        let _ = frame_output(&context, &mut shell, 2.3, Vec::new(), (None, None));
+        let output = frame_output(&context, &mut shell, 2.31, Vec::new(), (None, None));
+        let text = shape_text_of(&output);
+        assert!(text.contains("Maximize"), "{text}");
+
+        let close = egui::pos2(1253.0, 26.0);
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            2.4,
+            vec![Event::PointerMoved(close)],
+            (None, None),
+        );
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            2.45,
+            pointer(close, true),
+            (None, None),
+        );
+        let output = frame_output(
+            &context,
+            &mut shell,
+            2.5,
+            pointer(close, false),
+            (None, None),
+        );
+        assert!(
+            viewport_commands(&output).contains(&ViewportCommand::Close),
+            "{:?}",
+            viewport_commands(&output)
+        );
+    }
+
+    #[test]
+    fn titlebar_drag_starts_window_drag_and_double_click_toggles_maximize() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        frame_output(&context, &mut shell, 0.0, Vec::new(), (None, None));
+
+        let strip = egui::pos2(902.0, 26.0);
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            0.1,
+            vec![Event::PointerMoved(strip)],
+            (None, None),
+        );
+        let output = frame_output(
+            &context,
+            &mut shell,
+            0.15,
+            pointer(strip, true),
+            (None, None),
+        );
+        assert!(
+            !viewport_commands(&output).contains(&ViewportCommand::StartDrag),
+            "{:?}",
+            viewport_commands(&output)
+        );
+        let output = frame_output(
+            &context,
+            &mut shell,
+            0.2,
+            vec![Event::PointerMoved(egui::pos2(950.0, 26.0))],
+            (None, None),
+        );
+        assert!(
+            viewport_commands(&output).contains(&ViewportCommand::StartDrag),
+            "{:?}",
+            viewport_commands(&output)
+        );
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            0.25,
+            pointer(egui::pos2(950.0, 26.0), false),
+            (None, None),
+        );
+        assert!(!shell.maximized);
+
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            1.0,
+            vec![Event::PointerMoved(strip)],
+            (None, None),
+        );
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            1.05,
+            pointer(strip, true),
+            (None, None),
+        );
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            1.1,
+            pointer(strip, false),
+            (None, None),
+        );
+        let _ = frame_output(
+            &context,
+            &mut shell,
+            1.15,
+            pointer(strip, true),
+            (None, None),
+        );
+        let output = frame_output(
+            &context,
+            &mut shell,
+            1.2,
+            pointer(strip, false),
+            (None, None),
+        );
+        assert!(shell.maximized);
+        assert!(
+            viewport_commands(&output).contains(&ViewportCommand::Maximized(true)),
+            "{:?}",
+            viewport_commands(&output)
+        );
+    }
+
+    #[test]
+    fn resize_handles_hover_and_begin_resize_and_disable_when_maximized_or_fullscreen() {
+        use egui::CursorIcon;
+        use egui::viewport::ResizeDirection as Direction;
+
+        let cases = [
+            (
+                egui::pos2(2.0, 400.0),
+                CursorIcon::ResizeHorizontal,
+                Direction::West,
+            ),
+            (
+                egui::pos2(600.0, 2.0),
+                CursorIcon::ResizeVertical,
+                Direction::North,
+            ),
+            (
+                egui::pos2(6.0, 6.0),
+                CursorIcon::ResizeNwSe,
+                Direction::NorthWest,
+            ),
+            (
+                egui::pos2(1270.0, 6.0),
+                CursorIcon::ResizeNeSw,
+                Direction::NorthEast,
+            ),
+        ];
+        for (pos, cursor, direction) in cases {
+            let context = egui::Context::default();
+            let mut shell = Shell::new(feed());
+            frame_output(&context, &mut shell, 0.0, Vec::new(), (None, None));
+            let hovered = frame_output(
+                &context,
+                &mut shell,
+                0.05,
+                vec![Event::PointerMoved(pos)],
+                (None, None),
+            );
+            assert_eq!(
+                hovered.platform_output.cursor_icon, cursor,
+                "hover at {pos:?}"
+            );
+            let press = frame_output(&context, &mut shell, 0.1, pointer(pos, true), (None, None));
+            assert!(
+                viewport_commands(&press).contains(&ViewportCommand::BeginResize(direction)),
+                "{pos:?}: {:?}",
+                viewport_commands(&press)
+            );
+            assert_eq!(press.platform_output.cursor_icon, cursor, "drag at {pos:?}");
+            let _ = frame_output(
+                &context,
+                &mut shell,
+                0.15,
+                pointer(pos, false),
+                (None, None),
+            );
+        }
+
+        for viewport in [(Some(true), None), (Some(false), Some(true))] {
+            let context = egui::Context::default();
+            let mut shell = Shell::new(feed());
+            frame_output(&context, &mut shell, 0.0, Vec::new(), viewport);
+            let pos = egui::pos2(2.0, 400.0);
+            let hovered = frame_output(
+                &context,
+                &mut shell,
+                0.05,
+                vec![Event::PointerMoved(pos)],
+                viewport,
+            );
+            assert_ne!(
+                hovered.platform_output.cursor_icon,
+                CursorIcon::ResizeHorizontal,
+                "{viewport:?}"
+            );
+            let press = frame_output(&context, &mut shell, 0.1, pointer(pos, true), viewport);
+            assert!(
+                !viewport_commands(&press)
+                    .iter()
+                    .any(|command| matches!(command, ViewportCommand::BeginResize(_))),
+                "{viewport:?}: {:?}",
+                viewport_commands(&press)
+            );
+            let _ = frame_output(&context, &mut shell, 0.15, pointer(pos, false), viewport);
+        }
+    }
+
+    #[test]
+    fn buffering_spinner_overlays_poster_until_first_decoded_frame() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        let id = "7697248772358769938";
+        let mut snapshot = playback_snapshot(id, 0.0, 3.066, true);
+        snapshot.buffering = true;
+        shell.set_playback_ui(Some(snapshot));
+
+        let output = frame_output(&context, &mut shell, 0.0, Vec::new(), (None, None));
+        assert!(spinner_overlay_is_painted(&output));
+        let text = shape_text_of(&output);
+        assert!(text.contains("Loading video"), "{text}");
+        assert!(shell.art.contains_key(id));
+
+        // A real decoded frame replaces the poster and its spinner overlay even
+        // while the engine still reports buffering.
+        let pixels = [10, 20, 30, 255].repeat(16);
+        assert!(shell.set_card_video_frame(id, 4, 4, pixels, 0));
+        let output = frame_output(&context, &mut shell, 0.05, Vec::new(), (None, None));
+        assert!(!spinner_overlay_is_painted(&output));
+        assert!(shell.video_frames.contains_key(id));
+        let text = shape_text_of(&output);
+        assert!(!text.contains("Loading video"), "{text}");
     }
 }

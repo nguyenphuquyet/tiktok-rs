@@ -557,6 +557,39 @@ impl WebClient {
         limits: MediaLimits,
         cancelled: &AtomicBool,
     ) -> Result<MediaFetch, WebError> {
+        self.get_media_range_inner(url, resume_from, None, limits, cancelled)
+            .await
+    }
+
+    /// GET an explicit byte span. With `end_exclusive = None` the request is
+    /// open-ended (`Range: bytes=start-`). With `Some(end)` it asks for
+    /// `Range: bytes=start-(end-1)`. The same 206/200 classification and caps
+    /// as [`Self::get_media`] apply.
+    pub async fn get_media_range(
+        &self,
+        url: Url,
+        start: u64,
+        end_exclusive: Option<u64>,
+        limits: MediaLimits,
+        cancelled: &AtomicBool,
+    ) -> Result<MediaFetch, WebError> {
+        if let Some(end) = end_exclusive
+            && end <= start
+        {
+            return Ok(MediaFetch::Http { url, status: 416 });
+        }
+        self.get_media_range_inner(url, start, end_exclusive, limits, cancelled)
+            .await
+    }
+
+    async fn get_media_range_inner(
+        &self,
+        url: Url,
+        resume_from: u64,
+        end_exclusive: Option<u64>,
+        limits: MediaLimits,
+        cancelled: &AtomicBool,
+    ) -> Result<MediaFetch, WebError> {
         self.policy.check(&url)?;
         if limits.max_bytes == 0 {
             return Ok(MediaFetch::TooLarge {
@@ -574,10 +607,14 @@ impl WebClient {
                 "video/mp4,video/*;q=0.9,application/octet-stream;q=0.8,*/*;q=0.5",
             )
             .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9");
-        let request = if resume_from > 0 {
-            request.header(RANGE, format!("bytes={resume_from}-"))
-        } else {
-            request
+        let range = match end_exclusive {
+            Some(end) => Some(format!("bytes={}-{}", resume_from, end - 1)),
+            None if resume_from > 0 => Some(format!("bytes={resume_from}-")),
+            None => None,
+        };
+        let request = match range {
+            Some(value) => request.header(RANGE, value),
+            None => request,
         };
         let request = self.attach_media_session(request, &url).await;
 
@@ -656,6 +693,10 @@ pub enum MediaFetch {
         resumed: bool,
         /// Total file size when the server disclosed it.
         total: Option<u64>,
+        /// Inclusive range start from `Content-Range` on a `206`.
+        range_start: Option<u64>,
+        /// Inclusive range end from `Content-Range` on a `206`.
+        range_end: Option<u64>,
     },
     /// The stream broke after some bytes arrived; those bytes are retained so
     /// the caller can resume with a `Range` request instead of restarting.
@@ -766,9 +807,15 @@ fn classify_media(
             status,
         };
     }
-    let resumed = status == 206 && resume_from > 0 && range_start(headers) == Some(resume_from);
+    let range = if status == 206 {
+        parse_content_range(headers)
+    } else {
+        None
+    };
+    let resumed =
+        status == 206 && resume_from > 0 && range.is_some_and(|(start, _, _)| start == resume_from);
     let total = if status == 206 {
-        content_range_total(headers)
+        range.and_then(|(_, _, total)| total)
     } else {
         content_length(headers)
     };
@@ -779,32 +826,39 @@ fn classify_media(
         bytes: body,
         resumed,
         total,
+        range_start: range.map(|(start, _, _)| start),
+        range_end: range.map(|(_, end, _)| end),
     }
 }
 
-/// Parse `Content-Range: bytes <start>-<end>/<total>` into `(start, total)`.
-/// `*` for the total is reported as `None`.
-fn parse_content_range(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
+/// Parse `Content-Range: bytes <start>-<end>/<total>` into
+/// `(start, inclusive end, total)`. `*` for the total is reported as `None`.
+fn parse_content_range(headers: &HeaderMap) -> Option<(u64, u64, Option<u64>)> {
     let value = headers.get(CONTENT_RANGE)?.to_str().ok()?.trim();
     let rest = value.strip_prefix("bytes")?.trim_start();
     let (range, total) = rest.split_once('/')?;
-    let (start, _end) = range.split_once('-')?;
+    let (start, end) = range.split_once('-')?;
     let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
     let total = total.trim();
     let total = if total == "*" {
         None
     } else {
         Some(total.parse::<u64>().ok()?)
     };
-    Some((start, total))
+    Some((start, end, total))
 }
 
 fn range_start(headers: &HeaderMap) -> Option<u64> {
-    parse_content_range(headers).map(|(start, _)| start)
+    parse_content_range(headers).map(|(start, _, _)| start)
 }
 
+#[cfg(test)]
 fn content_range_total(headers: &HeaderMap) -> Option<u64> {
-    parse_content_range(headers).and_then(|(_, total)| total)
+    parse_content_range(headers).and_then(|(_, _, total)| total)
 }
 
 fn content_length(headers: &HeaderMap) -> Option<u64> {
@@ -1615,6 +1669,151 @@ mod tests {
                 assert!(resumed);
                 assert_eq!(total, Some(200));
                 assert_eq!(content_type.as_deref(), Some("video/mp4"));
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn media_explicit_range_requests_a_bounded_span_and_reports_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v.mp4"))
+            .and(wiremock::matchers::header("range", "bytes=100-199"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-type", "video/mp4")
+                    .insert_header("content-range", "bytes 100-199/200")
+                    .set_body_bytes(vec![7_u8; 100]),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WebClient::for_tests().expect("client");
+        let outcome = client
+            .get_media_range(
+                url(&format!("{}/v.mp4", server.uri())),
+                100,
+                Some(200),
+                MediaLimits::DEFAULT,
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("media");
+        match outcome {
+            MediaFetch::Ok {
+                status,
+                bytes,
+                total,
+                range_start,
+                range_end,
+                ..
+            } => {
+                assert_eq!(status, 206);
+                assert_eq!(bytes, vec![7_u8; 100]);
+                assert_eq!(total, Some(200));
+                assert_eq!(range_start, Some(100));
+                assert_eq!(range_end, Some(199));
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn media_open_ended_range_and_invalid_span() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v.mp4"))
+            .and(wiremock::matchers::header("range", "bytes=500-"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-type", "video/mp4")
+                    .insert_header("content-range", "bytes 500-599/1000")
+                    .set_body_bytes(vec![4_u8; 100]),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WebClient::for_tests().expect("client");
+        let outcome = client
+            .get_media_range(
+                url(&format!("{}/v.mp4", server.uri())),
+                500,
+                None,
+                MediaLimits::DEFAULT,
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("media");
+        match outcome {
+            MediaFetch::Ok {
+                status,
+                total,
+                range_start,
+                range_end,
+                ..
+            } => {
+                assert_eq!(status, 206);
+                assert_eq!(total, Some(1000));
+                assert_eq!(range_start, Some(500));
+                assert_eq!(range_end, Some(599));
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        let invalid = client
+            .get_media_range(
+                url("https://v19.tiktokcdn.com/never-requested.mp4"),
+                10,
+                Some(10),
+                MediaLimits::DEFAULT,
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("invalid span");
+        assert!(
+            matches!(invalid, MediaFetch::Http { status: 416, .. }),
+            "{invalid:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn media_range_200_replaces_the_whole_file() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/full.mp4"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "video/mp4")
+                    .set_body_bytes(vec![b'Z'; 60]),
+            )
+            .mount(&server)
+            .await;
+        let client = WebClient::for_tests().expect("client");
+        let outcome = client
+            .get_media_range(
+                url(&format!("{}/full.mp4", server.uri())),
+                20,
+                Some(40),
+                MediaLimits::DEFAULT,
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("media");
+        match outcome {
+            MediaFetch::Ok {
+                status,
+                bytes,
+                total,
+                range_start,
+                range_end,
+                ..
+            } => {
+                assert_eq!(status, 200);
+                assert_eq!(bytes, vec![b'Z'; 60]);
+                assert_eq!(total, Some(60));
+                assert_eq!(range_start, None);
+                assert_eq!(range_end, None);
             }
             other => panic!("expected Ok, got {other:?}"),
         }

@@ -39,6 +39,7 @@ use symphonia::core::units::{Duration as SymphoniaDuration, Timestamp};
 
 use crate::MediaError;
 use crate::mp4::{AudioTrack, Movie, parse_aac_config};
+use crate::stream::{MediaBuffer, read_sample};
 
 /// Sink frames per producer block (~11.6 ms at 44.1 kHz).
 const BLOCK_FRAMES: usize = 512;
@@ -414,6 +415,25 @@ impl AudioPipeline {
         bytes: Arc<[u8]>,
         mode: AudioOutputMode,
     ) -> Result<Option<Self>, MediaError> {
+        Self::start_source(movie, AudioSource::Full(bytes), mode)
+    }
+
+    /// Start audio reading AAC access units from a growing/sparse buffer.
+    /// While the next sample has not arrived the producer waits (without
+    /// marking the stream finished) and resumes when bytes append.
+    pub fn start_buffer(
+        movie: &Movie,
+        buffer: Arc<MediaBuffer>,
+        mode: AudioOutputMode,
+    ) -> Result<Option<Self>, MediaError> {
+        Self::start_source(movie, AudioSource::Stream(buffer), mode)
+    }
+
+    fn start_source(
+        movie: &Movie,
+        source: AudioSource,
+        mode: AudioOutputMode,
+    ) -> Result<Option<Self>, MediaError> {
         if mode == AudioOutputMode::Off {
             return Ok(None);
         }
@@ -503,7 +523,7 @@ impl AudioPipeline {
         };
 
         let producer =
-            match spawn_producer(Arc::clone(&shared), movie.clone(), bytes, track, sender) {
+            match spawn_producer(Arc::clone(&shared), movie.clone(), source, track, sender) {
                 Ok(producer) => producer,
                 Err(error) => {
                     shared.close_request();
@@ -988,23 +1008,51 @@ fn null_sink_loop(shared: Arc<AudioShared>, receiver: Receiver<Vec<f32>>) {
     }
 }
 
+#[derive(Clone)]
+enum AudioSource {
+    Full(Arc<[u8]>),
+    Stream(Arc<MediaBuffer>),
+}
+
+impl AudioSource {
+    fn read_audio_sample(
+        &self,
+        movie: &Movie,
+        track: &AudioTrack,
+        index: usize,
+    ) -> Result<Option<Vec<u8>>, MediaError> {
+        match self {
+            Self::Full(bytes) => movie
+                .audio_sample(bytes, index)
+                .map(|sample| Some(sample.to_vec())),
+            Self::Stream(buffer) => {
+                let sample = track
+                    .samples
+                    .get(index)
+                    .ok_or(MediaError::Malformed("audio sample out of range"))?;
+                read_sample(buffer, sample)
+            }
+        }
+    }
+}
+
 fn spawn_producer(
     shared: Arc<AudioShared>,
     movie: Movie,
-    bytes: Arc<[u8]>,
+    source: AudioSource,
     track: AudioTrack,
     sender: SyncSender<Vec<f32>>,
 ) -> Result<JoinHandle<()>, MediaError> {
     thread::Builder::new()
         .name("tiktok-media-audio-decode".to_owned())
-        .spawn(move || producer_loop(shared, movie, bytes, track, sender))
+        .spawn(move || producer_loop(shared, movie, source, track, sender))
         .map_err(|error| MediaError::Io(format!("spawn audio decode thread: {error}")))
 }
 
 fn producer_loop(
     shared: Arc<AudioShared>,
     movie: Movie,
-    bytes: Arc<[u8]>,
+    source: AudioSource,
     track: AudioTrack,
     sender: SyncSender<Vec<f32>>,
 ) {
@@ -1019,8 +1067,9 @@ fn producer_loop(
         if epoch != epoch_seen {
             epoch_seen = epoch;
             pending = None;
+            shared.finished.store(false, Ordering::Release);
             let target = shared.reset_target_ms.load(Ordering::Acquire);
-            match ProducerState::new(&movie, &bytes, &track, target, &shared) {
+            match ProducerState::new(&movie, &source, &track, target, &shared) {
                 Ok(next) => state = Some(next),
                 Err(error) => {
                     shared.fail(error);
@@ -1057,22 +1106,27 @@ fn producer_loop(
             continue;
         };
         for _ in 0..4 {
-            let Some(block) = active.next_block(BLOCK_FRAMES) else {
-                shared.finished.store(true, Ordering::Release);
-                break;
-            };
-            let frames = (block.len() / active.destination_channels.max(1)) as u64;
-            shared.pcm_frames.fetch_add(frames, Ordering::Relaxed);
-            match sender.try_send(block) {
-                Ok(()) => {}
-                Err(TrySendError::Full(block)) => {
-                    pending = Some(block);
+            match active.next_block(BLOCK_FRAMES) {
+                NextBlock::Block(block) => {
+                    let frames = (block.len() / active.destination_channels.max(1)) as u64;
+                    shared.pcm_frames.fetch_add(frames, Ordering::Relaxed);
+                    match sender.try_send(block) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(block)) => {
+                            pending = Some(block);
+                            break;
+                        }
+                        Err(TrySendError::Disconnected(_)) => {
+                            shared.close_request();
+                            break;
+                        }
+                    }
+                }
+                NextBlock::Finished => {
+                    shared.finished.store(true, Ordering::Release);
                     break;
                 }
-                Err(TrySendError::Disconnected(_)) => {
-                    shared.close_request();
-                    break;
-                }
+                NextBlock::NeedBytes => break,
             }
         }
         thread::sleep(PRODUCER_TICK);
@@ -1082,7 +1136,7 @@ fn producer_loop(
 struct ProducerState {
     decoder: Box<dyn AudioDecoder>,
     movie: Movie,
-    bytes: Arc<[u8]>,
+    source: AudioSource,
     track: AudioTrack,
     next_sample: usize,
     resampler: Resampler,
@@ -1091,10 +1145,22 @@ struct ProducerState {
     exhausted: bool,
 }
 
+enum NextBlock {
+    Block(Vec<f32>),
+    Finished,
+    NeedBytes,
+}
+
+enum PullOutcome {
+    Data,
+    Waiting,
+    Exhausted,
+}
+
 impl ProducerState {
     fn new(
         movie: &Movie,
-        bytes: &Arc<[u8]>,
+        source: &AudioSource,
         track: &AudioTrack,
         target_ms: u64,
         shared: &AudioShared,
@@ -1139,7 +1205,7 @@ impl ProducerState {
         Ok(Self {
             decoder,
             movie: movie.clone(),
-            bytes: Arc::clone(bytes),
+            source: source.clone(),
             track: track.clone(),
             next_sample: start_index,
             resampler,
@@ -1149,47 +1215,70 @@ impl ProducerState {
         })
     }
 
-    fn next_block(&mut self, frames: usize) -> Option<Vec<f32>> {
+    fn next_block(&mut self, frames: usize) -> NextBlock {
         let wanted = frames * self.destination_channels;
         let mut out = Vec::with_capacity(wanted);
         let mut frame = vec![0.0_f32; self.destination_channels];
         while out.len() < wanted {
-            if self.resampler.front_frames() < 2
-                && !self.pull_source()
-                && self.resampler.front_frames() == 0
-            {
-                break;
+            if self.resampler.front_frames() < 2 {
+                match self.pull_source() {
+                    PullOutcome::Data => {}
+                    PullOutcome::Waiting => {
+                        if out.is_empty() {
+                            return NextBlock::NeedBytes;
+                        }
+                        return NextBlock::Block(out);
+                    }
+                    PullOutcome::Exhausted => {
+                        if self.resampler.front_frames() == 0 {
+                            if out.is_empty() {
+                                return NextBlock::Finished;
+                            }
+                            return NextBlock::Block(out);
+                        }
+                    }
+                }
             }
             if self.resampler.front_frames() == 0 {
-                break;
+                if self.exhausted {
+                    return if out.is_empty() {
+                        NextBlock::Finished
+                    } else {
+                        NextBlock::Block(out)
+                    };
+                }
+                continue;
             }
             self.resampler.sample_into(&mut frame);
             out.extend_from_slice(&frame);
             self.resampler.advance();
         }
-        if out.is_empty() { None } else { Some(out) }
+        if out.is_empty() {
+            NextBlock::NeedBytes
+        } else {
+            NextBlock::Block(out)
+        }
     }
 
-    fn pull_source(&mut self) -> bool {
+    fn pull_source(&mut self) -> PullOutcome {
         if self.exhausted {
-            return false;
+            return PullOutcome::Exhausted;
         }
         while self.next_sample < self.track.samples.len() {
             let index = self.next_sample;
-            self.next_sample += 1;
-            let data = match self.movie.audio_sample(&self.bytes, index) {
-                Ok(data) => data,
+            let data = match self
+                .source
+                .read_audio_sample(&self.movie, &self.track, index)
+            {
+                Ok(Some(data)) => data,
+                Ok(None) => return PullOutcome::Waiting,
                 Err(_) => {
                     self.exhausted = true;
-                    return false;
+                    return PullOutcome::Exhausted;
                 }
             };
-            let packet = Packet::new(
-                0,
-                Timestamp::ZERO,
-                SymphoniaDuration::new(1024),
-                data.to_vec(),
-            );
+            self.next_sample += 1;
+            let packet = Packet::new(0, Timestamp::ZERO, SymphoniaDuration::new(1024), data);
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
                     let mut pcm = Vec::new();
@@ -1199,20 +1288,20 @@ impl ProducerState {
                     }
                     if pcm.len() % self.source_channels != 0 {
                         self.exhausted = true;
-                        return false;
+                        return PullOutcome::Exhausted;
                     }
                     self.resampler.source.extend(pcm);
-                    return true;
+                    return PullOutcome::Data;
                 }
                 Err(SymphoniaError::DecodeError(_)) => continue,
                 Err(_) => {
                     self.exhausted = true;
-                    return false;
+                    return PullOutcome::Exhausted;
                 }
             }
         }
         self.exhausted = true;
-        false
+        PullOutcome::Exhausted
     }
 }
 
@@ -1450,5 +1539,76 @@ mod tests {
         assert_eq!(AudioOutput::Device.label(), "device");
         assert_eq!(AudioOutput::Silent.label(), "silent");
         assert!(AudioOutput::Unavailable.label().contains("unavailable"));
+    }
+
+    #[test]
+    fn streaming_audio_waits_for_bytes_without_finishing_and_resumes() {
+        let bytes = std::fs::read(fixture()).expect("fixture bytes");
+        let movie = Movie::parse(&bytes).expect("movie");
+        let track = movie.audio.as_ref().expect("audio track").clone();
+        let buffer = Arc::new(crate::stream::MediaBuffer::new(Some(bytes.len() as u64)));
+        let supplied_end = track
+            .samples
+            .iter()
+            .take(8)
+            .map(|sample| {
+                let start = sample.offset as usize;
+                let end = start + sample.size as usize;
+                buffer
+                    .append(sample.offset, &bytes[start..end])
+                    .expect("append opening audio sample");
+                end
+            })
+            .max()
+            .expect("audio samples");
+        assert!(supplied_end < bytes.len());
+
+        let pipeline =
+            AudioPipeline::start_buffer(&movie, Arc::clone(&buffer), AudioOutputMode::Silent)
+                .expect("pipeline")
+                .expect("audio");
+        let control = pipeline.control();
+        control.set_playing(true);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && control.status().pcm_frames == 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            control.status().pcm_frames > 0,
+            "opening samples must decode: status {:?}",
+            control.status()
+        );
+        // Without more bytes the producer waits: the pipeline must not report
+        // itself drained/finished and the clock must stall far below 1s.
+        thread::sleep(Duration::from_millis(160));
+        let stalled = control.status();
+        assert!(
+            stalled.master_clock,
+            "underrun must not mark finished: {stalled:?}"
+        );
+        assert!(!control.drained());
+        let stalled_pos = control.last_position_ms().unwrap_or(0.0);
+        assert!(
+            stalled_pos < 300.0,
+            "clock ran past available audio: {stalled_pos}"
+        );
+
+        buffer.append(0, &bytes).expect("append rest");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline
+            && control.position_ms().unwrap_or(0.0) < stalled_pos + 300.0
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let resumed = control.status();
+        assert!(resumed.master_clock, "{resumed:?}");
+        assert!(resumed.error.is_none(), "{resumed:?}");
+        assert!(
+            control.position_ms().unwrap_or(0.0) > stalled_pos + 200.0,
+            "audio did not resume: {:?} -> {:?}",
+            stalled_pos,
+            control.position_ms()
+        );
+        drop(pipeline);
     }
 }

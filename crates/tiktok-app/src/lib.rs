@@ -28,6 +28,9 @@ use tiktok_web::{
     oembed_url, profile_url, replies_url, suggestions_url, web_origin,
 };
 
+pub mod stream;
+
+pub use stream::{MEDIA_BUFFER_AHEAD_MS, MEDIA_CHUNK_BYTES, MediaStream, StreamPump};
 pub use tiktok_store::{
     AssetRecord, CachedMedia, LibraryItemRecord, MediaCache, MediaCacheUsage, MediaEntryRecord,
     MediaWrite, Store, StoreError,
@@ -296,6 +299,21 @@ impl AnonymousClient {
     ) -> Result<MediaFetch, AppError> {
         self.web
             .get_media(url, resume_from, limits, cancelled)
+            .await
+            .map_err(|error| AppError::Policy(error.to_string()))
+    }
+
+    /// Bounded media GET for an explicit byte span `[start, end_exclusive)`.
+    pub async fn get_media_range(
+        &self,
+        url: Url,
+        start: u64,
+        end_exclusive: Option<u64>,
+        limits: MediaLimits,
+        cancelled: &AtomicBool,
+    ) -> Result<MediaFetch, AppError> {
+        self.web
+            .get_media_range(url, start, end_exclusive, limits, cancelled)
             .await
             .map_err(|error| AppError::Policy(error.to_string()))
     }
@@ -878,6 +896,9 @@ impl MediaService {
         let mut assembled: Vec<u8> = Vec::new();
         let mut attempts = 0u32;
         loop {
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(AppError::Cancelled);
+            }
             attempts += 1;
             let resume_from = assembled.len() as u64;
             let fetch = client
@@ -906,20 +927,24 @@ impl MediaService {
                     } else {
                         assembled = bytes;
                     }
-                    if assembled.is_empty() {
-                        return Err(AppError::Network {
-                            message: "media stream interrupted",
-                        });
-                    }
                     if attempts >= MAX_MEDIA_ATTEMPTS {
                         return Err(AppError::Network {
                             message: "media stream interrupted",
                         });
                     }
                 }
+                MediaFetch::NetworkError { message, .. } => {
+                    if attempts >= MAX_MEDIA_ATTEMPTS {
+                        return Err(AppError::Network { message });
+                    }
+                }
                 MediaFetch::Cancelled { .. } => return Err(AppError::Cancelled),
                 other => return Err(media_error(other)),
             }
+            // Transient transport failures and interrupted/resumed bodies are
+            // retried after a short cooperative backoff, bounded by attempts.
+            let delay_ms = u64::from(attempts.min(3)) * 20;
+            stream::sleep_cancel(std::time::Duration::from_millis(delay_ms), cancelled).await;
         }
 
         if assembled.is_empty() {

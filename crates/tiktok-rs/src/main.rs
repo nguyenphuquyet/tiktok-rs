@@ -11,15 +11,21 @@
 //! oEmbed) directly from the live edge. When the connection fails or the edge
 //! refuses, the app shows a localized error instead of silently substituting
 //! saved fixtures or a local clip; `--offline` and `--fixture` remain explicit
-//! ways to read saved fixture data. The active clip streams from the
-//! allow-listed CDN with a Range-resumable, 64 MiB-capped GET and is written
-//! atomically to a bounded LRU cache; the next item's cover and media are
-//! prefetched once. On an expired URL, challenge or malformed container the
-//! app replays the cached clip if one exists, otherwise it shows a localized
-//! media error and the poster; no automatic local clip is opened. `--offline`
-//! opens no socket (a cache hit may still replay), and `--media` explicitly
-//! opens a local MP4. There is still no signing, no CAPTCHA solving and no
-//! retry on a challenge.
+//! ways to read saved fixture data. The active clip streams progressively from
+//! the allow-listed CDN over HTTP Range requests: `ftyp`/`moov` metadata is
+//! parsed first (including a trailing `moov` fetched from the tail), samples
+//! decode from a shared growing buffer as 1.5-2 MiB chunks arrive while about
+//! 4 seconds stay buffered ahead, and an unbuffered seek jumps directly to the
+//! target timestamp's byte offset with a Range request. Up to five upcoming
+//! items prefetch covers and media in the background; switching items cancels
+//! the old stream immediately. A fully streamed clip is written atomically to
+//! a bounded LRU cache. On an expired URL, challenge or malformed container
+//! the app replays the cached clip if one exists, otherwise it shows a
+//! localized media error and the poster; no automatic local clip is opened.
+//! `--offline` opens no socket (a cache hit may still replay), and `--media`
+//! explicitly opens a local MP4. For You pagination runs TikTok's public
+//! `webmssdk.js` in QuickJS to sign requests; the client never solves a
+//! CAPTCHA or retries a challenge.
 //!
 //! The `window` feature is on by default. CI builds with `--no-default-features`
 //! so no display or GPU is required; `--bench`, `--media-bench` and
@@ -42,7 +48,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(feature = "window")]
 use std::sync::Arc;
 #[cfg(feature = "window")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "window")]
 use std::sync::{Mutex, mpsc};
 
@@ -54,7 +60,7 @@ use tiktok_app::{
 #[cfg(any(feature = "window", test))]
 use tiktok_app::{LibraryItemRecord, LibraryService};
 #[cfg(feature = "window")]
-use tiktok_app::{MediaCache, MediaPayload, MediaSource};
+use tiktok_app::{MediaCache, MediaPayload, MediaSource, StreamPump};
 use tiktok_core::{AuthCapabilityMap, Capability, CapabilityMap, DefaultCapabilityMap};
 use tiktok_media::{
     AudioOutputMode, Codec, DEFAULT_READY_FRAMES, Movie, OpenH264Backend, PlaybackEngine,
@@ -103,7 +109,7 @@ OPTIONS:
         --live-probe     Bounded anonymous public read probe; prints redacted states
         --open-comments  Start with the read-only comment drawer open
         --window         Run the real desktop window (default when no action is given)
-        --media <path>   Local MP4 to decode (overrides the live variant fetch)
+        --media <path>   Local MP4 to decode (overrides the live media stream)
         --no-media       Never decode video; keep the poster fallback
         --seek <seconds> Initial playback position (clamped to the clip duration)
         --paused         Start paused (with --seek, shows the seek preview frame)
@@ -130,19 +136,24 @@ OPTIONS:
 The default run reads the public anonymous endpoints live and shows a localized
 error when there is no network connection or the edge refuses the read; it does
 not silently substitute saved fixtures or a local clip. Use --offline or
---fixture to read saved fixture data explicitly. The active clip is streamed
-with a Range-resumable, byte-capped GET through the allow-listed CDN client
-(64 MiB ceiling) and written atomically to a bounded least-recently-used disk
-cache; the next item's cover and media are prefetched once. An expired URL
-(403), challenge or malformed container replays the cached clip when available,
-otherwise it shows a localized media error and the poster. `--offline` opens no
-socket and can replay a cached clip; without a cached clip it shows the poster.
-`--media <path>` explicitly plays a local MP4, labeled as a local file.
-AAC-LC, HE-AAC and HE-AACv2 audio is decoded in-process and routed to the
-default output device, or to a real-time null sink when no device is available
-(headless). The audio clock drives video presentation; speed changes resample
-linearly. For You pagination runs TikTok's public webmssdk.js in QuickJS to sign
-requests; the client never solves a CAPTCHA or retries a challenge.
+--fixture to read saved fixture data explicitly. The active clip streams from
+the allow-listed CDN progressively over HTTP Range requests: `ftyp`/`moov`
+metadata is parsed first (a trailing `moov` is fetched from the tail), samples
+decode from the growing buffer as 1.5-2 MiB chunks arrive while about 4 seconds
+stay buffered ahead, and seeking outside the buffered window jumps directly to
+the target timestamp with a Range request. Up to five upcoming items prefetch
+covers and media in the background; switching items cancels the old stream
+immediately. A fully streamed clip is written atomically to a bounded
+least-recently-used disk cache. An expired URL (403), challenge or malformed
+container replays the cached clip when available, otherwise it shows a
+localized media error and the poster. `--offline` opens no socket and can
+replay a cached clip; without a cached clip it shows the poster. `--media <path>`
+explicitly plays a local MP4, labeled as a local file. AAC-LC, HE-AAC and
+HE-AACv2 audio is decoded in-process and routed to the default output device,
+or to a real-time null sink when no device is available (headless). The audio
+clock drives video presentation; speed changes resample linearly. For You
+pagination runs TikTok's public webmssdk.js in QuickJS to sign requests; the
+client never solves a CAPTCHA or retries a challenge.
 ";
 
 fn main() -> ExitCode {
@@ -2071,6 +2082,27 @@ enum MediaMessage {
         error: String,
         elapsed_ms: f64,
     },
+    /// Metadata and the first chunk are ready; the UI can open the streaming
+    /// playback engine on the shared growing buffer.
+    StreamOpened {
+        item_id: String,
+        movie: Movie,
+        buffer: Arc<tiktok_media::MediaBuffer>,
+        source: MediaSource,
+        total_len: Option<u64>,
+        elapsed_ms: f64,
+    },
+    /// The whole clip is now contiguous in memory and was cached if enabled.
+    StreamComplete {
+        item_id: String,
+        cache_path: Option<PathBuf>,
+        elapsed_ms: f64,
+    },
+    StreamFailed {
+        item_id: String,
+        error: String,
+        elapsed_ms: f64,
+    },
     Cover {
         item_id: String,
         poster: DecodedPoster,
@@ -2084,20 +2116,50 @@ enum MediaMessage {
     },
 }
 
+/// Maximum upcoming items prefetched in the background.
+#[cfg(feature = "window")]
+const PREFETCH_AHEAD: usize = 5;
+
 #[cfg(feature = "window")]
 struct MediaJob {
     item_id: String,
     cancel: Arc<AtomicBool>,
+    /// Shared playback demand for the active progressive stream.
+    position_ms: Arc<AtomicU64>,
+    pending_seek: Arc<Mutex<Option<u64>>>,
 }
 
-/// At most one active-item fetch and one N+1 prefetch run at a time. Both are
-/// cooperatively cancelled the moment the active item changes.
+#[cfg(feature = "window")]
+impl MediaJob {
+    fn new(item_id: String) -> Self {
+        Self {
+            item_id,
+            cancel: Arc::new(AtomicBool::new(false)),
+            position_ms: Arc::new(AtomicU64::new(0)),
+            pending_seek: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn request_seek(&self, target_ms: u64) {
+        self.position_ms.store(target_ms, Ordering::Relaxed);
+        *self
+            .pending_seek
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(target_ms);
+    }
+}
+
+/// One active progressive stream and a bounded queue of upcoming prefetches.
+/// Switching the active item cancels its stream immediately; prefetches outside
+/// the current window are cancelled and never retried once they fail.
 #[cfg(feature = "window")]
 struct MediaJobs {
     tx: mpsc::Sender<MediaMessage>,
     rx: mpsc::Receiver<MediaMessage>,
     active: Option<MediaJob>,
-    prefetch: Option<MediaJob>,
+    prefetch: Vec<MediaJob>,
+    prefetched: HashSet<String>,
+    failed: HashSet<String>,
 }
 
 #[cfg(feature = "window")]
@@ -2108,15 +2170,31 @@ impl MediaJobs {
             tx,
             rx,
             active: None,
-            prefetch: None,
+            prefetch: Vec::new(),
+            prefetched: HashSet::new(),
+            failed: HashSet::new(),
         }
     }
 
-    fn cancel(&mut self) {
+    fn cancel_active(&mut self) {
         if let Some(job) = self.active.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
-        if let Some(job) = self.prefetch.take() {
+    }
+
+    fn cancel_prefetch_item(&mut self, item_id: &str) {
+        self.prefetch.retain(|job| {
+            let keep = job.item_id != item_id;
+            if !keep {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            keep
+        });
+    }
+
+    fn cancel(&mut self) {
+        self.cancel_active();
+        for job in self.prefetch.drain(..) {
             job.cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -2192,6 +2270,128 @@ fn spawn_media_job(
         });
     if let Err(error) = spawned {
         let _ = fallback.send(MediaMessage::Failed {
+            item_id: fallback_item,
+            error: format!("spawn: {error}"),
+            elapsed_ms: 0.0,
+        });
+    }
+}
+
+/// Open a progressive Range stream off the UI thread, then drive it from the
+/// shared playback demand: fetch ~1.5 MiB chunks while less than 4 s of video
+/// is buffered ahead, jump directly for unbuffered seeks, and stop as soon as
+/// the cancellation flag is set by an item switch.
+#[cfg(feature = "window")]
+fn spawn_stream_job(
+    tx: mpsc::Sender<MediaMessage>,
+    service: MediaService,
+    item_id: String,
+    url: String,
+    cancel: Arc<AtomicBool>,
+    position_ms: Arc<AtomicU64>,
+    pending_seek: Arc<Mutex<Option<u64>>>,
+) {
+    let fallback = tx.clone();
+    let fallback_item = item_id.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tiktok-media-stream".to_owned())
+        .spawn(move || {
+            let started = Instant::now();
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = tx.send(MediaMessage::StreamFailed {
+                        item_id,
+                        error: format!("runtime: {error}"),
+                        elapsed_ms: elapsed_ms(started),
+                    });
+                    return;
+                }
+            };
+            let mut stream =
+                match runtime.block_on(service.open_stream(&item_id, &url, unix_now(), &cancel)) {
+                    Ok(stream) => stream,
+                    Err(AppError::Cancelled) => return,
+                    Err(error) => {
+                        let _ = tx.send(MediaMessage::StreamFailed {
+                            item_id,
+                            error: error_category(&error),
+                            elapsed_ms: elapsed_ms(started),
+                        });
+                        return;
+                    }
+                };
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let source = stream.source();
+            let total_len = stream.total_len();
+            let _ = tx.send(MediaMessage::StreamOpened {
+                item_id: item_id.clone(),
+                movie: stream.movie().clone(),
+                buffer: stream.buffer(),
+                source,
+                total_len,
+                elapsed_ms: elapsed_ms(started),
+            });
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let pending = pending_seek
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(target) = pending {
+                    match runtime.block_on(stream.seek(target, &cancel)) {
+                        Ok(()) => {}
+                        Err(AppError::Cancelled) => return,
+                        Err(error) => {
+                            let _ = tx.send(MediaMessage::StreamFailed {
+                                item_id,
+                                error: error_category(&error),
+                                elapsed_ms: elapsed_ms(started),
+                            });
+                            return;
+                        }
+                    }
+                }
+                let position = position_ms.load(Ordering::Relaxed);
+                match runtime.block_on(stream.pump(position, &cancel)) {
+                    Ok(StreamPump::Fetched) => continue,
+                    Ok(StreamPump::Waiting) | Ok(StreamPump::EndOfStream) => {
+                        for _ in 0..5 {
+                            if cancel.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                    Ok(StreamPump::Complete { cache_path }) => {
+                        let _ = tx.send(MediaMessage::StreamComplete {
+                            item_id,
+                            cache_path,
+                            elapsed_ms: elapsed_ms(started),
+                        });
+                        return;
+                    }
+                    Err(AppError::Cancelled) => return,
+                    Err(error) => {
+                        let _ = tx.send(MediaMessage::StreamFailed {
+                            item_id,
+                            error: error_category(&error),
+                            elapsed_ms: elapsed_ms(started),
+                        });
+                        return;
+                    }
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        let _ = fallback.send(MediaMessage::StreamFailed {
             item_id: fallback_item,
             error: format!("spawn: {error}"),
             elapsed_ms: 0.0,
@@ -2291,12 +2491,15 @@ struct MediaSetup {
 /// progress/timestamps, and decoded RGBA frames are handed to the shell for
 /// texture upload. Torn down and rebuilt when the active item changes.
 ///
-/// Media is cached-first; on a miss the active clip streams in the background
-/// while the next item's cover and media are prefetched. A 403, challenge,
-/// malformed container or disabled/cancelled fetch replays the cached clip
-/// when one exists, otherwise it reports a localized media error and shows the
-/// poster (no automatic local clip). Only an explicit `--media` opens a local
-/// MP4, labeled as a local file.
+/// Media is cached-first; on a miss the active clip streams progressively in
+/// the background (metadata first, then 1.5-2 MiB chunks kept about 4 seconds
+/// ahead of playback, with unbuffered seeks jumping directly by Range) while up
+/// to five upcoming items prefetch covers and media. Switching the active item
+/// cancels the previous stream immediately. A 403, challenge, malformed
+/// container or disabled/cancelled fetch replays the cached clip when one
+/// exists, otherwise it reports a localized media error and shows the poster
+/// (no automatic local clip). Only an explicit `--media` opens a local MP4,
+/// labeled as a local file.
 #[cfg(feature = "window")]
 struct MediaRuntime {
     engine: Option<PlaybackEngine>,
@@ -2320,6 +2523,8 @@ struct MediaRuntime {
     last_auto_advance: Option<bool>,
     initial_seek_s: Option<f64>,
     seek_applied: bool,
+    /// Seek request received before the streaming engine is installed.
+    pending_seek_ms: Option<u64>,
     jobs: MediaJobs,
     cache_checked: Option<Instant>,
     /// Active item ids whose bytes are now in the local disk cache. Consumed
@@ -2358,6 +2563,7 @@ impl MediaRuntime {
             last_auto_advance: None,
             initial_seek_s,
             seek_applied: false,
+            pending_seek_ms: None,
             jobs: MediaJobs::new(),
             cache_checked: None,
             pending_cached: Vec::new(),
@@ -2381,16 +2587,14 @@ impl MediaRuntime {
         }
     }
 
-    fn teardown(&mut self, shell: &mut Shell) {
+    fn drop_engine(&mut self, shell: &mut Shell) {
         if let Some(mut engine) = self.engine.take() {
             engine.close();
         }
-        if let Some(old) = self.item_id.take() {
-            shell.clear_video_frame(&old);
+        if let Some(old) = &self.item_id {
+            shell.clear_video_frame(old);
         }
         shell.set_playback_ui(None);
-        self.error = None;
-        self.source = None;
         self.last_playing = None;
         self.last_speed = None;
         self.last_volume = None;
@@ -2398,16 +2602,30 @@ impl MediaRuntime {
         self.last_auto_advance = None;
     }
 
-    fn install_engine(&mut self, shell: &mut Shell, engine: PlaybackEngine) {
+    fn teardown(&mut self, shell: &mut Shell) {
+        self.drop_engine(shell);
+        self.item_id = None;
+        self.error = None;
+        self.source = None;
+        self.pending_seek_ms = None;
+    }
+
+    /// Install an opened engine and sync controls; returns any initial seek
+    /// target so a progressive stream can fetch the matching keyframe.
+    fn install_engine(&mut self, shell: &mut Shell, engine: PlaybackEngine) -> Option<u64> {
         engine.set_playing(shell.playing);
+        let mut seek_target = None;
         if !self.seek_applied {
             if let Some(seconds) = self.initial_seek_s {
-                engine.seek_ms((seconds.max(0.0) * 1000.0).round() as u64);
+                let ms = (seconds.max(0.0) * 1000.0).round() as u64;
+                engine.seek_ms(ms);
+                seek_target = Some(ms);
             } else if !shell.playing {
                 // A paused engine decodes no frames on its own; request the
                 // position-0 preview so the stage shows a real frame instead of
                 // waiting on the poster.
                 engine.seek_ms(0);
+                seek_target = Some(0);
             }
             self.seek_applied = true;
         }
@@ -2420,13 +2638,14 @@ impl MediaRuntime {
         self.last_muted = Some(shell.muted);
         self.last_auto_advance = Some(shell.auto_advance);
         self.engine = Some(engine);
+        seek_target
     }
 
     fn open_bytes(&mut self, shell: &mut Shell, bytes: Vec<u8>, source: PlaybackSourceUi) {
         let options = self.player_options(shell);
         match PlaybackEngine::open_bytes(bytes, options) {
             Ok(engine) => {
-                self.install_engine(shell, engine);
+                let _ = self.install_engine(shell, engine);
                 self.error = None;
                 self.source = Some(source);
             }
@@ -2448,7 +2667,7 @@ impl MediaRuntime {
         let options = self.player_options(shell);
         match PlaybackEngine::open(&path, options) {
             Ok(engine) => {
-                self.install_engine(shell, engine);
+                let _ = self.install_engine(shell, engine);
                 self.error = None;
                 true
             }
@@ -2475,7 +2694,8 @@ impl MediaRuntime {
     }
 
     /// Cached-first start for the active item. A cache hit paints immediately;
-    /// otherwise the background fetch runs while the poster stands in.
+    /// otherwise the progressive background stream opens while the poster
+    /// stands in.
     fn start_active(&mut self, shell: &mut Shell, item_id: &str) {
         let url = self.urls.get(item_id).cloned();
         if self.allow_cached
@@ -2483,6 +2703,7 @@ impl MediaRuntime {
             && let Some(payload) = self.service.cached(item_id, url, unix_now())
         {
             println!("media=cache-hit bytes={}", payload.len());
+            self.jobs.prefetched.insert(item_id.to_owned());
             self.open_bytes(shell, payload.bytes, Self::source_ui(payload.source));
             self.pending_cached.push(item_id.to_owned());
             return;
@@ -2490,19 +2711,17 @@ impl MediaRuntime {
         if self.allow_streaming
             && let Some(url) = url
         {
-            let cancel = Arc::new(AtomicBool::new(false));
-            spawn_media_job(
+            let job = MediaJob::new(item_id.to_owned());
+            spawn_stream_job(
                 self.jobs.tx.clone(),
                 self.service.clone(),
                 item_id.to_owned(),
                 url,
-                None,
-                Arc::clone(&cancel),
+                Arc::clone(&job.cancel),
+                Arc::clone(&job.position_ms),
+                Arc::clone(&job.pending_seek),
             );
-            self.jobs.active = Some(MediaJob {
-                item_id: item_id.to_owned(),
-                cancel,
-            });
+            self.jobs.active = Some(job);
             self.source = Some(PlaybackSourceUi::Streaming);
             self.error = None;
             return;
@@ -2514,45 +2733,83 @@ impl MediaRuntime {
         }
     }
 
-    /// Bounded N+1 prefetch: only the very next item, never a whole page.
-    fn start_prefetch(&mut self, next: Option<(String, String)>) {
-        if !self.allow_streaming {
-            return;
-        }
-        let Some((item_id, url)) = next else {
-            return;
+    /// Keep a bounded window of upcoming items warm: each is fetched fully
+    /// into the cache once (cover first), never retried after failure, and
+    /// jobs outside the window are cancelled.
+    fn sync_prefetch(&mut self, shell: &Shell) {
+        let active_index = shell.pager.nearest_index();
+        let desired: Vec<(String, String)> = if self.allow_streaming {
+            shell
+                .feed
+                .iter()
+                .skip(active_index + 1)
+                .filter_map(|card| {
+                    self.urls
+                        .get(&card.id)
+                        .map(|url| (card.id.clone(), url.clone()))
+                })
+                .take(PREFETCH_AHEAD)
+                .collect()
+        } else {
+            Vec::new()
         };
-        if self.item_id.as_deref() == Some(item_id.as_str())
-            || self
-                .jobs
-                .active
-                .as_ref()
-                .is_some_and(|job| job.item_id == item_id)
-            || self
-                .jobs
-                .prefetch
-                .as_ref()
-                .is_some_and(|job| job.item_id == item_id)
-        {
-            return;
+        let desired_ids: HashSet<&str> = desired.iter().map(|(id, _)| id.as_str()).collect();
+        self.jobs.prefetch.retain(|job| {
+            let keep = desired_ids.contains(job.item_id.as_str());
+            if !keep {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            keep
+        });
+        let feed_ids: HashSet<&str> = shell.feed.iter().map(|card| card.id.as_str()).collect();
+        self.jobs
+            .prefetched
+            .retain(|id| feed_ids.contains(id.as_str()));
+        self.jobs.failed.retain(|id| feed_ids.contains(id.as_str()));
+        for (item_id, url) in desired {
+            if self.item_id.as_deref() == Some(item_id.as_str())
+                || self
+                    .jobs
+                    .active
+                    .as_ref()
+                    .is_some_and(|job| job.item_id == item_id)
+                || self.jobs.prefetch.iter().any(|job| job.item_id == item_id)
+                || self.jobs.prefetched.contains(&item_id)
+                || self.jobs.failed.contains(&item_id)
+            {
+                continue;
+            }
+            let cover = self.covers.get(&item_id).cloned();
+            let job = MediaJob::new(item_id.clone());
+            spawn_media_job(
+                self.jobs.tx.clone(),
+                self.service.clone(),
+                item_id,
+                url,
+                cover,
+                Arc::clone(&job.cancel),
+            );
+            self.jobs.prefetch.push(job);
         }
-        let cover = self.covers.get(&item_id).cloned();
-        let cancel = Arc::new(AtomicBool::new(false));
-        spawn_media_job(
-            self.jobs.tx.clone(),
-            self.service.clone(),
-            item_id.clone(),
-            url,
-            cover,
-            Arc::clone(&cancel),
-        );
-        self.jobs.prefetch = Some(MediaJob { item_id, cancel });
     }
 
-    fn next_item(&self, shell: &Shell) -> Option<(String, String)> {
-        let next = shell.feed.get(shell.pager.nearest_index() + 1)?;
-        let url = self.urls.get(&next.id)?.clone();
-        Some((next.id.clone(), url))
+    fn handle_stream_failure(&mut self, shell: &mut Shell, item_id: &str, error: &str) {
+        // The key ignores the expiring query, so a refreshed URL may still hit
+        // an entry written earlier.
+        let cached = self
+            .urls
+            .get(item_id)
+            .and_then(|url| self.service.cached(item_id, url, unix_now()));
+        if let Some(payload) = cached {
+            self.jobs.prefetched.insert(item_id.to_owned());
+            self.pending_cached.push(item_id.to_owned());
+            self.open_bytes(shell, payload.bytes, PlaybackSourceUi::Cached);
+        } else {
+            self.drop_engine(shell);
+            self.source = None;
+            self.error = Some(self.media_unavailable(error));
+        }
+        self.cache_checked = None;
     }
 
     fn poll_messages(&mut self, shell: &mut Shell) {
@@ -2563,35 +2820,14 @@ impl MediaRuntime {
                     payload,
                     elapsed_ms,
                 } => {
-                    if self
-                        .jobs
-                        .active
-                        .as_ref()
-                        .is_some_and(|job| job.item_id == item_id)
-                    {
-                        self.jobs.active = None;
-                        if self.item_id.as_deref() == Some(item_id.as_str()) {
-                            println!(
-                                "media=streamed bytes={} ms={elapsed_ms:.1} source={}",
-                                payload.len(),
-                                payload.source.tag()
-                            );
-                            let cached = payload.source == MediaSource::Cached
-                                || payload.cache_path.is_some();
-                            let source = Self::source_ui(payload.source);
-                            self.open_bytes(shell, payload.bytes, source);
-                            if cached {
-                                self.pending_cached.push(item_id.clone());
-                            }
-                            self.cache_checked = None;
-                        }
-                    } else if self
+                    if let Some(index) = self
                         .jobs
                         .prefetch
-                        .as_ref()
-                        .is_some_and(|job| job.item_id == item_id)
+                        .iter()
+                        .position(|job| job.item_id == item_id)
                     {
-                        self.jobs.prefetch = None;
+                        self.jobs.prefetch.swap_remove(index);
+                        self.jobs.prefetched.insert(item_id);
                         println!(
                             "media=prefetched bytes={} ms={elapsed_ms:.1}",
                             payload.len()
@@ -2600,6 +2836,102 @@ impl MediaRuntime {
                     }
                 }
                 MediaMessage::Failed {
+                    item_id,
+                    error,
+                    elapsed_ms,
+                } => {
+                    if let Some(index) = self
+                        .jobs
+                        .prefetch
+                        .iter()
+                        .position(|job| job.item_id == item_id)
+                    {
+                        self.jobs.prefetch.swap_remove(index);
+                        self.jobs.failed.insert(item_id);
+                        println!("media=prefetch-failed({error}) ms={elapsed_ms:.1}");
+                    }
+                }
+                MediaMessage::StreamOpened {
+                    item_id,
+                    movie,
+                    buffer,
+                    source,
+                    total_len,
+                    elapsed_ms,
+                } => {
+                    if self
+                        .jobs
+                        .active
+                        .as_ref()
+                        .is_some_and(|job| job.item_id == item_id)
+                        && self.item_id.as_deref() == Some(item_id.as_str())
+                    {
+                        let options = self.player_options(shell);
+                        match PlaybackEngine::open_stream(movie, buffer, options) {
+                            Ok(engine) => {
+                                let applied = self.install_engine(shell, engine);
+                                let target = self.pending_seek_ms.take().or(applied);
+                                if let Some(target) = target {
+                                    if let Some(engine) = &self.engine {
+                                        engine.seek_ms(target);
+                                    }
+                                    if let Some(job) = &self.jobs.active {
+                                        job.request_seek(target);
+                                    }
+                                }
+                                self.error = None;
+                                self.source = Some(Self::source_ui(source));
+                                if source == MediaSource::Cached {
+                                    self.jobs.prefetched.insert(item_id.clone());
+                                    self.pending_cached.push(item_id.clone());
+                                }
+                                println!(
+                                    "media=stream-open total={} ms={elapsed_ms:.1} source={}",
+                                    total_len.map_or_else(
+                                        || "unknown".to_owned(),
+                                        |total| total.to_string()
+                                    ),
+                                    source.tag()
+                                );
+                                self.cache_checked = None;
+                            }
+                            Err(error) => {
+                                if let Some(job) = self.jobs.active.take() {
+                                    job.cancel.store(true, Ordering::Relaxed);
+                                }
+                                let detail = error.to_string();
+                                println!("media=unavailable({detail}) ms={elapsed_ms:.1}");
+                                self.handle_stream_failure(shell, &item_id, &detail);
+                            }
+                        }
+                    }
+                }
+                MediaMessage::StreamComplete {
+                    item_id,
+                    cache_path,
+                    elapsed_ms,
+                } => {
+                    if self
+                        .jobs
+                        .active
+                        .as_ref()
+                        .is_some_and(|job| job.item_id == item_id)
+                    {
+                        self.jobs.active = None;
+                        if cache_path.is_some() {
+                            self.jobs.prefetched.insert(item_id.clone());
+                            if self.item_id.as_deref() == Some(item_id.as_str()) {
+                                self.pending_cached.push(item_id);
+                            }
+                        }
+                        println!(
+                            "media=stream-complete cached={} ms={elapsed_ms:.1}",
+                            cache_path.is_some()
+                        );
+                        self.cache_checked = None;
+                    }
+                }
+                MediaMessage::StreamFailed {
                     item_id,
                     error,
                     elapsed_ms,
@@ -2613,28 +2945,8 @@ impl MediaRuntime {
                         self.jobs.active = None;
                         if self.item_id.as_deref() == Some(item_id.as_str()) {
                             println!("media=unavailable({error}) ms={elapsed_ms:.1}");
-                            // The key ignores the expiring query, so a refreshed
-                            // URL may still hit an entry written earlier.
-                            let cached = self
-                                .urls
-                                .get(&item_id)
-                                .and_then(|url| self.service.cached(&item_id, url, unix_now()));
-                            if let Some(payload) = cached {
-                                self.pending_cached.push(item_id.clone());
-                                self.open_bytes(shell, payload.bytes, PlaybackSourceUi::Cached);
-                            } else {
-                                self.source = None;
-                                self.error = Some(self.media_unavailable(&error));
-                            }
+                            self.handle_stream_failure(shell, &item_id, &error);
                         }
-                    } else if self
-                        .jobs
-                        .prefetch
-                        .as_ref()
-                        .is_some_and(|job| job.item_id == item_id)
-                    {
-                        self.jobs.prefetch = None;
-                        println!("media=prefetch-failed({error}) ms={elapsed_ms:.1}");
                     }
                 }
                 MediaMessage::Cover { item_id, poster } => {
@@ -2672,8 +2984,6 @@ impl MediaRuntime {
                     };
                     let has_more = has_more && added > 0;
                     shell.finish_feed_more(has_more, status);
-                    let next = self.next_item(shell);
-                    self.start_prefetch(next);
                 }
                 MediaMessage::FeedMoreFailed { message } => {
                     if !self.feed_more_active {
@@ -2704,16 +3014,20 @@ impl MediaRuntime {
 
         if active_id != self.item_id {
             self.teardown(shell);
-            self.jobs.cancel();
+            self.jobs.cancel_active();
             self.item_id = active_id.clone();
+            if let Some(id) = &active_id {
+                // The new active item streams (or replays a cache hit) on its
+                // own; stop any prefetch duplicate for it.
+                self.jobs.cancel_prefetch_item(id);
+            }
             if let Some((id, ..)) = &active {
                 self.start_active(shell, id);
-                let next = self.next_item(shell);
-                self.start_prefetch(next);
             }
         }
 
         self.poll_messages(shell);
+        self.sync_prefetch(shell);
 
         let want_more = shell.take_feed_more_request();
         if want_more && !self.feed_more_active {
@@ -2755,7 +3069,12 @@ impl MediaRuntime {
             if let Some(seconds) = shell.take_seek_request()
                 && seconds.is_finite()
             {
-                engine.seek_ms((seconds.max(0.0) * 1000.0).round() as u64);
+                let target_ms = (seconds.max(0.0) * 1000.0).round() as u64;
+                engine.seek_ms(target_ms);
+                if let Some(job) = &self.jobs.active {
+                    job.request_seek(target_ms);
+                }
+                self.pending_seek_ms = None;
             }
             if let Some(frame) = engine.take_frame()
                 && frame.format == tiktok_media::PixelFormat::Rgba
@@ -2776,6 +3095,10 @@ impl MediaRuntime {
                 );
             }
             let snapshot = engine.snapshot();
+            if let Some(job) = &self.jobs.active {
+                job.position_ms
+                    .store(snapshot.position_ms, Ordering::Relaxed);
+            }
             if let Some(id) = &self.item_id {
                 let audio = snapshot.audio.as_ref().map(|audio| {
                     let status = snapshot.audio_status.as_ref();
@@ -2812,18 +3135,22 @@ impl MediaRuntime {
                     error: snapshot.error.clone(),
                     preview_pending: snapshot.preview_pending,
                     background_pending: self.jobs.active.is_some()
-                        || self.jobs.prefetch.is_some()
+                        || !self.jobs.prefetch.is_empty()
                         || self.feed_more_active,
                 }));
             }
         } else {
-            let _ = shell.take_seek_request();
+            if let Some(seconds) = shell.take_seek_request()
+                && seconds.is_finite()
+            {
+                self.pending_seek_ms = Some((seconds.max(0.0) * 1000.0).round() as u64);
+            }
             if let Some((id, duration_s, width, height)) = active {
                 shell.set_playback_ui(Some(PlaybackUiSnapshot {
                     item_id: id,
                     position_s: 0.0,
                     duration_s: f64::from(duration_s.max(1)),
-                    playing: false,
+                    playing: shell.playing,
                     ended: false,
                     buffering: self.jobs.active.is_some(),
                     width,
@@ -2838,7 +3165,7 @@ impl MediaRuntime {
                     error: self.error.clone(),
                     preview_pending: false,
                     background_pending: self.jobs.active.is_some()
-                        || self.jobs.prefetch.is_some()
+                        || !self.jobs.prefetch.is_empty()
                         || self.feed_more_active,
                 }));
             } else {
@@ -4005,5 +4332,237 @@ mod tests {
                 .iter()
                 .any(|pixel| pixel[3] != 0)
         );
+    }
+
+    #[cfg(feature = "window")]
+    fn feed_cards(count: usize) -> Vec<FeedCard> {
+        let loaded = load_offline_data(&Options {
+            fixture: Some(default_fixture()),
+            ..Default::default()
+        });
+        let base = loaded.cards[0].clone();
+        (0..count)
+            .map(|index| {
+                let mut card = base.clone();
+                card.id = format!("item-{index}");
+                card
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "window")]
+    fn offline_runtime(allow_streaming: bool, urls: HashMap<String, String>) -> MediaRuntime {
+        MediaRuntime::new(
+            None,
+            MediaSetup {
+                service: MediaService::cache_only(None),
+                feed_client: None,
+                urls,
+                covers: HashMap::new(),
+                allow_streaming,
+                allow_cached: false,
+            },
+            None,
+            AudioOutputMode::Off,
+            Language::En,
+        )
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn media_jobs_cancel_active_prefetch_and_drop() {
+        let mut jobs = MediaJobs::new();
+        let active = MediaJob::new("active".to_owned());
+        let active_flag = Arc::clone(&active.cancel);
+        jobs.active = Some(active);
+        let kept = MediaJob::new("kept".to_owned());
+        let kept_flag = Arc::clone(&kept.cancel);
+        let dropped = MediaJob::new("dropped".to_owned());
+        let dropped_flag = Arc::clone(&dropped.cancel);
+        jobs.prefetch.push(kept);
+        jobs.prefetch.push(dropped);
+
+        jobs.cancel_prefetch_item("dropped");
+        assert!(dropped_flag.load(Ordering::Relaxed));
+        assert!(!kept_flag.load(Ordering::Relaxed));
+        assert_eq!(jobs.prefetch.len(), 1);
+        assert_eq!(jobs.prefetch[0].item_id, "kept");
+
+        jobs.cancel_active();
+        assert!(active_flag.load(Ordering::Relaxed));
+        assert!(jobs.active.is_none());
+        assert!(!kept_flag.load(Ordering::Relaxed));
+
+        let seek = MediaJob::new("seek".to_owned());
+        seek.request_seek(2_500);
+        assert_eq!(seek.position_ms.load(Ordering::Relaxed), 2_500);
+        assert_eq!(
+            *seek
+                .pending_seek
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Some(2_500)
+        );
+        let pending_flag = Arc::clone(&seek.cancel);
+        jobs.active = Some(seek);
+        let leftover = MediaJob::new("leftover".to_owned());
+        let leftover_flag = Arc::clone(&leftover.cancel);
+        jobs.prefetch.push(leftover);
+
+        drop(jobs);
+        assert!(pending_flag.load(Ordering::Relaxed));
+        assert!(leftover_flag.load(Ordering::Relaxed));
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn media_runtime_placeholder_snapshot_and_switch_cancellation() {
+        let mut shell = Shell::new(feed_cards(2));
+        shell.set_language(Language::En);
+        let mut runtime = offline_runtime(false, HashMap::new());
+
+        runtime.update(&mut shell);
+        let snapshot = shell.playback_ui().expect("placeholder snapshot");
+        assert_eq!(snapshot.item_id, "item-0");
+        assert!(snapshot.playing);
+        assert!(!snapshot.buffering);
+        assert!(!snapshot.background_pending);
+        assert!(snapshot.error.is_none());
+        assert!(snapshot.source.is_none());
+
+        // Paused with a background stream and a live feed-more job.
+        shell.playing = false;
+        let active = MediaJob::new("item-0".to_owned());
+        let active_cancel = Arc::clone(&active.cancel);
+        runtime.jobs.active = Some(active);
+        runtime.feed_more_active = true;
+        runtime.update(&mut shell);
+        let snapshot = shell.playback_ui().expect("placeholder snapshot");
+        assert!(!snapshot.playing);
+        assert!(snapshot.buffering);
+        assert!(snapshot.background_pending);
+
+        // A failed item reports its localized error and claims no background work.
+        runtime.jobs.cancel_active();
+        assert!(active_cancel.load(Ordering::Relaxed));
+        runtime.feed_more_active = false;
+        runtime.error = Some("Media unavailable: http:403".to_owned());
+        runtime.update(&mut shell);
+        let snapshot = shell.playback_ui().expect("placeholder snapshot");
+        assert!(!snapshot.buffering);
+        assert!(!snapshot.background_pending);
+        assert_eq!(
+            snapshot.error.as_deref(),
+            Some("Media unavailable: http:403")
+        );
+
+        // Switching the active item cancels both the previous active stream
+        // and a prefetch that targeted the newly active item.
+        runtime.error = None;
+        runtime.item_id = Some("item-1".to_owned());
+        let previous = MediaJob::new("item-1".to_owned());
+        let previous_cancel = Arc::clone(&previous.cancel);
+        runtime.jobs.active = Some(previous);
+        let duplicate = MediaJob::new("item-0".to_owned());
+        let duplicate_cancel = Arc::clone(&duplicate.cancel);
+        runtime.jobs.prefetch.push(duplicate);
+        runtime.update(&mut shell);
+        assert!(previous_cancel.load(Ordering::Relaxed));
+        assert!(duplicate_cancel.load(Ordering::Relaxed));
+        assert!(runtime.jobs.active.is_none());
+        assert!(runtime.jobs.prefetch.is_empty());
+        assert_eq!(runtime.item_id.as_deref(), Some("item-0"));
+        let snapshot = shell.playback_ui().expect("placeholder snapshot");
+        assert_eq!(snapshot.item_id, "item-0");
+        assert!(!snapshot.buffering);
+        assert!(!snapshot.background_pending);
+    }
+
+    #[cfg(feature = "window")]
+    #[test]
+    fn sync_prefetch_bounds_the_window_cancels_outside_it_and_never_retries() {
+        let mut shell = Shell::new(feed_cards(10));
+        shell.pager.jump_to(0);
+        let urls: HashMap<String, String> = (0..10)
+            .map(|index| {
+                (
+                    format!("item-{index}"),
+                    format!("https://example.invalid/item-{index}.mp4"),
+                )
+            })
+            .collect();
+        let mut runtime = offline_runtime(true, urls);
+        runtime.item_id = Some("item-0".to_owned());
+
+        runtime.sync_prefetch(&shell);
+        let mut ids: Vec<String> = runtime
+            .jobs
+            .prefetch
+            .iter()
+            .map(|job| job.item_id.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["item-1", "item-2", "item-3", "item-4", "item-5"]);
+        let flags: HashMap<String, Arc<AtomicBool>> = runtime
+            .jobs
+            .prefetch
+            .iter()
+            .map(|job| (job.item_id.clone(), Arc::clone(&job.cancel)))
+            .collect();
+
+        // Moving forward three items cancels everything that fell behind the
+        // window while items still inside it keep their jobs.
+        shell.pager.jump_to(3);
+        runtime.item_id = Some("item-3".to_owned());
+        runtime.sync_prefetch(&shell);
+        let mut ids: Vec<String> = runtime
+            .jobs
+            .prefetch
+            .iter()
+            .map(|job| job.item_id.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["item-4", "item-5", "item-6", "item-7", "item-8"]);
+        for index in 1..=3 {
+            assert!(
+                flags[&format!("item-{index}")].load(Ordering::Relaxed),
+                "item-{index} should have been cancelled"
+            );
+        }
+        for index in 4..=5 {
+            assert!(
+                !flags[&format!("item-{index}")].load(Ordering::Relaxed),
+                "item-{index} is still inside the window"
+            );
+        }
+
+        // A failed prefetch and an already prefetched item are never restarted.
+        runtime.jobs.prefetch.retain(|job| job.item_id != "item-6");
+        runtime.jobs.failed.insert("item-6".to_owned());
+        runtime.jobs.prefetch.retain(|job| job.item_id != "item-7");
+        runtime.jobs.prefetched.insert("item-7".to_owned());
+        runtime.sync_prefetch(&shell);
+        let mut ids: Vec<String> = runtime
+            .jobs
+            .prefetch
+            .iter()
+            .map(|job| job.item_id.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["item-4", "item-5", "item-8"]);
+
+        // At the end of the feed the prefetch window is empty again and the
+        // remaining jobs are cancelled.
+        let remaining: Vec<Arc<AtomicBool>> = runtime
+            .jobs
+            .prefetch
+            .iter()
+            .map(|job| Arc::clone(&job.cancel))
+            .collect();
+        shell.pager.jump_to(9);
+        runtime.item_id = Some("item-9".to_owned());
+        runtime.sync_prefetch(&shell);
+        assert!(runtime.jobs.prefetch.is_empty());
+        assert!(remaining.iter().all(|flag| flag.load(Ordering::Relaxed)));
     }
 }

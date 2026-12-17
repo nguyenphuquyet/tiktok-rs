@@ -2,7 +2,7 @@
   <img src="assets/icon/icon.png" alt="Biểu tượng ứng dụng tiktok-rs" width="112">
   <h1>tiktok-rs</h1>
   <p><strong>TikTok Web trong một ứng dụng desktop native, nhanh và nhẹ.</strong></p>
-  <p>Viết bằng Rust với egui, OpenH264 và pipeline ISO-BMFF tự viết. Không WebView, không Electron, không ký request, và không có trình phát trình duyệt bên dưới.</p>
+  <p>Viết bằng Rust với egui, OpenH264 và pipeline ISO-BMFF tự viết. Không WebView, không Electron, và không có trình phát trình duyệt bên dưới.</p>
 
   <p>
     <a href="https://github.com/nguyenphuquyet/tiktok-rs/releases/latest"><img src="https://img.shields.io/github/v/release/nguyenphuquyet/tiktok-rs?style=flat-square&color=fe2c55" alt="Bản phát hành mới nhất"></a>
@@ -34,7 +34,7 @@ Phần lớn ứng dụng TikTok trên desktop thực chất là trang web chạ
 | --- | --- | --- | --- |
 | Giao diện | widget egui native | trang web | trang web trong WebView |
 | Chạy trình duyệt hay Electron | **không** | có | có |
-| Ký request / `msToken` | **không có** | JavaScript trong trang | JavaScript trong trang |
+| Ký request / `msToken` | chạy `webmssdk.js` công khai của TikTok trong QuickJS | JavaScript trong trang | JavaScript trong trang |
 | Video và âm thanh | H.264 + AAC-LC native | codec của trình duyệt | codec của trình duyệt |
 | Bộ nhớ đệm media | LRU có giới hạn trên đĩa | cache của trình duyệt | cache của trình duyệt |
 | Đăng nhập | **không hỗ trợ** | có | có |
@@ -66,14 +66,14 @@ Sự đánh đổi này là có chủ đích: tiktok-rs chỉ đọc những gì
 - **Ảnh bìa:** ảnh JPEG/PNG/WebP được giải mã trong tiến trình và lưu đệm, nên cuộn feed không tải lại thứ đã có trên màn hình.
 
 **Phát lại**
-- **Video native:** một GET có giới hạn byte đưa vào demuxer ISO-BMFF tự viết; H.264 được giải mã bằng OpenH264 và chuyển sang RGBA bằng đúng metadata màu VUI của luồng.
+- **Video native:** demuxer ISO-BMFF tự viết đọc metadata và mẫu từ buffer tiến dần; H.264 được giải mã bằng OpenH264 và chuyển sang RGBA bằng đúng metadata màu VUI của luồng.
 - **Âm thanh native:** AAC-LC được giải mã trong tiến trình và đưa ra thiết bị xuất mặc định, với null sink thời gian thực khi không có thiết bị. Đồng hồ âm thanh là đồng hồ chủ cho phần trình bày video.
 - **Điều khiển:** play/pause, tua, tốc độ, âm lượng, tắt tiếng, lặp và tự chuyển bài, kèm thanh tiến trình, mốc thời gian và hàng đợi frame biết bỏ frame thay vì phình to.
 
 **Streaming và bộ nhớ đệm media**
-- **Streaming có giới hạn:** clip đang phát đi qua client CDN nằm trong allow-list với GET có thể nối tiếp bằng `Range`, trần 64 MiB. `200` khi đang nối tiếp sẽ thay toàn bộ buffer; `206` chỉ được tin khi `Content-Range` bắt đầu đúng vị trí yêu cầu.
-- **Bộ nhớ đệm LRU trên đĩa:** clip được ghi nguyên tử (`.part` + rename) vào cache 384 MiB, khóa bằng SHA-256 của item id, host và path, và bị loại theo `last_used_at`. Hạn mức chỉnh được từ 16 đến 4096 MiB.
-- **Chỉ trước một item:** ảnh bìa và media của item kế tiếp được prefetch đúng một lần (N+1). Cuộn hoặc bỏ qua sẽ hủy job đang chạy một cách hợp tác, nên vuốt nhanh không tạo ra hàng đợi fetch.
+- **Streaming tiến dần:** clip đang phát đi qua client CDN nằm trong allow-list bằng các yêu cầu HTTP `Range`. Metadata `ftyp`/`moov` được phân tích trước (kể cả `moov` nằm ở cuối tệp), các mẫu giải mã ngay từ buffer đang lớn dần khi các khối 1,5-2 MiB về tới, và khoảng 4 giây video luôn được đệm trước. Tua ra ngoài vùng đã đệm sẽ nhảy thẳng bằng `Range` tới mốc thời gian đích. `200` khi đang nối tiếp sẽ thay toàn bộ buffer; `206` chỉ được tin khi `Content-Range` bắt đầu đúng vị trí yêu cầu; trần trong bộ nhớ là 64 MiB.
+- **Bộ nhớ đệm LRU trên đĩa:** khi clip đã tải đủ, nó được ghi nguyên tử (`.part` + rename) vào cache 384 MiB, khóa bằng SHA-256 của item id, host và path, và bị loại theo `last_used_at`. Hạn mức chỉnh được từ 16 đến 4096 MiB.
+- **Prefetch 5 item kế tiếp:** ảnh bìa và media của tối đa năm item phía trước được tải trước trong nền. Item ra khỏi cửa sổ hoặc lần chuyển item sẽ hủy job đang chạy ngay qua cờ hủy, và item đã lỗi không được thử lại, nên vuốt nhanh không tạo ra hàng đợi fetch.
 - **Dự phòng trung thực:** URL hết hạn (`403`), thử thách hoặc container hỏng sẽ phát lại clip đã đệm nếu có, nếu không thì báo lỗi media và hiển thị ảnh bìa; không tự mở clip cục bộ. Nhãn trên sân khấu ghi rõ **streaming**, **cached** hoặc **Tệp cục bộ/Local file** (chỉ khi người dùng truyền `--media`), nên UI không giả vờ clip đang live khi không phải.
 - **Phát lại offline:** `--offline` không mở socket, nhưng clip đã đệm từ phiên trước vẫn phát được; không có cache thì hiển thị ảnh bìa. `--offline --media <path>` phát tệp cục bộ được chỉ định.
 - **Quản lý cache:** Settings › Dữ liệu và nền tảng hiển thị số mục, số byte và hạn mức, kèm nút xóa cache.
@@ -84,7 +84,7 @@ Sự đánh đổi này là có chủ đích: tiktok-rs chỉ đọc những gì
 - **Phím tắt:** `Space` phát/tạm dừng, `↑`/`↓` hoặc `J`/`K` mục trước/sau, `←`/`→` lùi/tiến 5 giây, `M` tắt/bật tiếng, `L` thích/bỏ thích cục bộ, `C` bình luận, `H` ẩn/hiện chữ, `F` toàn màn hình, `?` mở bảng trợ giúp phím tắt, `Esc` đóng lớp phủ/bình luận/trạng thái. `Alt+←/→` lùi/tiến lịch sử route, `G` mở thư viện token, `Ctrl+K` tập trung ô tìm kiếm, `Tab` chuyển tiêu điểm với vòng focus rõ ràng. Phím tắt không kích hoạt khi đang gõ trong ô tìm kiếm.
 - **Biểu tượng và bản phát hành Windows:** `crates/tiktok-rs/build.rs` tạo file `.ico` nhiều độ phân giải (16/24/32/48/64/128/256 px) từ `assets/icon/icon-256.png` và nhúng vào binary qua `winresource`, nên Explorer và taskbar hiển thị đúng biểu tượng; cửa sổ vẫn đặt biểu tượng qua `ViewportBuilder::with_icon`. Bản release dùng subsystem GUI của Windows (`windows_subsystem = "windows"`), nên không mở cửa sổ console khi chạy trực tiếp, trong khi `--help`, `--version`, `--caps`, `--bench` và các lệnh headless vẫn in ra terminal/pipe bình thường.
 - **Tạm dừng tĩnh:** khi clip đã dừng ở trạng thái ổn định, worker giải mã và luồng âm thanh ngủ trên condvar thay vì thăm dò liên tục, và shell ngừng yêu cầu repaint cho tới khi có input, khung xem trước hoặc job nền cần đánh thức. Lúc đang phát, thời gian chờ được giới hạn để đồng hồ và vòng lặp vẫn chính xác.
-- **Bộ nhớ ổn định:** ảnh bìa đã giải mã nằm trong cache LRU có giới hạn (64 mục và 32 MiB) và được chia sẻ giữa prefetch N+1 với dịch vụ media; shell chỉ giữ art, ảnh bìa, frame chờ và texture video của mục đang hoạt động cùng một mục mỗi bên.
+- **Bộ nhớ ổn định:** ảnh bìa đã giải mã nằm trong cache LRU có giới hạn (64 mục và 32 MiB) và được chia sẻ giữa prefetch cửa sổ 5 item với dịch vụ media; shell chỉ giữ art, ảnh bìa, frame chờ và texture video của mục đang hoạt động cùng một mục mỗi bên.
 
 **Desktop và phạm vi**
 - **Giao diện và ngôn ngữ:** sáng và tối, panel kính với phương án đặc khi tắt, giảm chuyển động, và giao diện tiếng Việt/tiếng Anh.
@@ -197,7 +197,7 @@ Workspace được chia sao cho mỗi ranh giới là một phụ thuộc lúc b
 | --- | --- |
 | `tiktok-core` | Mô hình capability, barrier và lỗi chính sách. Không I/O. |
 | `tiktok-parser` | Phân tích HTML/island thuần. Không mạng, không đồng hồ. |
-| `tiktok-web` | Transport, phân loại WAF, allow-list host, GET media. |
+| `tiktok-web` | Transport, phân loại WAF, allow-list host, GET media và HTTP `Range`. |
 | `tiktok-store` | Lưu trữ SQLite: asset, danh tính, thư viện cục bộ, chỉ mục cache media có giới hạn. |
 | `tiktok-media` | Demux ISO-BMFF, giải mã OpenH264, chuyển màu VUI, engine phát lại. |
 | `tiktok-ui` | Shell egui native: sân khấu, feed, ngăn kéo, điều khiển, phím tắt và thư viện cục bộ. |
@@ -215,7 +215,8 @@ Thiết kế dựa trên vài quy tắc cứng: `tiktok-core` không I/O và kh�
 Đây là client cấp nghiên cứu cho phần công khai, ẩn danh của TikTok Web. Dự án
 cố ý **không** triển khai:
 
-- ký request (`X-Bogus`, `msToken`, `X-Gnarly`) hay phát lại chữ ký,
+- viết lại hoặc giả lập chữ ký request (`X-Bogus`, `msToken`, `X-Gnarly`);
+  phân trang For You chỉ chạy `webmssdk.js` công khai của TikTok trong QuickJS,
 - tương tác CAPTCHA hay vượt WAF,
 - WebView, `wry`, hay bất kỳ phiên trình duyệt nhúng nào,
 - thu thập thông tin đăng nhập, bắt cookie hay crate phiên đăng nhập,
@@ -238,15 +239,18 @@ Workspace có fixture và test tất định, nên lần chạy test mặc đị
   thư viện cục bộ (đã lưu, đã thích, lịch sử xem, tìm kiếm bỏ dấu).
 - `tiktok-web`: nối tiếp `Range`, kiểm tra `Content-Range`, hủy, trần byte và
   allow-list host, chạy với `wiremock`.
-- `tiktok-app`: cache hit không cần socket, stream → cache → dùng lại chỉ một
-  request, `403`, container hỏng, hủy, trần kích thước, cache ảnh bìa có giới
+- `tiktok-app`: cache hit không cần socket, stream tiến dần theo `Range`
+  (metadata `moov` ở cuối tệp, seek ra ngoài buffer, hủy giữa chừng), ghi cache
+  khi tải xong, `403`, container hỏng, trần kích thước, cache ảnh bìa có giới
   hạn LRU và `LibraryService` cục bộ.
-- `tiktok-media`: phát/seek/lặp/tốc độ, âm thanh AAC-LC, hàng đợi frame có
-  giới hạn và tạm dừng/đánh thức worker cùng null sink bằng condvar.
+- `tiktok-media`: phát/seek/lặp/tốc độ, buffer thưa cho stream tiến dần, âm
+  thanh AAC-LC, hàng đợi frame có giới hạn và tạm dừng/đánh thức worker cùng
+  null sink bằng condvar.
 - `tiktok-ui`: nhãn nguồn phát, panel cache, các test tương tác shell sẵn có,
   phím tắt (kể cả chặn khi đang gõ), bảng trợ giúp `?`, thư viện đã lưu/lịch sử
-  và tìm kiếm cục bộ, không repaint khi đang dừng ổn định, cửa sổ cache theo
-  mục đang xem, chạy qua các frame `egui` headless.
+  và tìm kiếm cục bộ, điều khiển cửa sổ (maximize/restore/minimize/kéo,
+  resize, fullscreen), spinner chờ frame đầu, không repaint khi đang dừng ổn
+  định, cửa sổ cache theo mục đang xem, chạy qua các frame `egui` headless.
 
 `cargo test` in ra số lượng thực tế. Báo cáo triển khai và gói nghiên cứu nằm
 trên máy phát triển và không thuộc repository này.
@@ -273,8 +277,8 @@ trên máy phát triển và không thuộc repository này.
 
 Issue và pull request đều được hoan nghênh. Trước khi mở, hãy chạy các cổng kiểm
 tra ở [Kiểm thử](#kiểm-thử) và giữ nguyên các quy tắc ranh giới. Thay đổi thêm
-ký request, xử lý CAPTCHA, WebView hay lưu thông tin đăng nhập nằm ngoài phạm vi
-theo thiết kế.
+bộ ký request tự viết hoặc thứ hai, xử lý CAPTCHA, WebView hay lưu thông tin
+đăng nhập nằm ngoài phạm vi theo thiết kế.
 
 ## Giấy phép
 
