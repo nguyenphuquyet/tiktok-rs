@@ -164,6 +164,161 @@ pub fn parse_comments(json: &str) -> Result<CommentPage, ParseError> {
     })
 }
 
+/// Parse the JSON body of `/api/search/general/full/`.
+pub fn parse_search(json: &str) -> Result<SearchPage, ParseError> {
+    let root: Value = serde_json::from_str(json)?;
+    let status_code = root
+        .get("status_code")
+        .or_else(|| root.get("statusCode"))
+        .and_then(value_to_i64)
+        .unwrap_or(0);
+    let has_more = root
+        .get("has_more")
+        .or_else(|| root.get("hasMore"))
+        .and_then(value_to_bool);
+    let cursor = root.get("cursor").and_then(value_to_u64);
+    let mut items = Vec::new();
+    let mut users = Vec::new();
+    if let Some(entries) = root.get("data").and_then(Value::as_array) {
+        for entry in entries {
+            collect_search_entry(entry, &mut items, &mut users);
+        }
+    }
+    Ok(SearchPage {
+        items,
+        users,
+        has_more,
+        cursor,
+        status_code,
+    })
+}
+
+fn collect_search_entry(entry: &Value, items: &mut Vec<Item>, users: &mut Vec<SearchUser>) {
+    let Value::Object(map) = entry else {
+        return;
+    };
+    if let Some(item) = map.get("item")
+        && let Some(parsed) = item_from_search_value(item)
+    {
+        items.push(parsed);
+    }
+    if let Some(list) = map
+        .get("item_list")
+        .or_else(|| map.get("itemList"))
+        .and_then(Value::as_array)
+    {
+        for item in list {
+            if let Some(parsed) = item_from_search_value(item) {
+                items.push(parsed);
+            }
+        }
+    }
+    if let Some(list) = map
+        .get("user_list")
+        .or_else(|| map.get("userList"))
+        .and_then(Value::as_array)
+    {
+        for user in list {
+            if let Some(parsed) = user_from_search_value(user) {
+                users.push(parsed);
+            }
+        }
+    }
+    let has_nested_user = ["user_info", "userInfo", "user"]
+        .iter()
+        .any(|key| map.contains_key(*key));
+    for key in ["user_info", "userInfo", "user"] {
+        if let Some(user) = map.get(key)
+            && let Some(parsed) = user_from_search_value(user)
+        {
+            users.push(parsed);
+        }
+    }
+    if let Some(parsed) = item_from_search_value(entry) {
+        items.push(parsed);
+    } else if !has_nested_user && let Some(parsed) = user_from_search_value(entry) {
+        users.push(parsed);
+    }
+}
+
+fn item_from_search_value(value: &Value) -> Option<Item> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    let looks_like_item =
+        map.contains_key("video") || map.contains_key("author") || map.contains_key("desc");
+    if !looks_like_item {
+        return None;
+    }
+    let item: Item = serde_json::from_value(value.clone()).ok()?;
+    if item.id.trim().is_empty() {
+        return None;
+    }
+    Some(item)
+}
+
+fn search_string(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(found) = map.get(*key).and_then(value_to_string) {
+            let trimmed = found.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn search_url_field(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(found) = map.get(*key).and_then(first_url) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn user_from_search_value(value: &Value) -> Option<SearchUser> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    for key in ["user", "userInfo", "user_info"] {
+        if let Some(nested) = map.get(key)
+            && let Some(parsed) = user_from_search_value(nested)
+        {
+            return Some(parsed);
+        }
+    }
+    let unique_id = search_string(map, &["uniqueId", "unique_id"]);
+    let nickname = search_string(map, &["nickname"]);
+    let id = search_string(map, &["id", "uid"]);
+    if unique_id.is_none() && (nickname.is_none() || id.is_none()) {
+        return None;
+    }
+    if unique_id.is_none() && id.is_none() {
+        return None;
+    }
+    Some(SearchUser {
+        id: id.unwrap_or_default(),
+        unique_id: unique_id.unwrap_or_default(),
+        nickname: nickname.unwrap_or_default(),
+        avatar: search_url_field(
+            map,
+            &[
+                "avatarThumb",
+                "avatarMedium",
+                "avatarLarger",
+                "avatar_thumb",
+                "avatar_medium",
+                "avatar_larger",
+            ],
+        ),
+        signature: search_string(map, &["signature"]).unwrap_or_default(),
+        verified: map.get("verified").and_then(value_to_bool).unwrap_or(false),
+        sec_uid: search_string(map, &["secUid", "sec_uid"]),
+    })
+}
+
 /// Parse the JSON body of the public suggest route (`/api/search/suggest/guide/`).
 pub fn parse_suggestions(json: &str) -> Result<SuggestionPage, ParseError> {
     let raw: RawSuggestionPage = serde_json::from_str(json)?;
@@ -594,6 +749,28 @@ pub struct Suggestion {
     pub word: String,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub group_id: Option<String>,
+}
+
+/// One user result from `/api/search/general/full/`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchUser {
+    pub id: String,
+    pub unique_id: String,
+    pub nickname: String,
+    pub avatar: Option<String>,
+    pub signature: String,
+    pub verified: bool,
+    pub sec_uid: Option<String>,
+}
+
+/// One page of mixed search results from `/api/search/general/full/`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchPage {
+    pub items: Vec<Item>,
+    pub users: Vec<SearchUser>,
+    pub has_more: Option<bool>,
+    pub cursor: Option<u64>,
+    pub status_code: i64,
 }
 
 /// One page of suggestions.
@@ -1028,5 +1205,58 @@ mod tests {
         assert!(page.has_more);
         assert_eq!(page.cursor, 5);
         assert_eq!(page.comments[0].aweme_id, "7697248772358769938");
+    }
+
+    #[test]
+    fn search_parses_mixed_entries_and_skips_malformed_ones() {
+        let json = r#"{
+            "status_code": 0,
+            "has_more": true,
+            "cursor": 12,
+            "data": [
+                {"type": 1, "item": {"id": "100", "desc": "first", "author": {"uniqueId": "alice", "nickname": "Alice"}}},
+                {"type": 1, "item_list": [{"id": 101, "desc": "second"}]},
+                {"type": 4, "user_list": [{"user_info": {"user": {"id": "u1", "uniqueId": "bob", "nickname": "Bob", "verified": 1, "avatarThumb": {"url_list": ["https://cdn/a.jpg"]}}}}]},
+                {"type": 4, "user_info": {"uid": "u2", "unique_id": "carol", "nickname": "Carol"}},
+                {"type": 4, "user": {"id": "u3", "uniqueId": "dave", "nickname": "Dave"}},
+                {"id": "102", "desc": "direct item"},
+                {"id": "u4", "uniqueId": "erin", "nickname": "Erin"},
+                {"type": 99, "bogus": true},
+                null,
+                {"type": 1, "item": {"desc": "no id"}}
+            ]
+        }"#;
+        let page = parse_search(json).expect("search");
+        assert_eq!(page.status_code, 0);
+        assert_eq!(page.has_more, Some(true));
+        assert_eq!(page.cursor, Some(12));
+        let item_ids: Vec<&str> = page.items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(item_ids, vec!["100", "101", "102"]);
+        assert_eq!(page.items[1].desc, "second");
+        let users: Vec<&str> = page
+            .users
+            .iter()
+            .map(|user| user.unique_id.as_str())
+            .collect();
+        assert_eq!(users, vec!["bob", "carol", "dave", "erin"]);
+        assert_eq!(page.users[0].id, "u1");
+        assert_eq!(page.users[0].nickname, "Bob");
+        assert!(page.users[0].verified);
+        assert_eq!(page.users[0].avatar.as_deref(), Some("https://cdn/a.jpg"));
+        assert_eq!(page.users[1].id, "u2");
+    }
+
+    #[test]
+    fn search_tolerates_missing_or_empty_data() {
+        let page = parse_search("{\"statusCode\":0,\"data\":[]}").expect("empty search");
+        assert_eq!(page.status_code, 0);
+        assert!(page.items.is_empty());
+        assert!(page.users.is_empty());
+        assert_eq!(page.has_more, None);
+        assert_eq!(page.cursor, None);
+        let missing = parse_search("{}").expect("missing data");
+        assert_eq!(missing.status_code, 0);
+        assert!(missing.items.is_empty());
+        assert!(parse_search("not json").is_err());
     }
 }

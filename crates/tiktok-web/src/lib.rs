@@ -1129,6 +1129,38 @@ pub fn replies_url(
     Ok(url)
 }
 
+/// Build `/api/search/general/full/` for a signed search query.
+///
+/// The query is trimmed, bounded to 200 characters and rejected if it contains
+/// control characters. Spaces and non-ASCII characters are form-encoded by
+/// `query_pairs_mut`, matching the URL shapes the browser signs.
+pub fn search_url(
+    base: &Url,
+    keyword: &str,
+    cursor: Option<u64>,
+    count: u32,
+) -> Result<Url, WebError> {
+    let keyword = keyword.trim();
+    if keyword.is_empty() || keyword.chars().count() > 200 || keyword.chars().any(char::is_control)
+    {
+        return Err(WebError::InvalidRoute);
+    }
+    let mut url = base
+        .join("/api/search/general/full/")
+        .map_err(|_| WebError::InvalidRoute)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("aid", "1988")
+            .append_pair("keyword", keyword)
+            .append_pair("count", &count.clamp(1, 30).to_string())
+            .append_pair("cursor", &cursor.unwrap_or(0).to_string())
+            .append_pair("search_source", "normal_search")
+            .append_pair("device_platform", "web_pc");
+    }
+    Ok(url)
+}
+
 /// Build `/api/search/suggest/guide/` for a keyword. The public route returns
 /// the same trending list for most keywords.
 pub fn suggestions_url(base: &Url, keyword: &str) -> Result<Url, WebError> {
@@ -1632,6 +1664,30 @@ mod tests {
         let suggest = suggestions_url(&base, "cat").expect("suggest");
         assert_eq!(suggest.path(), "/api/search/suggest/guide/");
         assert!(suggest.query().unwrap_or_default().contains("keyword=cat"));
+
+        let search = search_url(&base, "  mèo con  ", Some(7), 100).expect("search");
+        assert_eq!(search.path(), "/api/search/general/full/");
+        let query: std::collections::HashMap<String, String> =
+            search.query_pairs().into_owned().collect();
+        assert_eq!(query["aid"], "1988");
+        assert_eq!(query["keyword"], "mèo con");
+        assert_eq!(query["count"], "30");
+        assert_eq!(query["cursor"], "7");
+        assert_eq!(query["search_source"], "normal_search");
+        assert_eq!(query["device_platform"], "web_pc");
+        // The decoded pairs carry the exact trimmed keyword regardless of the
+        // form encoding used for spaces in the raw query.
+        assert!(
+            search.as_str().contains("m%C3%A8o+con") || search.as_str().contains("m%C3%A8o%20con")
+        );
+        let low = search_url(&base, "cat", None, 0).expect("low count");
+        let query: std::collections::HashMap<String, String> =
+            low.query_pairs().into_owned().collect();
+        assert_eq!(query["count"], "1");
+        assert_eq!(query["cursor"], "0");
+        assert!(search_url(&base, "   ", None, 10).is_err());
+        assert!(search_url(&base, &"a".repeat(201), None, 10).is_err());
+        assert!(search_url(&base, "line\nbreak", None, 10).is_err());
     }
 
     #[tokio::test]

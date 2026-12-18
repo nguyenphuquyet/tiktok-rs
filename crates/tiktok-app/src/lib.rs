@@ -20,15 +20,15 @@ use sha2::{Digest, Sha256};
 use tiktok_core::{Availability, Barrier, Capability, CapabilityMap};
 use tiktok_media::Movie;
 use tiktok_parser::{
-    CommentPage, FeedPage, Item, OEmbed, ParseError, ProfileHeader, SuggestionPage, parse_comments,
-    parse_feed_json, parse_foryou_html, parse_oembed, parse_profile_html, parse_profile_json,
-    parse_suggestions,
+    CommentPage, FeedPage, Item, OEmbed, ParseError, ProfileHeader, SearchPage, SuggestionPage,
+    parse_comments, parse_feed_json, parse_foryou_html, parse_oembed, parse_profile_html,
+    parse_profile_json, parse_search, parse_suggestions,
 };
 use tiktok_web::{
     AssetFetch, Fetch, HostPolicy, MediaFetch, MediaLimits, WebClient, collect_url,
     comment_publish_url, comments_url, follow_url, following_feed_url, foryou_url, like_url,
-    oembed_url, post_list_url, profile_detail_url, profile_url, replies_url, suggestions_url,
-    web_origin,
+    oembed_url, post_list_url, profile_detail_url, profile_url, replies_url, search_url,
+    suggestions_url, web_origin,
 };
 
 pub mod stream;
@@ -2232,6 +2232,51 @@ impl SuggestService {
         let fetch = self.client.get(url).await?;
         let body = page_body(fetch)?;
         Ok(parse_suggestions(&body)?)
+    }
+}
+
+/// Signed general search (`/api/search/general/full/`).
+pub struct SearchService {
+    client: AnonymousClient,
+    map: Box<dyn CapabilityMap>,
+}
+
+impl SearchService {
+    pub fn new(client: AnonymousClient, map: Box<dyn CapabilityMap>) -> Self {
+        Self { client, map }
+    }
+
+    pub async fn load(
+        &self,
+        keyword: &str,
+        cursor: Option<u64>,
+        count: u32,
+    ) -> Result<SearchPage, AppError> {
+        ensure_available(self.map.as_ref(), Capability::SearchResults)?;
+        require_signed_in(&self.client)?;
+        let url =
+            search_url(self.client.base(), keyword, cursor, count).map_err(|_| policy_error())?;
+        let fetch = self
+            .client
+            .signed_get(url, "https://www.tiktok.com/search")
+            .await?;
+        let body = match fetch {
+            Fetch::Empty { .. } => {
+                return Err(AppError::Blocked {
+                    barrier: Barrier::Attestation,
+                    note: "signed search returned an empty body; TikTok requires an attested signed-in session",
+                });
+            }
+            other => page_body(other)?,
+        };
+        let page = parse_search(&body)?;
+        if page.status_code != 0 {
+            return Err(AppError::Policy(format!(
+                "search rejected (status_code={})",
+                page.status_code
+            )));
+        }
+        Ok(page)
     }
 }
 

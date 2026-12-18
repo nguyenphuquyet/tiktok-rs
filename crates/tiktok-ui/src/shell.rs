@@ -185,6 +185,17 @@ pub struct SuggestionView {
     pub group_id: Option<String>,
 }
 
+/// One user result from the signed general search route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchUserView {
+    pub user_id: String,
+    pub unique_id: String,
+    pub nickname: String,
+    pub signature: String,
+    pub verified: bool,
+    pub sec_uid: Option<String>,
+}
+
 /// How the nav rail is presented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavMode {
@@ -545,12 +556,26 @@ pub struct Shell {
     /// One-shot intent consumed by the binary to start a load-more job.
     feed_more_requested: bool,
     pub search_query: String,
+    /// Signed general search state, keyed by `search_for`.
+    search_results: Vec<FeedCard>,
+    search_users: Vec<SearchUserView>,
+    search_for: Option<String>,
+    search_loading: bool,
+    search_error: Option<String>,
+    /// One-shot search request `(query)` consumed by the binary.
+    search_requested: Option<String>,
     pub status_message: Option<String>,
     pub comments_open: bool,
     /// Real read-only comment thread for the active item, when loaded.
     pub comment_thread: Option<CommentThread>,
     /// Honest failure/gated note for the comments request, when it failed.
     pub comments_error: Option<String>,
+    /// The item the current comment thread/loading/error state belongs to.
+    comments_item: Option<String>,
+    /// A comment request for the current item is in flight.
+    comments_loading: bool,
+    /// One-shot comments request `(item_id)` consumed by the binary.
+    comment_request: Option<String>,
     /// Real profile header, when loaded from the public SSR page.
     pub profile: Option<ProfileView>,
     /// Whether a persisted TikTok session is active.
@@ -846,6 +871,100 @@ fn library_row_widget(
     (response.clicked(), action_clicked)
 }
 
+/// Draw one signed search result video row. Returns true when clicked.
+fn search_item_row_widget(ui: &mut Ui, theme: &Theme, language: Language, card: &FeedCard) -> bool {
+    let title = format!("{} @{}", card.short_caption(72), card.author_handle);
+    let caption = card.short_caption(72);
+    let meta = match language {
+        Language::Vi => format!(
+            "@{} · {} thích · {} bình luận · {} lượt xem",
+            card.author_handle,
+            widgets::format_count(card.likes),
+            widgets::format_count(card.comments),
+            widgets::format_count(card.plays)
+        ),
+        Language::En => format!(
+            "@{} · {} likes · {} comments · {} plays",
+            card.author_handle,
+            widgets::format_count(card.likes),
+            widgets::format_count(card.comments),
+            widgets::format_count(card.plays)
+        ),
+    };
+    widgets::list_row(ui, theme, &title, |ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.add(
+            egui::Label::new(
+                RichText::new(&caption)
+                    .font(crate::theme::medium(theme.type_.body))
+                    .color(theme.colours.text_primary),
+            )
+            .truncate(),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(&meta)
+                    .font(crate::theme::font(theme.type_.count))
+                    .color(theme.colours.text_secondary),
+            )
+            .truncate(),
+        );
+    })
+    .clicked()
+}
+
+/// Draw one signed search result account row. Returns true when clicked.
+fn search_user_row_widget(
+    ui: &mut Ui,
+    theme: &Theme,
+    language: Language,
+    user: &SearchUserView,
+) -> bool {
+    let handle = user.unique_id.trim();
+    let nickname = user.nickname.trim();
+    let title = match (nickname.is_empty(), handle.is_empty()) {
+        (false, false) => format!("{nickname} @{handle}"),
+        (false, true) => nickname.to_owned(),
+        (true, false) => format!("@{handle}"),
+        (true, true) => user.user_id.clone(),
+    };
+    let mut meta_parts = Vec::new();
+    if user.verified {
+        meta_parts.push(language.pick("Đã xác minh", "Verified").to_owned());
+    }
+    if !user.signature.trim().is_empty() {
+        meta_parts.push(user.signature.trim().to_owned());
+    }
+    if meta_parts.is_empty() {
+        meta_parts.push(
+            language
+                .pick("Tài khoản TikTok", "TikTok account")
+                .to_owned(),
+        );
+    }
+    let meta = meta_parts.join(" · ");
+    widgets::list_row(ui, theme, &title, |ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.add(
+            egui::Label::new(
+                RichText::new(&title)
+                    .font(crate::theme::medium(theme.type_.body))
+                    .color(theme.colours.text_primary),
+            )
+            .truncate(),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(&meta)
+                    .font(crate::theme::font(theme.type_.count))
+                    .color(theme.colours.text_secondary),
+            )
+            .truncate(),
+        );
+    })
+    .clicked()
+}
+
 impl Shell {
     pub fn new(feed: Vec<FeedCard>) -> Self {
         Self::with_map(feed, Box::new(DefaultCapabilityMap))
@@ -874,10 +993,19 @@ impl Shell {
             feed_more_status: None,
             feed_more_requested: false,
             search_query: String::new(),
+            search_results: Vec::new(),
+            search_users: Vec::new(),
+            search_for: None,
+            search_loading: false,
+            search_error: None,
+            search_requested: None,
             status_message: None,
             comments_open: false,
             comment_thread: None,
             comments_error: None,
+            comments_item: None,
+            comments_loading: false,
+            comment_request: None,
             profile: None,
             signed_in: false,
             login_requested: false,
@@ -1240,6 +1368,17 @@ impl Shell {
             self.followed_accounts.clear();
             self.pending_social.clear();
             self.comment_draft.clear();
+            self.comment_thread = None;
+            self.comments_error = None;
+            self.comments_item = None;
+            self.comments_loading = false;
+            self.comment_request = None;
+            self.search_results.clear();
+            self.search_users.clear();
+            self.search_for = None;
+            self.search_loading = false;
+            self.search_error = None;
+            self.search_requested = None;
             self.upload_path = None;
             self.upload_caption.clear();
             self.upload_busy = false;
@@ -1868,16 +2007,104 @@ impl Shell {
         true
     }
 
+    /// Consume the one-shot social search request for `query`.
+    pub fn take_search_request(&mut self) -> Option<String> {
+        self.search_requested.take()
+    }
+
+    /// Install the signed search results for `query` (ignored when the route
+    /// query has already changed).
+    pub fn set_search_results(
+        &mut self,
+        query: &str,
+        cards: Vec<FeedCard>,
+        users: Vec<SearchUserView>,
+    ) {
+        if self.search_for.as_deref() != Some(query) {
+            return;
+        }
+        self.search_results = cards;
+        self.search_users = users;
+        self.search_loading = false;
+        self.search_error = None;
+    }
+
+    /// Record why the signed search request for `query` failed.
+    pub fn fail_search(&mut self, query: &str, message: impl Into<String>) {
+        if self.search_for.as_deref() != Some(query) {
+            return;
+        }
+        self.search_loading = false;
+        self.search_error = Some(message.into());
+    }
+
+    /// Clear all signed search state (used on session transitions). The next
+    /// draw of a non-empty search route queues a fresh signed request.
+    pub fn reset_search(&mut self) {
+        self.search_results.clear();
+        self.search_users.clear();
+        self.search_for = None;
+        self.search_loading = false;
+        self.search_error = None;
+        self.search_requested = None;
+    }
+
+    /// Consume the one-shot comment request for an item id.
+    pub fn take_comment_request(&mut self) -> Option<String> {
+        self.comment_request.take()
+    }
+
+    /// Re-arm the signed search request for the current failed query.
+    fn retry_search(&mut self, query: &str) {
+        if self.search_for.as_deref() != Some(query) || query.is_empty() {
+            return;
+        }
+        self.search_error = None;
+        self.search_loading = true;
+        self.search_requested = Some(query.to_owned());
+    }
+
+    /// Clear the active comment thread/request (used on session transitions).
+    /// The next draw of an open drawer queues a fresh request.
+    pub fn reset_comments(&mut self) {
+        self.comment_thread = None;
+        self.comments_error = None;
+        self.comments_item = None;
+        self.comments_loading = false;
+        self.comment_request = None;
+    }
+
+    /// Re-arm the on-demand comment request for an item after a failure.
+    fn retry_comments(&mut self, item_id: &str) {
+        if item_id.trim().is_empty() {
+            return;
+        }
+        self.comments_error = None;
+        self.comments_loading = true;
+        self.comment_request = Some(item_id.to_owned());
+    }
+
     /// Install the read-only comment thread loaded for one item.
     pub fn set_comment_thread(&mut self, thread: CommentThread) {
         self.comments_error = None;
+        self.comments_loading = false;
+        self.comments_item = Some(thread.item_id.clone());
         self.comment_thread = Some(thread);
     }
 
     /// Record why the comment thread could not be loaded (gated, challenge,
     /// rate limit, or no connection). The drawer shows this honestly.
     pub fn set_comments_error(&mut self, message: impl Into<String>) {
+        self.comments_loading = false;
         self.comments_error = Some(message.into());
+    }
+
+    /// Record a failure only when it belongs to the item currently shown.
+    pub fn fail_comments_for(&mut self, item_id: &str, message: impl Into<String>) {
+        if self.comments_item.as_deref() != Some(item_id) {
+            return;
+        }
+        self.set_comments_error(message);
     }
 
     /// Install the public profile header.
@@ -2773,7 +3000,7 @@ impl Shell {
                         widgets::Icon::Compass,
                         l.pick("Khám phá", "Explore"),
                         Route::Explore,
-                        Capability::SearchResults,
+                        Capability::ItemDetail,
                     ),
                     (
                         widgets::Icon::Users,
@@ -4087,6 +4314,36 @@ impl Shell {
         let signed_in = self.signed_in;
         let mut submit_comment = false;
         let mut login_requested = false;
+        let mut retry_requested = false;
+        let item_id = card.id.trim().to_owned();
+        if self.comments_item.as_deref() != Some(item_id.as_str()) {
+            let legacy_loaded = self.comments_item.is_none()
+                && (self
+                    .comment_thread
+                    .as_ref()
+                    .is_some_and(|thread| thread.item_id == item_id)
+                    || (self.comment_thread.is_none() && self.comments_error.is_some()));
+            self.comments_item = Some(item_id.clone());
+            if !legacy_loaded {
+                self.comment_thread = None;
+                self.comments_error = None;
+            }
+            self.comments_loading = false;
+            self.comment_request = None;
+        }
+        if !item_id.is_empty()
+            && self
+                .comment_thread
+                .as_ref()
+                .is_none_or(|thread| thread.item_id != item_id)
+            && self.comments_error.is_none()
+            && !self.comments_loading
+            && self.comment_request.is_none()
+        {
+            self.comments_loading = true;
+            self.comment_request = Some(item_id.clone());
+        }
+        let loading = self.comments_loading;
         let thread = self
             .comment_thread
             .clone()
@@ -4216,6 +4473,29 @@ impl Shell {
                             );
                         }
                     }
+                } else if item_id.is_empty() {
+                    widgets::empty_state(
+                        ui,
+                        theme,
+                        l.pick(
+                            "Mục thiếu mã nhận dạng",
+                            "Item id is missing",
+                        ),
+                        l.pick(
+                            "Không thể tải bình luận khi mục không có mã nhận dạng.",
+                            "Comments cannot be loaded when the item has no identifier.",
+                        ),
+                    );
+                } else if loading {
+                    widgets::empty_state(
+                        ui,
+                        theme,
+                        l.pick("Đang tải bình luận...", "Loading comments..."),
+                        l.pick(
+                            "Đang yêu cầu API bình luận công khai cho mục này.",
+                            "Loading the public comments API for this item.",
+                        ),
+                    );
                 } else if let Some(error) = &self.comments_error {
                     widgets::empty_state(
                         ui,
@@ -4226,6 +4506,11 @@ impl Shell {
                         ),
                         error,
                     );
+                    ui.vertical_centered(|ui| {
+                        if widgets::button(ui, theme, l.pick("Thử lại", "Retry")).clicked() {
+                            retry_requested = true;
+                        }
+                    });
                 } else {
                     widgets::empty_state(
                         ui,
@@ -4287,6 +4572,9 @@ impl Shell {
         if login_requested {
             self.request_login();
         }
+        if retry_requested {
+            self.retry_comments(&item_id);
+        }
     }
 
     fn explore_view(&mut self, ui: &mut Ui) {
@@ -4313,7 +4601,7 @@ impl Shell {
                 l.pick("Thể thao", "Sports"),
                 l.pick("Ẩm thực", "Food"),
             ] {
-                let state = self.state(Capability::SearchResults);
+                let state = self.state(Capability::ItemDetail);
                 let response = widgets::button(ui, &theme, chip);
                 if !state.is_enabled() {
                     response.on_hover_text(l.state_reason(state));
@@ -4325,7 +4613,7 @@ impl Shell {
             ui,
             &theme,
             l,
-            self.state(Capability::SearchResults),
+            self.state(Capability::ItemDetail),
             l.pick("Lưới khám phá", "Explore grid"),
             l.pick(
                 "Panel mục cần request có chứng thực mà client chưa tạo cho route này. Client không giải thử thách và không vượt giới hạn tần suất.",
@@ -5053,7 +5341,14 @@ impl Shell {
     fn item_view(&mut self, ui: &mut Ui, id: &str) {
         let theme = self.theme.clone();
         let l = self.language;
-        let card = self.feed.iter().find(|card| card.id == id).cloned();
+        let card = self
+            .feed
+            .iter()
+            .chain(self.following_feed.iter())
+            .chain(self.search_results.iter())
+            .chain(self.profile_videos.iter())
+            .find(|card| card.id == id)
+            .cloned();
         match card {
             Some(card) => {
                 ui.add_space(theme.space.s4);
@@ -5206,6 +5501,134 @@ impl Shell {
             },
         );
         ui.add_space(theme.space.s3);
+
+        let search_query = query.trim();
+        if search_query.is_empty() {
+            widgets::capability_panel(
+                ui,
+                &theme,
+                l,
+                self.state(Capability::SearchResults),
+                l.pick("Kết quả tìm kiếm", "Search results"),
+                l.pick(
+                    "Nhập từ khoá rồi nhấn Tìm để tra cứu video và tài khoản TikTok bằng phiên đã đăng nhập.",
+                    "Enter a keyword and press Search to look up TikTok videos and accounts with the signed-in session.",
+                ),
+            );
+        } else if !self.signed_in {
+            widgets::capability_panel(
+                ui,
+                &theme,
+                l,
+                self.state(Capability::SearchResults),
+                l.pick("Kết quả tìm kiếm", "Search results"),
+                l.pick(
+                    "TikTok yêu cầu phiên đăng nhập cho tìm kiếm có chữ ký. Đăng nhập qua cửa sổ TikTok riêng tư để tải kết quả.",
+                    "TikTok requires a signed-in session for signed search. Sign in through the isolated TikTok window to load results.",
+                ),
+            );
+            ui.add_space(theme.space.s2);
+            if widgets::login_button(
+                ui,
+                &theme,
+                l.pick("Đăng nhập để tìm kiếm", "Sign in to search"),
+                l.pick(
+                    "Mở cửa sổ đăng nhập TikTok riêng tư",
+                    "Open the isolated TikTok sign-in window",
+                ),
+            )
+            .clicked()
+            {
+                self.request_login();
+            }
+        } else {
+            if self.search_for.as_deref() != Some(search_query) {
+                self.search_for = Some(search_query.to_owned());
+                self.search_results.clear();
+                self.search_users.clear();
+                self.search_error = None;
+                self.search_loading = true;
+                self.search_requested = Some(search_query.to_owned());
+            }
+            widgets::section_title(ui, &theme, l.pick("Trên TikTok", "On TikTok"));
+            ui.add_space(theme.space.s2);
+            if self.search_loading {
+                widgets::empty_state(
+                    ui,
+                    &theme,
+                    l.pick("Đang tìm kiếm...", "Searching TikTok..."),
+                    l.pick(
+                        "Đang tải kết quả video và tài khoản bằng phiên đã lưu.",
+                        "Loading video and account results with the saved session.",
+                    ),
+                );
+            } else if let Some(error) = self.search_error.clone() {
+                widgets::empty_state(
+                    ui,
+                    &theme,
+                    l.pick(
+                        "Không tải được kết quả tìm kiếm",
+                        "Search results could not be loaded",
+                    ),
+                    &error,
+                );
+                let mut retry = false;
+                ui.vertical_centered(|ui| {
+                    if widgets::button(ui, &theme, l.pick("Thử lại", "Retry")).clicked() {
+                        retry = true;
+                    }
+                });
+                if retry {
+                    self.retry_search(search_query);
+                }
+            } else {
+                let cards = self.search_results.clone();
+                let users = self.search_users.clone();
+                if cards.is_empty() && users.is_empty() {
+                    widgets::empty_state(
+                        ui,
+                        &theme,
+                        l.pick("Không có kết quả", "No results"),
+                        l.pick(
+                            "TikTok không trả về video hoặc tài khoản nào cho truy vấn này.",
+                            "TikTok returned no videos or accounts for this query.",
+                        ),
+                    );
+                } else {
+                    let mut open_item: Option<String> = None;
+                    let mut open_profile: Option<String> = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("search-results-scroll")
+                        .max_height(360.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            for card in &cards {
+                                if search_item_row_widget(ui, &theme, l, card)
+                                    && !card.id.trim().is_empty()
+                                {
+                                    open_item = Some(card.id.clone());
+                                }
+                            }
+                            for user in &users {
+                                if search_user_row_widget(ui, &theme, l, user) {
+                                    let handle = user.unique_id.trim().trim_start_matches('@');
+                                    if !handle.is_empty() {
+                                        open_profile = Some(handle.to_owned());
+                                    }
+                                }
+                            }
+                        });
+                    if let Some(id) = open_item {
+                        self.navigate(Route::Item(id));
+                    } else if let Some(handle) = open_profile {
+                        self.navigate(Route::Profile(handle));
+                    }
+                }
+            }
+        }
+        ui.add_space(theme.space.s3);
+
         widgets::section_title(
             ui,
             &theme,
@@ -5254,18 +5677,6 @@ impl Shell {
                 self.open_library_item(&card);
             }
         }
-        ui.add_space(theme.space.s3);
-        widgets::capability_panel(
-            ui,
-            &theme,
-            l,
-            self.state(Capability::SearchResults),
-            l.pick("Kết quả tìm kiếm", "Search results"),
-            l.pick(
-                "Trang kết quả cần request có chứng thực. Shell giải thích điều đó; nó không giả vờ rằng truy vấn không tìm thấy gì.",
-                "Result pages need an attested request. The shell explains that; it does not pretend the query found nothing.",
-            ),
-        );
         ui.add_space(theme.space.s3);
         if !self.suggestions.is_empty() {
             widgets::section_title(ui, &theme, l.pick("Thịnh hành", "Trending"));
@@ -5317,19 +5728,6 @@ impl Shell {
                 ),
             );
         }
-        ui.add_space(theme.space.s4);
-        widgets::empty_state(
-            ui,
-            &theme,
-            l.pick(
-                "Không có danh sách kết quả trong bản này",
-                "No result list in this build",
-            ),
-            l.pick(
-                "Trang kết quả cần request có chứng thực. Gợi ý thịnh hành ở trên là dữ liệu công khai.",
-                "Result pages need an attested request. The trending suggestions above are public data.",
-            ),
-        );
     }
 
     fn saved_view(&mut self, ui: &mut Ui) {
@@ -6306,6 +6704,93 @@ mod tests {
         let text = frame_text(&context, &mut shell, 0.1);
         assert!(text.contains("Bị chặn bởi kiểm tra WAF"), "{text}");
         assert!(text.contains("Không tải được bình luận"), "{text}");
+    }
+
+    #[test]
+    fn comments_request_on_demand_per_item_and_retry_after_failure() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        shell.comments_open = true;
+
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("Loading comments..."), "{text}");
+        assert_eq!(
+            shell.take_comment_request().as_deref(),
+            Some("7697248772358769938")
+        );
+        assert!(shell.take_comment_request().is_none());
+
+        // Still loading: the request is not queued twice.
+        let text = frame_text(&context, &mut shell, 0.02);
+        assert!(text.contains("Loading comments..."), "{text}");
+        assert!(shell.take_comment_request().is_none());
+
+        shell.set_comment_thread(CommentThread {
+            item_id: "7697248772358769938".to_owned(),
+            total: 2,
+            comments: vec![CommentView {
+                author: "first_author".to_owned(),
+                text: "first item comment".to_owned(),
+                likes: 1,
+                replies: 0,
+            }],
+        });
+        let text = frame_text(&context, &mut shell, 0.04);
+        assert!(text.contains("@first_author"), "{text}");
+        assert!(text.contains("first item comment"), "{text}");
+        assert!(shell.take_comment_request().is_none());
+
+        // Switching the active item clears the previous thread and queues the
+        // new item's own on-demand request.
+        shell.pager.jump_to(1);
+        let text = frame_text(&context, &mut shell, 0.06);
+        assert!(text.contains("Loading comments..."), "{text}");
+        assert!(!text.contains("first item comment"), "{text}");
+        assert_eq!(
+            shell.take_comment_request().as_deref(),
+            Some("7693113599358864647")
+        );
+
+        shell.fail_comments_for("7693113599358864647", "comments blocked by edge");
+        let text = frame_text(&context, &mut shell, 0.08);
+        assert!(text.contains("Comments could not be loaded"), "{text}");
+        assert!(text.contains("comments blocked by edge"), "{text}");
+        assert!(text.contains("Retry"), "{text}");
+        assert!(shell.take_comment_request().is_none());
+
+        shell.retry_comments("7693113599358864647");
+        let text = frame_text(&context, &mut shell, 0.10);
+        assert!(text.contains("Loading comments..."), "{text}");
+        assert_eq!(
+            shell.take_comment_request().as_deref(),
+            Some("7693113599358864647")
+        );
+
+        shell.set_comment_thread(CommentThread {
+            item_id: "7693113599358864647".to_owned(),
+            total: 1,
+            comments: vec![CommentView {
+                author: "second_author".to_owned(),
+                text: "second item comment".to_owned(),
+                likes: 2,
+                replies: 1,
+            }],
+        });
+        let text = frame_text(&context, &mut shell, 0.12);
+        assert!(text.contains("@second_author"), "{text}");
+        assert!(text.contains("second item comment"), "{text}");
+    }
+
+    #[test]
+    fn comments_drawer_handles_missing_item_id_without_requesting() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(vec![card("", "nobody")]);
+        shell.set_language(Language::En);
+        shell.comments_open = true;
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("Item id is missing"), "{text}");
+        assert!(shell.take_comment_request().is_none());
     }
 
     fn playback_snapshot(
@@ -7473,6 +7958,121 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("a fixture caption"), "{text}");
+    }
+
+    #[test]
+    fn signed_search_shows_sign_in_state_without_requesting() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        shell.navigate(Route::Search("cat".to_owned()));
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("Search results"), "{text}");
+        assert!(
+            text.contains("TikTok requires a signed-in session for signed search"),
+            "{text}"
+        );
+        assert!(text.contains("Sign in to search"), "{text}");
+        assert!(shell.take_search_request().is_none());
+    }
+
+    #[test]
+    fn signed_search_requests_once_renders_results_and_retries_errors() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        shell.set_signed_in(true);
+        shell.navigate(Route::Search("  cat  ".to_owned()));
+
+        let text = frame_text(&context, &mut shell, 0.0);
+        assert!(text.contains("On TikTok"), "{text}");
+        assert!(text.contains("Searching TikTok..."), "{text}");
+        assert_eq!(shell.take_search_request().as_deref(), Some("cat"));
+        assert!(shell.take_search_request().is_none());
+
+        // While in flight the query is not requested a second time.
+        let text = frame_text(&context, &mut shell, 0.02);
+        assert!(text.contains("Searching TikTok..."), "{text}");
+        assert!(shell.take_search_request().is_none());
+
+        shell.set_search_results(
+            "cat",
+            vec![card("search-1", "search_author")],
+            vec![SearchUserView {
+                user_id: "u-1".to_owned(),
+                unique_id: "bob".to_owned(),
+                nickname: "Bob".to_owned(),
+                signature: "bio".to_owned(),
+                verified: true,
+                sec_uid: None,
+            }],
+        );
+        let text = frame_text(&context, &mut shell, 0.04);
+        assert!(text.contains("@search_author"), "{text}");
+        assert!(text.contains("Bob @bob"), "{text}");
+        assert!(text.contains("Verified"), "{text}");
+        assert!(shell.take_search_request().is_none());
+
+        // A new query replaces the previous results and queues a fresh request.
+        shell.navigate(Route::Search("dog".to_owned()));
+        let text = frame_text(&context, &mut shell, 0.06);
+        assert!(text.contains("Searching TikTok..."), "{text}");
+        assert!(!text.contains("Bob @bob"), "{text}");
+        assert_eq!(shell.take_search_request().as_deref(), Some("dog"));
+
+        shell.fail_search("dog", "TikTok rate limited search");
+        let text = frame_text(&context, &mut shell, 0.08);
+        assert!(
+            text.contains("Search results could not be loaded"),
+            "{text}"
+        );
+        assert!(text.contains("TikTok rate limited search"), "{text}");
+        assert!(text.contains("Retry"), "{text}");
+        assert!(shell.take_search_request().is_none());
+
+        shell.retry_search("dog");
+        let text = frame_text(&context, &mut shell, 0.10);
+        assert!(text.contains("Searching TikTok..."), "{text}");
+        assert_eq!(shell.take_search_request().as_deref(), Some("dog"));
+
+        shell.set_search_results("dog", Vec::new(), Vec::new());
+        let text = frame_text(&context, &mut shell, 0.12);
+        assert!(text.contains("No results"), "{text}");
+        assert!(
+            text.contains("TikTok returned no videos or accounts for this query."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn reset_search_and_comments_clears_session_state() {
+        let context = egui::Context::default();
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        shell.set_signed_in(true);
+        shell.navigate(Route::Search("cat".to_owned()));
+        let _ = frame_text(&context, &mut shell, 0.0);
+        assert_eq!(shell.take_search_request().as_deref(), Some("cat"));
+        shell.reset_search();
+        let text = frame_text(&context, &mut shell, 0.02);
+        assert!(text.contains("Searching TikTok..."), "{text}");
+        assert_eq!(shell.take_search_request().as_deref(), Some("cat"));
+
+        let mut shell = Shell::new(feed());
+        shell.set_language(Language::En);
+        shell.comments_open = true;
+        let _ = frame_text(&context, &mut shell, 0.04);
+        assert_eq!(
+            shell.take_comment_request().as_deref(),
+            Some("7697248772358769938")
+        );
+        shell.reset_comments();
+        let text = frame_text(&context, &mut shell, 0.06);
+        assert!(text.contains("Loading comments..."), "{text}");
+        assert_eq!(
+            shell.take_comment_request().as_deref(),
+            Some("7697248772358769938")
+        );
     }
 
     #[test]

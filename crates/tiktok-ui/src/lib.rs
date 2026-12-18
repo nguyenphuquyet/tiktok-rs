@@ -28,7 +28,7 @@ pub use i18n::Language;
 pub use shell::{
     CacheStatusUi, CommentThread, CommentView, Environment, FeedCard, LibraryIntent,
     LibraryItemView, NavMode, PlaybackAudioUi, PlaybackSourceUi, PlaybackUiSnapshot, ProfileView,
-    Shell, SocialIntent, SuggestionView, UploadIntent, VideoFrameData,
+    SearchUserView, Shell, SocialIntent, SuggestionView, UploadIntent, VideoFrameData,
 };
 pub use theme::{Theme, install_fonts};
 pub use tokens::ThemeMode;
@@ -222,14 +222,14 @@ mod tests {
     #[test]
     fn gated_capabilities_are_disabled_with_a_barrier_reason() {
         let map = DefaultCapabilityMap;
-        let state = state_for(&map, Capability::SearchResults);
+        let state = state_for(&map, Capability::ItemDetail);
         assert_eq!(state, CapabilityState::Gated(Barrier::Attestation));
         assert!(!state.is_enabled());
         assert_eq!(state.tag(), "gated");
         assert_eq!(state.code(), Some("B2"));
         assert!(state.reason().contains("signed request"));
-        assert!(!action_enabled(&map, Capability::SearchResults));
         assert!(!action_enabled(&map, Capability::ItemDetail));
+        assert!(action_enabled(&map, Capability::SearchResults));
         assert!(action_enabled(&map, Capability::FeedSample));
     }
 
@@ -249,6 +249,7 @@ mod tests {
         let map = DefaultCapabilityMap;
         for capability in [
             Capability::FollowingFeed,
+            Capability::SearchResults,
             Capability::ProfileMetadata,
             Capability::ProfileGrid,
             Capability::SignedInSession,
@@ -269,10 +270,6 @@ mod tests {
             state_for(&map, Capability::Drm),
             CapabilityState::Unavailable("DRM is refused by policy")
         );
-        assert!(matches!(
-            state_for(&map, Capability::SearchResults),
-            CapabilityState::Gated(_)
-        ));
         assert!(matches!(
             state_for(&map, Capability::ItemDetail),
             CapabilityState::Gated(_)
@@ -295,10 +292,10 @@ mod tests {
             state_for(&map, Capability::Like),
             CapabilityState::Available
         );
-        assert!(matches!(
+        assert_eq!(
             state_for(&map, Capability::SearchResults),
-            CapabilityState::Gated(_)
-        ));
+            CapabilityState::Available
+        );
         assert_eq!(
             state_for(&map, Capability::FeedPagination),
             CapabilityState::Available

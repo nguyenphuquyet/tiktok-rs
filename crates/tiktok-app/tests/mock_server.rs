@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 
 use tiktok_app::{
     ANONYMOUS_IDENTITY_META, AnonymousClient, AppError, AssetRecord, CommentService, FeedService,
-    FixtureFeed, LiveFeedService, OEmbedService, ProfileService, SessionCookie, SocialService,
-    SuggestService, ThumbnailService, UploadResult, UploadService, load_anonymous_identity,
-    open_memory_store, open_store, page_body, save_anonymous_identity, sha256_hex,
+    FixtureFeed, LiveFeedService, OEmbedService, ProfileService, SearchService, SessionCookie,
+    SocialService, SuggestService, ThumbnailService, UploadResult, UploadService,
+    load_anonymous_identity, open_memory_store, open_store, page_body, save_anonymous_identity,
+    sha256_hex,
 };
 use tiktok_core::{Availability, Barrier, Capability, CapabilityMap, DefaultCapabilityMap};
 use tiktok_web::{IDENTITY_COOKIE, Url, WebClient};
@@ -901,6 +902,15 @@ async fn closed_capabilities_never_open_a_socket() {
             ..
         })
     ));
+    assert!(matches!(
+        SearchService::new(client.clone(), Box::new(ClosedMap))
+            .load("cat", None, 12)
+            .await,
+        Err(AppError::Gated {
+            capability: Capability::SearchResults,
+            ..
+        })
+    ));
     let target = url("https://www.tiktok.com/@tiktok/video/6718335390845095173");
     assert!(matches!(
         OEmbedService::new(client, Box::new(ClosedMap))
@@ -1145,6 +1155,136 @@ async fn authenticated_session_persists_scopes_cookies_and_signs_requests() {
     assert_eq!(reopened.sign_out().expect("second sign out"), 0);
     drop(reopened);
     cleanup_sqlite(&path);
+}
+
+#[tokio::test]
+async fn authenticated_search_uses_the_signed_route_and_parses_mixed_results() {
+    let server = MockServer::start().await;
+    mount_signing_feed(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/search/general/full/"))
+        .and(query_param("aid", "1988"))
+        .and(query_param("keyword", "mèo con"))
+        .and(query_param("count", "12"))
+        .and(query_param("cursor", "5"))
+        .and(query_param("search_source", "normal_search"))
+        .and(query_param("device_platform", "web_pc"))
+        .and(query_param("X-Bogus", "fake-bogus"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string(
+                    r#"{"status_code":0,"has_more":true,"cursor":17,"data":[
+                        {"type":1,"item":{"id":"900","desc":"search hit","author":{"uniqueId":"alice","nickname":"Alice"}}},
+                        {"type":4,"user_list":[{"user_info":{"user":{"id":"u1","uniqueId":"bob","nickname":"Bob","verified":true}}}]}
+                    ]}"#,
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = signed_in_client(&server);
+    let page = SearchService::new(client.clone(), Box::new(DefaultCapabilityMap))
+        .load(" mèo con ", Some(5), 12)
+        .await
+        .expect("search page");
+    assert_eq!(page.status_code, 0);
+    assert_eq!(page.has_more, Some(true));
+    assert_eq!(page.cursor, Some(17));
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, "900");
+    assert_eq!(page.users.len(), 1);
+    assert_eq!(page.users[0].unique_id, "bob");
+
+    let anonymous_server = MockServer::start().await;
+    mount_signing_feed(&anonymous_server).await;
+    let anonymous = test_client(&anonymous_server);
+    match SearchService::new(anonymous, Box::new(DefaultCapabilityMap))
+        .load("cat", None, 12)
+        .await
+    {
+        Err(AppError::Blocked { barrier, .. }) => {
+            assert_eq!(barrier, Barrier::Authentication)
+        }
+        other => panic!("expected Blocked Authentication, got {other:?}"),
+    }
+    assert!(
+        anonymous_server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty(),
+        "logged-out search must not open a socket"
+    );
+}
+
+#[tokio::test]
+async fn signed_search_maps_empty_challenge_rate_limit_and_status_failures() {
+    async fn signed_search_mock(
+        response: ResponseTemplate,
+    ) -> (MockServer, Result<tiktok_parser::SearchPage, AppError>) {
+        let server = MockServer::start().await;
+        mount_signing_feed(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/search/general/full/"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let client = signed_in_client(&server);
+        let result = SearchService::new(client, Box::new(DefaultCapabilityMap))
+            .load("cat", None, 12)
+            .await;
+        (server, result)
+    }
+
+    let (_server, empty) = signed_search_mock(ResponseTemplate::new(200)).await;
+    assert!(matches!(
+        empty,
+        Err(AppError::Blocked {
+            barrier: Barrier::Attestation,
+            ..
+        })
+    ));
+
+    let (_server, limited) = signed_search_mock(
+        ResponseTemplate::new(429)
+            .insert_header("retry-after", "9")
+            .insert_header("content-type", "application/json")
+            .set_body_string("{}"),
+    )
+    .await;
+    assert!(matches!(
+        limited,
+        Err(AppError::RateLimited {
+            retry_after: Some(9)
+        })
+    ));
+
+    let (_server, challenge) = signed_search_mock(
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/html")
+            .set_body_bytes(fixture("root_browser.body.txt")),
+    )
+    .await;
+    assert!(matches!(
+        challenge,
+        Err(AppError::Blocked {
+            barrier: Barrier::WafChallenge,
+            ..
+        })
+    ));
+
+    let (_server, rejected) = signed_search_mock(
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "application/json")
+            .set_body_string("{\"status_code\":5,\"data\":[]}"),
+    )
+    .await;
+    match rejected {
+        Err(AppError::Policy(message)) => assert!(message.contains("status_code=5")),
+        other => panic!("expected Policy status_code rejection, got {other:?}"),
+    }
 }
 
 #[tokio::test]

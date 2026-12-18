@@ -61,12 +61,14 @@ fn the_json_table_has_every_capability_and_unlocks_feed_pagination() {
         .iter()
         .find(|row| row["capability"] == "SearchResults")
         .expect("SearchResults row");
-    assert_eq!(search["state"], "gated");
-    assert_eq!(search["barrier"], "B2");
-    assert_eq!(
-        search["detail"],
-        "TikTok requires a signed request that this client does not produce for this surface."
-    );
+    assert_eq!(search["state"], "available");
+    assert!(search["barrier"].is_null());
+    assert!(action_detail_mentions_signed_or_works(search));
+}
+
+fn action_detail_mentions_signed_or_works(row: &serde_json::Value) -> bool {
+    let detail = row["detail"].as_str().unwrap_or_default();
+    detail == "works" || detail.to_ascii_lowercase().contains("signed")
 }
 
 #[test]

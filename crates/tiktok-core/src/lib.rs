@@ -233,7 +233,7 @@ impl CapabilityMap for DefaultCapabilityMap {
             FeedSample => Limited("anonymous SSR sample, typically 2 items"),
             FeedPagination => Available,
             FollowingFeed => Available,
-            SearchResults => AccessControlled(Attestation),
+            SearchResults => Available,
             SearchSuggestions => Limited("the keyword is ignored by the edge"),
             ProfileMetadata => Available,
             ProfileGrid => Available,
@@ -302,6 +302,7 @@ mod tests {
         let m = DefaultCapabilityMap;
         for c in [
             Capability::FollowingFeed,
+            Capability::SearchResults,
             Capability::ProfileMetadata,
             Capability::ProfileGrid,
             Capability::SignedInSession,
@@ -323,13 +324,12 @@ mod tests {
     #[test]
     fn attestation_gated_rows_stay_gated() {
         let m = DefaultCapabilityMap;
-        for c in [Capability::SearchResults, Capability::ItemDetail] {
-            assert!(
-                matches!(m.availability(c), Availability::AccessControlled(_)),
-                "{c:?} must stay AccessControlled, got {:?}",
-                m.availability(c)
-            );
-        }
+        let c = Capability::ItemDetail;
+        assert!(
+            matches!(m.availability(c), Availability::AccessControlled(_)),
+            "{c:?} must stay AccessControlled, got {:?}",
+            m.availability(c)
+        );
         assert!(matches!(
             m.availability(Capability::Drm),
             Availability::Unavailable(_)
@@ -367,11 +367,12 @@ mod tests {
 
     #[test]
     fn require_reports_the_blocking_capability() {
-        let err = require(&DefaultCapabilityMap, Capability::SearchResults).unwrap_err();
+        let err = require(&DefaultCapabilityMap, Capability::ItemDetail).unwrap_err();
         assert_eq!(
             err,
-            PolicyError::UnsupportedCapability(Capability::SearchResults)
+            PolicyError::UnsupportedCapability(Capability::ItemDetail)
         );
+        assert!(require(&DefaultCapabilityMap, Capability::SearchResults).is_ok());
         assert!(require(&DefaultCapabilityMap, Capability::Like).is_ok());
         assert!(require(&DefaultCapabilityMap, Capability::Comments).is_ok());
     }

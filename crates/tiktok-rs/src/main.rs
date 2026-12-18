@@ -67,8 +67,8 @@ use tiktok_app::{
 };
 #[cfg(feature = "window")]
 use tiktok_app::{
-    FeedMore, MediaCache, MediaPayload, MediaSource, SocialService, StreamPump, UploadResult,
-    UploadService,
+    FeedMore, MediaCache, MediaPayload, MediaSource, SearchService, SocialService, StreamPump,
+    UploadResult, UploadService,
 };
 #[cfg(any(feature = "window", test))]
 use tiktok_app::{LibraryItemRecord, LibraryService, SessionCookie};
@@ -79,6 +79,8 @@ use tiktok_media::{
     AudioOutputMode, Codec, DEFAULT_READY_FRAMES, Movie, OpenH264Backend, PlaybackEngine,
     PlayerOptions, Variant, VideoBackend, select_variant,
 };
+#[cfg(feature = "window")]
+use tiktok_parser::SearchPage;
 use tiktok_parser::{
     CommentPage, FeedPage, Item, ProfileHeader, parse_comments, parse_foryou_html,
     parse_profile_html, parse_suggestions,
@@ -94,8 +96,8 @@ use tiktok_ui::{LibraryIntent, LibraryItemView};
 use tiktok_platform::{AppPaths, InstanceLock, PlatformError};
 #[cfg(feature = "window")]
 use tiktok_ui::{
-    CacheStatusUi, PlaybackAudioUi, PlaybackSourceUi, PlaybackUiSnapshot, SocialIntent,
-    UploadIntent,
+    CacheStatusUi, PlaybackAudioUi, PlaybackSourceUi, PlaybackUiSnapshot, SearchUserView,
+    SocialIntent, UploadIntent,
 };
 
 const HELP: &str = "\
@@ -1355,6 +1357,20 @@ fn load_fixture_page(path: &Path) -> Result<FeedPage, AppError> {
     service.load()
 }
 
+#[cfg(feature = "window")]
+fn describe_offline_comments(language: Language) -> String {
+    match language {
+        Language::Vi => {
+            "Chế độ ngoại tuyến không tải bình luận từ mạng; chỉ hiển thị bình luận đã có trên thiết bị."
+                .to_owned()
+        }
+        Language::En => {
+            "Offline mode does not fetch comments from the network; only locally available comments are shown."
+                .to_owned()
+        }
+    }
+}
+
 fn comment_thread_from_page(item_id: &str, page: &CommentPage) -> CommentThread {
     let comments = page
         .comments
@@ -1720,25 +1736,7 @@ async fn load_live_data_with_client(client: AnonymousClient, options: &Options) 
         notes.push("media=runtime".to_owned());
     }
 
-    if let Some(item) = page.items.first() {
-        match CommentService::new(client.clone(), map())
-            .load_page(&item.id, None)
-            .await
-        {
-            Ok(comments) => {
-                loaded.comment_thread = Some(comment_thread_from_page(&item.id, &comments));
-                notes.push("comments=live".to_owned());
-            }
-            Err(error) => {
-                loaded.comments_error = Some(describe_error(&error, options.language));
-                notes.push(format!("comments=error({})", error_category(&error)));
-            }
-        }
-    } else {
-        loaded.comments_error = Some(describe_error(&AppError::Empty, options.language));
-        notes.push("comments=skipped".to_owned());
-    }
-
+    notes.push("comments=on-demand".to_owned());
     let profile_service = ProfileService::new(client.clone());
     let mut profile_header: Option<ProfileHeader> = None;
     if client.is_signed_in() {
@@ -2298,7 +2296,9 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
     for (id, poster) in &loaded.posters {
         shell.set_card_poster(id, poster.width, poster.height, poster.rgba.clone());
     }
+    let mut comment_cache: HashMap<String, CommentThread> = HashMap::new();
     if let Some(thread) = loaded.comment_thread {
+        comment_cache.insert(thread.item_id.clone(), thread.clone());
         shell.set_comment_thread(thread);
     }
     if let Some(error) = loaded.comments_error {
@@ -2416,6 +2416,10 @@ fn run_window(options: &Options, screenshot: Option<PathBuf>) -> Result<ExitCode
         following_active: false,
         following_more_active: false,
         profile_request_seq: 0,
+        search_request_seq: 0,
+        comments_request_seq: 0,
+        comment_cache,
+        offline_mode: options.offline || options.fixture.is_some(),
         social_queue: VecDeque::new(),
         social_active: false,
         upload_active: false,
@@ -2881,6 +2885,9 @@ fn spawn_feed_more_job(
 const PROFILE_VIDEO_PAGE_COUNT: u32 = 12;
 
 #[cfg(feature = "window")]
+const SEARCH_PAGE_COUNT: u32 = 20;
+
+#[cfg(feature = "window")]
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[cfg(feature = "window")]
@@ -2904,6 +2911,18 @@ enum AppJobMessage {
         seq: u64,
         handle: String,
         result: Result<Vec<FeedCard>, AppError>,
+    },
+    Search {
+        epoch: u64,
+        seq: u64,
+        query: String,
+        result: Result<SearchPage, AppError>,
+    },
+    Comments {
+        epoch: u64,
+        seq: u64,
+        item_id: String,
+        result: Result<CommentPage, AppError>,
     },
     Social {
         epoch: u64,
@@ -2985,8 +3004,13 @@ fn run_login_window_windows(profile: PathBuf) -> Result<Option<Vec<SessionCookie
         .with_min_inner_size(LogicalSize::new(480.0_f64, 560.0_f64))
         .build(&event_loop)
         .map_err(|error| format!("create sign-in window: {error}"))?;
+    let initial_size = window.inner_size().to_logical::<f64>(window.scale_factor());
     let mut context = wry::WebContext::new(Some(profile));
     let webview = wry::WebViewBuilder::new_with_web_context(&mut context)
+        .with_bounds(wry::Rect {
+            position: wry::dpi::LogicalPosition::new(0.0_f64, 0.0_f64).into(),
+            size: wry::dpi::LogicalSize::new(initial_size.width, initial_size.height).into(),
+        })
         .with_url("https://www.tiktok.com/")
         .build_as_child(&window)
         .map_err(|error| format!("create sign-in webview: {error}"))?;
@@ -3004,6 +3028,16 @@ fn run_login_window_windows(profile: PathBuf) -> Result<Option<Vec<SessionCookie
                 ..
             } => {
                 *control_flow = ControlFlow::Exit;
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } => {
+                let logical = size.to_logical::<f64>(window.scale_factor());
+                let _ = webview.set_bounds(wry::Rect {
+                    position: wry::dpi::LogicalPosition::new(0.0_f64, 0.0_f64).into(),
+                    size: wry::dpi::LogicalSize::new(logical.width, logical.height).into(),
+                });
             }
             Event::MainEventsCleared
                 if last_poll
@@ -3057,10 +3091,13 @@ fn run_login_window_linux(profile: PathBuf) -> Result<Option<Vec<SessionCookie>>
         .with_min_inner_size(LogicalSize::new(480.0_f64, 560.0_f64))
         .build(&event_loop)
         .map_err(|error| format!("create sign-in window: {error}"))?;
+    let vbox = window
+        .default_vbox()
+        .ok_or_else(|| "sign-in window has no content container".to_owned())?;
     let mut context = wry::WebContext::new(Some(profile));
     let webview = wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_url("https://www.tiktok.com/")
-        .build_gtk(window.gtk_window())
+        .build_gtk(vbox)
         .map_err(|error| format!("create sign-in webview: {error}"))?;
 
     let mut found: Option<Vec<SessionCookie>> = None;
@@ -3295,6 +3332,96 @@ fn spawn_profile_videos_job(
             seq,
             handle: fallback_handle,
             result: Err(AppError::Io("profile thread unavailable".to_owned())),
+        });
+        repaint.request_repaint();
+    }
+}
+
+#[cfg(feature = "window")]
+fn spawn_search_job(
+    tx: mpsc::Sender<AppJobMessage>,
+    client: AnonymousClient,
+    ctx: egui::Context,
+    epoch: u64,
+    seq: u64,
+    query: String,
+) {
+    let fallback = tx.clone();
+    let repaint = ctx.clone();
+    let fallback_query = query.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tiktok-search".to_owned())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    SearchService::new(client, Box::new(DefaultCapabilityMap))
+                        .load(&query, None, SEARCH_PAGE_COUNT)
+                        .await
+                }),
+                Err(error) => Err(AppError::Io(format!("search runtime: {error}"))),
+            };
+            let _ = tx.send(AppJobMessage::Search {
+                epoch,
+                seq,
+                query,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    if spawned.is_err() {
+        let _ = fallback.send(AppJobMessage::Search {
+            epoch,
+            seq,
+            query: fallback_query,
+            result: Err(AppError::Io("search thread unavailable".to_owned())),
+        });
+        repaint.request_repaint();
+    }
+}
+
+#[cfg(feature = "window")]
+fn spawn_comments_job(
+    tx: mpsc::Sender<AppJobMessage>,
+    client: AnonymousClient,
+    ctx: egui::Context,
+    epoch: u64,
+    seq: u64,
+    item_id: String,
+) {
+    let fallback = tx.clone();
+    let repaint = ctx.clone();
+    let fallback_item = item_id.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tiktok-comments".to_owned())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    CommentService::new(client, Box::new(DefaultCapabilityMap))
+                        .load_page(&item_id, None)
+                        .await
+                }),
+                Err(error) => Err(AppError::Io(format!("comments runtime: {error}"))),
+            };
+            let _ = tx.send(AppJobMessage::Comments {
+                epoch,
+                seq,
+                item_id,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    if spawned.is_err() {
+        let _ = fallback.send(AppJobMessage::Comments {
+            epoch,
+            seq,
+            item_id: fallback_item,
+            result: Err(AppError::Io("comments thread unavailable".to_owned())),
         });
         repaint.request_repaint();
     }
@@ -4181,6 +4308,12 @@ struct WindowApp {
     following_active: bool,
     following_more_active: bool,
     profile_request_seq: u64,
+    search_request_seq: u64,
+    comments_request_seq: u64,
+    /// Per-item successful comment threads kept for the current session.
+    comment_cache: HashMap<String, CommentThread>,
+    /// Offline/fixture runs never hit the network for comments.
+    offline_mode: bool,
     social_queue: VecDeque<SocialIntent>,
     social_active: bool,
     upload_active: bool,
@@ -4415,6 +4548,65 @@ impl WindowApp {
                             .fail_profile_videos(&handle, describe_action_error(&error, language)),
                     }
                 }
+                AppJobMessage::Search {
+                    epoch,
+                    seq,
+                    query,
+                    result,
+                } => {
+                    if epoch != self.session_epoch || seq != self.search_request_seq {
+                        continue;
+                    }
+                    let language = self.shell.language;
+                    match result {
+                        Ok(page) => {
+                            let cards: Vec<FeedCard> =
+                                page.items.iter().map(card_from_item).collect();
+                            let users: Vec<SearchUserView> = page
+                                .users
+                                .into_iter()
+                                .map(|user| SearchUserView {
+                                    user_id: user.id,
+                                    unique_id: user.unique_id,
+                                    nickname: user.nickname,
+                                    signature: user.signature,
+                                    verified: user.verified,
+                                    sec_uid: user.sec_uid,
+                                })
+                                .collect();
+                            self.shell.set_search_results(&query, cards, users);
+                        }
+                        Err(error) => self
+                            .shell
+                            .fail_search(&query, describe_action_error(&error, language)),
+                    }
+                }
+                AppJobMessage::Comments {
+                    epoch,
+                    seq,
+                    item_id,
+                    result,
+                } => {
+                    if epoch != self.session_epoch {
+                        continue;
+                    }
+                    let language = self.shell.language;
+                    match result {
+                        Ok(page) => {
+                            let thread = comment_thread_from_page(&item_id, &page);
+                            self.comment_cache.insert(item_id, thread.clone());
+                            if seq == self.comments_request_seq {
+                                self.shell.set_comment_thread(thread);
+                            }
+                        }
+                        Err(error) => {
+                            if seq == self.comments_request_seq {
+                                self.shell
+                                    .fail_comments_for(&item_id, describe_error(&error, language));
+                            }
+                        }
+                    }
+                }
                 AppJobMessage::Social {
                     epoch,
                     intent,
@@ -4463,6 +4655,11 @@ impl WindowApp {
         self.following_active = false;
         self.following_more_active = false;
         self.profile_request_seq = self.profile_request_seq.wrapping_add(1);
+        self.search_request_seq = self.search_request_seq.wrapping_add(1);
+        self.comments_request_seq = self.comments_request_seq.wrapping_add(1);
+        self.comment_cache.clear();
+        self.shell.reset_comments();
+        self.shell.reset_search();
         self.social_queue.clear();
         self.social_active = false;
         self.upload_active = false;
@@ -4474,12 +4671,41 @@ impl WindowApp {
         let logout_requested = self.shell.take_logout_request();
         let signed_in = self.shell.is_signed_in();
 
+        if let Some(item_id) = self.shell.take_comment_request() {
+            let language = self.shell.language;
+            if let Some(thread) = self.comment_cache.get(&item_id).cloned() {
+                self.shell.set_comment_thread(thread);
+            } else if self.offline_mode {
+                self.shell
+                    .fail_comments_for(&item_id, describe_offline_comments(language));
+            } else if let Some(client) = self.app_client.clone() {
+                self.comments_request_seq = self.comments_request_seq.wrapping_add(1);
+                spawn_comments_job(
+                    self.app_tx.clone(),
+                    client,
+                    ctx.clone(),
+                    self.session_epoch,
+                    self.comments_request_seq,
+                    item_id,
+                );
+            } else {
+                self.shell.fail_comments_for(
+                    &item_id,
+                    describe_action_error(
+                        &AppError::Io("comment client unavailable".to_owned()),
+                        language,
+                    ),
+                );
+            }
+        }
+
         if self.login_active || self.logout_active {
             let _ = self.shell.take_social_intents();
             let _ = self.shell.take_following_request();
             let _ = self.shell.take_following_more_request();
             let _ = self.shell.take_profile_videos_request();
             let _ = self.shell.take_upload_intents();
+            let _ = self.shell.take_search_request();
             return;
         }
 
@@ -4505,6 +4731,41 @@ impl WindowApp {
         let profile_request = self.shell.take_profile_videos_request();
         let social_intents = self.shell.take_social_intents();
         let upload_intents = self.shell.take_upload_intents();
+        let search_request = self.shell.take_search_request();
+
+        if let Some(query) = search_request {
+            let language = self.shell.language;
+            let client = if signed_in {
+                self.app_client
+                    .clone()
+                    .filter(|client| client.is_signed_in())
+            } else {
+                None
+            };
+            match client {
+                Some(client) => {
+                    self.search_request_seq = self.search_request_seq.wrapping_add(1);
+                    spawn_search_job(
+                        self.app_tx.clone(),
+                        client,
+                        ctx.clone(),
+                        self.session_epoch,
+                        self.search_request_seq,
+                        query,
+                    );
+                }
+                None => self.shell.fail_search(
+                    &query,
+                    describe_action_error(
+                        &AppError::Blocked {
+                            barrier: Barrier::Authentication,
+                            note: "sign in to search",
+                        },
+                        language,
+                    ),
+                ),
+            }
+        }
 
         if signed_in && !social_intents.is_empty() {
             self.social_queue.extend(social_intents);

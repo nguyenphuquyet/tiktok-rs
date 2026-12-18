@@ -62,7 +62,7 @@ Sự đánh đổi này là có chủ đích: mặc định tiktok-rs vẫn đ�
 **Feed và dữ liệu đọc**
 - **For You:** feed For You với pager dọc, ảnh bìa, tác giả, chú thích, âm thanh và các chỉ số. Điều hướng bằng bàn phím và con lăn, có chế độ danh sách và lưới; phân trang dùng `webmssdk.js` công khai chạy trong QuickJS.
 - **Following:** feed người bạn theo dõi (và tải thêm theo con trỏ) chỉ mở khi đã đăng nhập; ở chế độ ẩn danh, route hiển thị lời nhắc đăng nhập và không mở socket.
-- **Hồ sơ, bình luận và tìm kiếm:** ngăn bình luận, header hồ sơ `@tiktok` kèm thống kê và lưới video qua endpoint có phiên, danh sách gợi ý, cùng tìm kiếm qua client không danh tính.
+- **Hồ sơ, bình luận và tìm kiếm:** ngăn bình luận tải theo từng mục khi mở (có trạng thái đang tải, lỗi, trống và thử lại; chế độ ngoại tuyến/fixture chỉ dùng bình luận đã đệm và không mở mạng), header hồ sơ `@tiktok` kèm thống kê và lưới video qua endpoint có phiên, danh sách gợi ý, và tìm kiếm: tìm kiếm cục bộ trên thư viện/đệm luôn hoạt động, còn kết quả trực tiếp từ TikTok dùng yêu cầu có ký `/api/search/general/full/` khi đã đăng nhập; khi chưa đăng nhập trang hiển thị lời nhắc đăng nhập và không gọi mạng, không giả “không có kết quả”.
 - **Lỗi mạng rõ ràng:** lần chạy mặc định đọc trực tiếp các endpoint công khai và hiển thị thông báo lỗi kết nối đã bản địa hóa khi không có mạng hoặc edge từ chối, không tự chuyển sang fixture hay clip cục bộ. `--offline` và `--fixture` là cách tường minh để đọc fixture đã lưu, và Settings hiển thị lý do đã được lược bỏ thông tin.
 - **Ảnh bìa:** ảnh JPEG/PNG/WebP được giải mã trong tiến trình và lưu đệm, nên cuộn feed không tải lại thứ đã có trên màn hình.
 
@@ -70,6 +70,7 @@ Sự đánh đổi này là có chủ đích: mặc định tiktok-rs vẫn đ�
 - **Cửa sổ đăng nhập riêng tư:** nút **Đăng nhập** ở header hoặc trang Hồ sơ mở cửa sổ WebView (WebView2 trên Windows, WebKitGTK trên Linux) với thư mục dữ liệu riêng dưới hồ sơ ứng dụng, trỏ tới `https://www.tiktok.com`. Bạn tự đăng nhập trực tiếp trên cửa sổ đó; ứng dụng không đọc mật khẩu hay mã xác minh. Khi phát hiện cookie phiên (`sessionid`, `sid_tt`, `uid_tt` cùng các cookie phiên khác), cửa sổ tự đóng, cookie được lưu vào bảng `session_cookies` trong SQLite và thư mục WebView tạm được dọn. Trên macOS, cửa sổ đăng nhập báo chưa khả dụng.
 - **Phiên bền vững và Đăng xuất:** phiên đã đăng nhập được khôi phục từ SQLite khi mở lại ứng dụng; **Đăng xuất** xóa cookie phiên khỏi SQLite và bộ nhớ, xóa hồ sơ WebView và trở về chế độ ẩn danh. Cookie phiên chỉ được gửi tới các host `tiktok.com` được duyệt, không bao giờ gửi tới CDN hay host bên thứ ba.
 - **Tương tác thật có ký:** khi đã đăng nhập, thích/bỏ thích, theo dõi/bỏ theo dõi, lưu/bỏ lưu và gửi bình luận gọi các endpoint TikTok có ký (kèm cookie phiên, `X-CSRF-Token` và `X-Bogus`/`X-Gnarly`/`X-Dynosaur` do `webmssdk.js` công khai tạo trong QuickJS). Lỗi `status_code`, giới hạn tần suất và phiên hết hạn được hiển thị rõ ràng.
+- **Tìm kiếm có ký:** khi đã đăng nhập, trang Tìm kiếm gửi từ khóa đã cắt khoảng trắng (tối đa 200 ký tự, từ chối ký tự điều khiển), `count` trong `1..=30` tới `/api/search/general/full/` với `aid=1988`, `search_source=normal_search`, `device_platform=web_pc` qua `webmssdk.js` trong QuickJS. Kết quả video và tài khoản được phân tích khoan dung, kèm trạng thái đang tải/lỗi/thử lại/trống rõ ràng. Phản hồi rỗng `200` được báo là bị chặn bởi attestation, không bao giờ bị coi là “không có kết quả”.
 - **Đăng video MP4:** route Upload cho phép chọn tệp MP4 bằng hộp thoại native khi đã đăng nhập, rồi đi qua chuỗi project create, upload auth, khối VOD có ký, hoàn tất và publish video qua endpoint có ký. Tệp không được gửi tới host ngoài allow-list.
 
 **Phát lại**
@@ -121,7 +122,7 @@ Trong lúc chưa có bản phát hành, hãy [tự build từ mã nguồn](#tự
 
 ## Cách dùng
 
-Chạy binary không kèm tham số sẽ mở cửa sổ desktop và thử đọc dữ liệu công khai ẩn danh trực tiếp từ edge. Khi không có mạng, ứng dụng hiển thị lỗi kết nối kèm gợi ý kiểm tra mạng hoặc dùng `--offline`; ứng dụng không tự mở video cục bộ. Muốn dùng Following, thống kê/lưới hồ sơ, thích, theo dõi, lưu, bình luận hay đăng video, hãy bấm **Đăng nhập** trong header hoặc trang Hồ sơ để mở cửa sổ đăng nhập riêng tư (Windows/Linux).
+Chạy binary không kèm tham số sẽ mở cửa sổ desktop và thử đọc dữ liệu công khai ẩn danh trực tiếp từ edge. Khi không có mạng, ứng dụng hiển thị lỗi kết nối kèm gợi ý kiểm tra mạng hoặc dùng `--offline`; ứng dụng không tự mở video cục bộ. Muốn dùng Following, thống kê/lưới hồ sơ, tìm kiếm trực tiếp, thích, theo dõi, lưu, bình luận hay đăng video, hãy bấm **Đăng nhập** trong header hoặc trang Hồ sơ để mở cửa sổ đăng nhập riêng tư (Windows/Linux).
 
 ```sh
 # Ứng dụng desktop (mặc định, bật cửa sổ). Đọc trực tiếp từ edge, không tự dùng fixture/clip cục bộ.
@@ -272,16 +273,19 @@ Workspace có fixture và test tất định, nên lần chạy test mặc đị
   trần kích thước, cache ảnh bìa có giới hạn LRU, `LibraryService` cục bộ và bộ
   test `mock_server` cho Phase 8: phiên lưu bền + cookie không tới CDN, tự ký
   request, Following/phân trang, hồ sơ chi tiết + lưới video, like/follow/
-  bookmark/comment có ký + lỗi `status_code`/429/ẩn danh bị chặn, và chuỗi
-  upload MP4 qua VOD/publish.
+  bookmark/comment có ký + lỗi `status_code`/429/ẩn danh bị chặn, tìm kiếm có ký
+  (thành công, lỗi và không mở socket khi thiếu phiên), và chuỗi upload MP4 qua
+  VOD/publish.
 - `tiktok-media`: phát/seek/lặp/tốc độ, buffer thưa cho stream tiến dần, âm
   thanh AAC-LC, hàng đợi frame có giới hạn và tạm dừng/đánh thức worker cùng
   null sink bằng condvar.
 - `tiktok-ui`: nhãn nguồn phát, panel cache, các test tương tác shell sẵn có,
   phím tắt (kể cả chặn khi đang gõ), bảng trợ giúp `?`, thư viện đã lưu/lịch sử
-  và tìm kiếm cục bộ, điều khiển cửa sổ (maximize/restore/minimize/kéo,
-  resize, fullscreen), spinner chờ frame đầu, không repaint khi đang dừng ổn
-  định, cửa sổ cache theo mục đang xem, chạy qua các frame `egui` headless.
+  và tìm kiếm cục bộ, trạng thái tìm kiếm có ký (đăng nhập, đang tải, kết quả,
+  lỗi/thử lại, trống), bình luận tải theo nhu cầu từng mục và thử lại, điều
+  khiển cửa sổ (maximize/restore/minimize/kéo, resize, fullscreen), spinner chờ
+  frame đầu, không repaint khi đang dừng ổn định, cửa sổ cache theo mục đang
+  xem, chạy qua các frame `egui` headless.
 - `tiktok-rs`: kiểm tra chuẩn hóa cookie phiên, capability map, lỗi đăng nhập/
   tương tác đã bản địa hóa và CLI `--caps`/`--version` ở cả hai bộ tính năng.
 
@@ -303,7 +307,8 @@ trên máy phát triển và không thuộc repository này.
 - Giai đoạn 8 ở đây là cửa sổ đăng nhập WebView riêng tư do người dùng chủ động
   mở (Windows WebView2, Linux WebKitGTK), phiên lưu trong SQLite với bảng
   `session_cookies` riêng và **Đăng xuất** xóa sạch, Following, thống kê/lưới
-  hồ sơ, tương tác xã hội thật có ký/CSRF, và chọn/đăng video MP4. Chế độ
+  hồ sơ, tương tác xã hội thật có ký/CSRF, tìm kiếm có ký khi đã đăng nhập,
+  bình luận tải theo nhu cầu, và chọn/đăng video MP4. Chế độ
   `--no-default-features` vẫn headless hoàn toàn và không kéo `wry`/`tao`/`rfd`.
   Chi tiết nằm trong `implementation/PHASE8_REPORT.md` cục bộ (ngoài repository).
 - Phiên đăng nhập và thư mục WebView tạm nằm trong thư mục dữ liệu ứng dụng
