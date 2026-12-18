@@ -2967,14 +2967,20 @@ fn run_login_window_windows(profile: PathBuf) -> Result<Option<Vec<SessionCookie
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tao::platform::run_return::EventLoopExtRunReturn;
-    use tao::platform::windows::EventLoopBuilderExtWindows;
+    use tao::platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows};
     use tao::window::WindowBuilder;
 
     let mut event_loop: tao::event_loop::EventLoop<()> = EventLoopBuilder::<()>::with_user_event()
         .with_any_thread(true)
         .build();
+    // winit (the main eframe window) registers the default "Window Class"
+    // name with its own window procedure. tao defaults to the same name and
+    // would then dispatch its WM_NCCREATE to winit's callback with tao's
+    // InitData, crashing the process. Use a private class name for this
+    // isolated sign-in window.
     let window = WindowBuilder::new()
         .with_title("TikTok — Đăng nhập | Sign in")
+        .with_window_classname("tiktok-rs-sign-in")
         .with_inner_size(LogicalSize::new(1024.0_f64, 760.0_f64))
         .with_min_inner_size(LogicalSize::new(480.0_f64, 560.0_f64))
         .build(&event_loop)

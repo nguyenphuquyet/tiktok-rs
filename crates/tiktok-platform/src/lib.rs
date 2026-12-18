@@ -6,11 +6,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::fs::{OpenOptions, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// A stale lock is ignored after this long. A crashed process cannot remove
-/// its own lock, and asking a user to delete a file is not support.
+/// A stale lock is ignored after this long. Kept for [`InstanceLock::acquire`]
+/// API compatibility and legacy lock files; the OS lock is authoritative and
+/// is released automatically when the owning process crashes.
 const STALE_AFTER: Duration = Duration::from_secs(12 * 60 * 60);
 
 #[derive(Debug, thiserror::Error)]
@@ -153,13 +156,19 @@ pub fn is_direct_child(root: &Path, path: &Path) -> bool {
 
 /// A single-instance lock held for the lifetime of the window.
 ///
-/// The lock is an exclusively-created file containing the pid. It is not an
-/// OS-wide mutex: a second process gets [`PlatformError::AlreadyRunning`] and
-/// exits cleanly. A lock older than [`STALE_AFTER`] is replaced, because a
-/// crashed process cannot release it.
+/// The lock is an OS advisory lock on an exclusively-opened file handle, so
+/// the operating system releases it automatically when the process exits,
+/// crashes, or is terminated. A leftover `instance.lock` file from a crashed
+/// process is therefore reclaimed immediately instead of blocking the next
+/// launch for hours. A second live process gets
+/// [`PlatformError::AlreadyRunning`] and exits cleanly. The pid is kept in a
+/// sibling `instance.pid` file because locking the lock file can make its
+/// bytes unreadable on Windows.
 #[derive(Debug)]
 pub struct InstanceLock {
     path: PathBuf,
+    pid_path: PathBuf,
+    _file: std::fs::File,
 }
 
 impl InstanceLock {
@@ -167,46 +176,45 @@ impl InstanceLock {
         Self::acquire_with(root, STALE_AFTER)
     }
 
-    pub fn acquire_with(root: &Path, stale_after: Duration) -> Result<Self, PlatformError> {
+    pub fn acquire_with(root: &Path, _stale_after: Duration) -> Result<Self, PlatformError> {
         std::fs::create_dir_all(root).map_err(|source| PlatformError::CreateDir {
             path: root.to_owned(),
             source,
         })?;
         let path = root.join("instance.lock");
+        let pid_path = root.join("instance.pid");
 
-        for attempt in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    use std::io::Write;
-                    let _ = writeln!(file, "pid={}", std::process::id());
-                    return Ok(Self { path });
-                }
-                Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let age = std::fs::metadata(&path)
-                        .and_then(|metadata| metadata.modified())
-                        .ok()
-                        .and_then(|modified| modified.elapsed().ok());
-                    let stale = age.is_some_and(|age| age > stale_after);
-                    if stale && attempt == 0 {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                    return Err(PlatformError::AlreadyRunning {
-                        pid: read_pid(&path),
-                    });
-                }
-                Err(source) => {
-                    return Err(PlatformError::Io { path, source });
-                }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|source| PlatformError::Io {
+                path: path.clone(),
+                source,
+            })?;
+
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(PlatformError::AlreadyRunning {
+                    pid: read_pid(&pid_path).or_else(|| read_pid(&path)),
+                });
+            }
+            Err(TryLockError::Error(source)) => {
+                return Err(PlatformError::Io { path, source });
             }
         }
 
-        Err(PlatformError::AlreadyRunning {
-            pid: read_pid(&path),
+        let pid = std::process::id();
+        let _ = file.set_len(0);
+        let _ = writeln!(file, "pid={pid}");
+        let _ = std::fs::write(&pid_path, format!("pid={pid}\n"));
+        Ok(Self {
+            path,
+            pid_path,
+            _file: file,
         })
     }
 
@@ -217,7 +225,11 @@ impl InstanceLock {
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Remove the informational pid file while the lock handle is still
+        // held, then let `_file` drop to release the OS lock. The lock file
+        // itself is left in place: unlinking a lock file opens a race where a
+        // new process creates a second inode while another holds the old one.
+        let _ = std::fs::remove_file(&self.pid_path);
     }
 }
 
@@ -379,8 +391,26 @@ mod tests {
         std::fs::write(root.join("instance.lock"), "pid=999999\n").expect("old lock");
         let lock = InstanceLock::acquire_with(&root, Duration::ZERO).expect("stale lock replaced");
         assert!(
-            std::fs::read_to_string(lock.path())
-                .expect("lock text")
+            std::fs::read_to_string(root.join("instance.pid"))
+                .expect("pid text")
+                .contains(&format!("pid={}", std::process::id()))
+        );
+        drop(lock);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_fresh_leftover_lock_from_a_crash_is_reclaimed_immediately() {
+        let root = temp_root("fresh-leftover");
+        std::fs::create_dir_all(&root).expect("root");
+        // Simulates a process that crashed a moment ago: the file is fresh
+        // and names a dead pid, but no OS lock is held.
+        std::fs::write(root.join("instance.lock"), "pid=999999\n").expect("old lock");
+        std::fs::write(root.join("instance.pid"), "pid=999999\n").expect("old pid");
+        let lock = InstanceLock::acquire(&root).expect("leftover lock must not block launch");
+        assert!(
+            std::fs::read_to_string(root.join("instance.pid"))
+                .expect("pid text")
                 .contains(&format!("pid={}", std::process::id()))
         );
         drop(lock);
